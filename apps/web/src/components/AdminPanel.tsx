@@ -1721,6 +1721,11 @@ export function AdminPanel({
             </div>
           </div>
         )}
+
+        {/* ТАБ: ИИ-АГЕНТ ПЛЮШКИН */}
+        {activeTab === "ai" && (
+          <AdminAiConfigTab token={token} onNotice={showNotice} onError={setError} />
+        )}
       </div>
 
       {/* Модалка блокировки пользователя */}
@@ -1768,11 +1773,6 @@ export function AdminPanel({
             </div>
           </div>
         </div>
-      )}
-
-      {/* ТАБ: ИИ-АГЕНТ ПЛЮШКИН */}
-      {activeTab === "ai" && (
-        <AdminAiConfigTab token={token} onNotice={showNotice} onError={setError} />
       )}
 
       {/* Модалка сброса пароля */}
