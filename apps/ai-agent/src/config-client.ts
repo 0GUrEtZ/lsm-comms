@@ -47,9 +47,9 @@ function buildFallbackConfig(): AiAgentRuntimeConfigDTO {
     openRouterSiteUrl: process.env.WEB_URL || "http://localhost:5173",
     openRouterAppName: "LSM.Comms Плюшкин",
 
-    modelProxyUrl: process.env.PLUSHKIN_MODELPROXY_URL || "http://localhost:8090/v1",
-    modelProxyProfile: process.env.PLUSHKIN_MODELPROXY_PROFILE || "default",
-    modelProxyProviderHeader: process.env.PLUSHKIN_MODELPROXY_PROVIDER || "",
+    modelProxyUrl: process.env.PLUSHKIN_MODELPROXY_URL || "https://api.modelproxy.org/v1",
+    modelProxyProfile: "",
+    modelProxyProviderHeader: "",
     hasModelProxyApiKey: Boolean(process.env.PLUSHKIN_MODELPROXY_API_KEY),
     modelProxyApiKey: process.env.PLUSHKIN_MODELPROXY_API_KEY || null,
 

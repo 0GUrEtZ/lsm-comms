@@ -171,9 +171,9 @@ function defaultNonSecretConfig(): Omit<
     openRouterSiteUrl: env.WEB_URL,
     openRouterAppName: "LSM.Comms Плюшкин",
 
-    modelProxyUrl: process.env.PLUSHKIN_MODELPROXY_URL || "http://localhost:8090/v1",
-    modelProxyProfile: process.env.PLUSHKIN_MODELPROXY_PROFILE || "default",
-    modelProxyProviderHeader: process.env.PLUSHKIN_MODELPROXY_PROVIDER || "",
+    modelProxyUrl: process.env.PLUSHKIN_MODELPROXY_URL || "https://api.modelproxy.org/v1",
+    modelProxyProfile: "",
+    modelProxyProviderHeader: "",
 
     oauthPreset: "custom",
     oauthApiProtocol: "openai",
@@ -520,7 +520,9 @@ export function createOAuthPkceStart(input: {
 
   const url = new URL(input.authorizeUrl);
   if (input.preset === "openrouter_oauth") {
-    url.searchParams.set("callback_url", input.redirectUri);
+    const callbackWithState = new URL(input.redirectUri);
+    callbackWithState.searchParams.set("state", state);
+    url.searchParams.set("callback_url", callbackWithState.toString());
     url.searchParams.set("code_challenge", codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
   } else {

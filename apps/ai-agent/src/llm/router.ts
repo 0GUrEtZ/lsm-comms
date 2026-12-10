@@ -763,12 +763,13 @@ export async function runLlmCompletion(input: {
 
       if (cfg.llmProvider === "modelproxy") {
         const headers: Record<string, string> = { ...cfg.llmCustomHeaders };
-        if (cfg.modelProxyProfile) headers["X-ModelProxy-Profile"] = cfg.modelProxyProfile;
-        if (cfg.modelProxyProviderHeader) {
-          headers["X-ModelProxy-Provider"] = cfg.modelProxyProviderHeader;
-        }
+        const rawUrl = (cfg.modelProxyUrl || "").trim();
+        const effectiveUrl =
+          !rawUrl || rawUrl === "http://localhost:8090/v1"
+            ? "https://api.modelproxy.org/v1"
+            : rawUrl;
         return await callOpenAiStyle({
-          baseUrl: cfg.modelProxyUrl || "http://localhost:8090/v1",
+          baseUrl: effectiveUrl,
           model,
           token: cfg.modelProxyApiKey || cfg.llmApiKey,
           headers,

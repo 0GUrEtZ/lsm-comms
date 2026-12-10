@@ -1235,10 +1235,24 @@ export const api = {
       token,
     ),
 
-  testAdminAiLlm: (token: string) =>
+  testAdminAiLlm: (
+    token: string,
+    body?: { llmProvider?: string; llmModel?: string; apiKey?: string },
+  ) =>
     request<{ ok: boolean; provider?: string; model?: string; detail?: string; error?: string }>(
       "/api/v1/admin/ai-config/test-llm",
-      { method: "POST" },
+      { method: "POST", body: JSON.stringify(body ?? {}) },
+      token,
+    ),
+
+  fetchModelProxyModels: (token: string, apiKey?: string) =>
+    request<{
+      ok: boolean;
+      models: Array<{ id: string; name: string; provider: string }>;
+      source: string;
+    }>(
+      "/api/v1/admin/ai-config/modelproxy/models",
+      { method: "POST", body: JSON.stringify(apiKey ? { apiKey } : {}) },
       token,
     ),
 

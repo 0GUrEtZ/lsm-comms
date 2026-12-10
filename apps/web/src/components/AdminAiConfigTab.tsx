@@ -55,8 +55,8 @@ const LLM_PROVIDER_OPTIONS: Array<{ value: LlmProviderType; label: string; hint:
   },
   {
     value: "modelproxy",
-    label: "ModelProxy",
-    hint: "Маршрутизация через локальный/корпоративный ModelProxy (профили и провайдеры)",
+    label: "ModelProxy (modelproxy.org — GPT, Claude, GLM)",
+    hint: "Один API-ключ ModelProxy (mp-...) и выбор модели — без лишних настроек",
   },
   {
     value: "oauth_subscription",
@@ -80,6 +80,43 @@ const LLM_PROVIDER_OPTIONS: Array<{ value: LlmProviderType; label: string; hint:
   },
 ];
 
+interface ModelProxyModelOption {
+  id: string;
+  name: string;
+  provider: string;
+}
+
+const DEFAULT_MODELPROXY_MODELS: ModelProxyModelOption[] = [
+  // OpenAI
+  { id: "gpt-5.6-luna", name: "GPT-5.6-Luna (быстрая, рекомендуемая)", provider: "OpenAI" },
+  { id: "gpt-5.6-sol", name: "GPT-5.6-Sol", provider: "OpenAI" },
+  { id: "gpt-5.6-terra", name: "GPT-5.6-Terra", provider: "OpenAI" },
+  { id: "gpt-6-luna", name: "GPT-6-Luna", provider: "OpenAI" },
+  { id: "gpt-6-sol", name: "GPT-6-Sol", provider: "OpenAI" },
+  { id: "gpt-6-astra", name: "GPT-6-Astra", provider: "OpenAI" },
+  { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", provider: "OpenAI" },
+  { id: "gpt-6.1-sol", name: "GPT-6.1-Sol", provider: "OpenAI" },
+  { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", provider: "OpenAI" },
+  { id: "gpt-6.2-astra", name: "GPT-6.2-Astra", provider: "OpenAI" },
+  // Anthropic
+  { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "Anthropic" },
+  { id: "claude-sonnet-5", name: "Claude Sonnet 5", provider: "Anthropic" },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "Anthropic" },
+  { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "Anthropic" },
+  { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", provider: "Anthropic" },
+  { id: "claude-opus-4-6", name: "Claude Opus 4.6", provider: "Anthropic" },
+  { id: "claude-opus-4-8", name: "Claude Opus 4.8", provider: "Anthropic" },
+  { id: "claude-opus-5", name: "Claude Opus 5", provider: "Anthropic" },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", provider: "Anthropic" },
+  { id: "claude-fable-5", name: "Claude Fable 5", provider: "Anthropic" },
+  { id: "claude-fable-5-2", name: "Claude Fable 5.2", provider: "Anthropic" },
+  // Z.AI
+  { id: "glm-5", name: "GLM-5", provider: "Z.AI" },
+  { id: "glm-5-turbo", name: "GLM-5 Turbo", provider: "Z.AI" },
+  { id: "glm-5.3-flash", name: "GLM-5.3 Flash", provider: "Z.AI" },
+  { id: "glm-5.4", name: "GLM-5.4", provider: "Z.AI" },
+];
+
 export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -89,6 +126,9 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
   const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
   const [pool, setPool] = useState<AgentPoolStatusDTO | null>(null);
   const [poolScaling, setPoolScaling] = useState(false);
+  const [modelProxyModels, setModelProxyModels] =
+    useState<ModelProxyModelOption[]>(DEFAULT_MODELPROXY_MODELS);
+  const [loadingMpModels, setLoadingMpModels] = useState(false);
 
   // Secret fields (empty = keep existing)
   const [llmApiKey, setLlmApiKey] = useState("");
@@ -315,7 +355,14 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
     try {
       const res =
         kind === "llm"
-          ? await api.testAdminAiLlm(token)
+          ? await api.testAdminAiLlm(token, {
+              llmProvider: config.llmProvider,
+              llmModel: config.llmModel,
+              apiKey:
+                config.llmProvider === "modelproxy"
+                  ? modelProxyApiKey.trim() || undefined
+                  : llmApiKey.trim() || undefined,
+            })
           : kind === "jira"
             ? await api.testAdminAiJira(token)
             : await api.testAdminAiConfluence(token);
@@ -328,6 +375,21 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
       onError(err instanceof Error ? err.message : "Ошибка проверки соединения");
     } finally {
       setTesting(null);
+    }
+  };
+
+  const handleLoadModelProxyModels = async () => {
+    setLoadingMpModels(true);
+    try {
+      const res = await api.fetchModelProxyModels(token, modelProxyApiKey.trim() || undefined);
+      if (res.models.length > 0) {
+        setModelProxyModels(res.models);
+        onNotice(`Загружено моделей из ModelProxy API: ${res.models.length}`);
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Не удалось загрузить список моделей ModelProxy");
+    } finally {
+      setLoadingMpModels(false);
     }
   };
 
@@ -719,7 +781,25 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
             <select
               data-testid="admin-ai-llm-provider"
               value={config.llmProvider}
-              onChange={(e) => patchLocal("llmProvider", e.target.value as LlmProviderType)}
+              onChange={(e) => {
+                const next = e.target.value as LlmProviderType;
+                setConfig((prev) => {
+                  if (!prev) return prev;
+                  if (next === "modelproxy") {
+                    const known = modelProxyModels.some((m) => m.id === prev.llmModel);
+                    return {
+                      ...prev,
+                      llmProvider: next,
+                      llmModel: known ? prev.llmModel : "gpt-5.6-luna",
+                      modelProxyUrl:
+                        !prev.modelProxyUrl || prev.modelProxyUrl === "http://localhost:8090/v1"
+                          ? "https://api.modelproxy.org/v1"
+                          : prev.modelProxyUrl,
+                    };
+                  }
+                  return { ...prev, llmProvider: next };
+                });
+              }}
               className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
             >
               {LLM_PROVIDER_OPTIONS.map((opt) => (
@@ -730,17 +810,78 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
             </select>
           </label>
 
-          <label className="space-y-1 text-xs">
-            <span className="text-slate-300">Основная модель</span>
-            <input
-              type="text"
-              data-testid="admin-ai-llm-model"
-              value={config.llmModel}
-              onChange={(e) => patchLocal("llmModel", e.target.value)}
-              placeholder="qwen2.5:7b / openai/gpt-4o-mini / claude-sonnet-4-20250514"
-              className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
-            />
-          </label>
+          {config.llmProvider === "modelproxy" ? (
+            <>
+              <div className="space-y-1 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Модель ModelProxy</span>
+                  <button
+                    type="button"
+                    data-testid="admin-ai-modelproxy-refresh-models"
+                    disabled={loadingMpModels || (!modelProxyApiKey.trim() && !config.hasModelProxyApiKey)}
+                    onClick={() => void handleLoadModelProxyModels()}
+                    className="inline-flex items-center gap-1 text-[11px] text-sky-300 hover:text-sky-200 disabled:opacity-40 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingMpModels ? "animate-spin" : ""}`} />
+                    Обновить список по ключу
+                  </button>
+                </div>
+                <select
+                  data-testid="admin-ai-llm-model"
+                  value={config.llmModel}
+                  onChange={(e) => patchLocal("llmModel", e.target.value)}
+                  className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
+                >
+                  {!modelProxyModels.some((m) => m.id === config.llmModel) && config.llmModel && (
+                    <option value={config.llmModel}>{config.llmModel}</option>
+                  )}
+                  {Array.from(new Set(modelProxyModels.map((m) => m.provider))).map((provider) => (
+                    <optgroup key={provider} label={provider}>
+                      {modelProxyModels
+                        .filter((m) => m.provider === provider)
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.id})
+                          </option>
+                        ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+
+              <label className="space-y-1 text-xs md:col-span-2">
+                <span className="text-slate-300">
+                  API-ключ ModelProxy{" "}
+                  {config.hasModelProxyApiKey
+                    ? "(сохранён в БД, оставьте пустым чтобы не менять)"
+                    : "(получить на modelproxy.org)"}
+                </span>
+                <input
+                  type="password"
+                  data-testid="admin-ai-modelproxy-key"
+                  value={modelProxyApiKey}
+                  onChange={(e) => setModelProxyApiKey(e.target.value)}
+                  placeholder={config.hasModelProxyApiKey ? "••••••••••••" : "mp-..."}
+                  className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
+                />
+                <span className="block text-[11px] text-slate-400">
+                  Endpoint настроен автоматически по гайду ModelProxy: <code>https://api.modelproxy.org/v1</code>
+                </span>
+              </label>
+            </>
+          ) : (
+            <label className="space-y-1 text-xs">
+              <span className="text-slate-300">Основная модель</span>
+              <input
+                type="text"
+                data-testid="admin-ai-llm-model"
+                value={config.llmModel}
+                onChange={(e) => patchLocal("llmModel", e.target.value)}
+                placeholder="qwen2.5:7b / openai/gpt-4o-mini / claude-sonnet-4-20250514"
+                className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
+              />
+            </label>
+          )}
 
           {config.llmProvider !== "modelproxy" &&
             config.llmProvider !== "oauth_subscription" &&
@@ -794,64 +935,18 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
             </>
           )}
 
-          {config.llmProvider === "modelproxy" && (
-            <>
-              <label className="space-y-1 text-xs">
-                <span className="text-slate-300">ModelProxy Base URL</span>
-                <input
-                  type="text"
-                  data-testid="admin-ai-modelproxy-url"
-                  value={config.modelProxyUrl}
-                  onChange={(e) => patchLocal("modelProxyUrl", e.target.value)}
-                  placeholder="http://localhost:8090/v1"
-                  className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-slate-300">
-                  ModelProxy API Key {config.hasModelProxyApiKey ? "(сохранён)" : ""}
-                </span>
-                <input
-                  type="password"
-                  value={modelProxyApiKey}
-                  onChange={(e) => setModelProxyApiKey(e.target.value)}
-                  placeholder={config.hasModelProxyApiKey ? "••••••••••••" : "mp-..."}
-                  className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-slate-300">ModelProxy Profile (X-ModelProxy-Profile)</span>
-                <input
-                  type="text"
-                  value={config.modelProxyProfile}
-                  onChange={(e) => patchLocal("modelProxyProfile", e.target.value)}
-                  placeholder="default / corp-fast / reasoning"
-                  className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="text-slate-300">Target Provider Header (X-ModelProxy-Provider)</span>
-                <input
-                  type="text"
-                  value={config.modelProxyProviderHeader}
-                  onChange={(e) => patchLocal("modelProxyProviderHeader", e.target.value)}
-                  placeholder="опционально: openai / anthropic / ollama / openrouter"
-                  className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
-                />
-              </label>
-            </>
+          {config.llmProvider !== "modelproxy" && (
+            <label className="space-y-1 text-xs md:col-span-2">
+              <span className="text-slate-300">Fallback-модели (через запятую, при сбое основной)</span>
+              <input
+                type="text"
+                value={fallbackModelsText}
+                onChange={(e) => setFallbackModelsText(e.target.value)}
+                placeholder="gpt-4o-mini, anthropic/claude-3.5-haiku, qwen2.5:7b"
+                className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
+              />
+            </label>
           )}
-
-          <label className="space-y-1 text-xs md:col-span-2">
-            <span className="text-slate-300">Fallback-модели (через запятую, при сбое основной)</span>
-            <input
-              type="text"
-              value={fallbackModelsText}
-              onChange={(e) => setFallbackModelsText(e.target.value)}
-              placeholder="gpt-4o-mini, anthropic/claude-3.5-haiku, qwen2.5:7b"
-              className="w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2 text-xs text-white"
-            />
-          </label>
         </div>
 
         {/* OAuth 2.0 Subscription Block */}

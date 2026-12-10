@@ -1,3 +1,4 @@
+import https from "node:https";
 import type { FastifyInstance } from "fastify";
 import { desc, eq } from "drizzle-orm";
 import {
@@ -24,25 +25,83 @@ import { recordAuditLog } from "../services/audit.js";
 import { validateOutboundUrl } from "../services/url-guard.js";
 import { requireUser } from "./auth.js";
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 async function fetchWithOptionalInsecureTls(
   url: string,
   init: RequestInit,
   allowSelfSignedTls: boolean,
 ): Promise<Response> {
-  if (!allowSelfSignedTls) {
+  if (!allowSelfSignedTls || !url.startsWith("https://")) {
     return fetch(url, init);
   }
-  const prev = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-  try {
-    return await fetch(url, init);
-  } finally {
-    if (prev === undefined) {
-      delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    } else {
-      process.env.NODE_TLS_REJECT_UNAUTHORIZED = prev;
+  return new Promise<Response>((resolve, reject) => {
+    const parsed = new URL(url);
+    const reqHeaders: Record<string, string> = {};
+    if (init.headers) {
+      const h = new Headers(init.headers);
+      h.forEach((v, k) => {
+        reqHeaders[k] = v;
+      });
     }
-  }
+    const req = https.request(
+      parsed,
+      {
+        method: init.method ?? "GET",
+        headers: reqHeaders,
+        rejectUnauthorized: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        });
+        res.on("end", () => {
+          const responseHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) responseHeaders.append(k, item);
+            } else if (typeof v === "string") {
+              responseHeaders.set(k, v);
+            }
+          }
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: res.statusCode ?? 500,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders,
+            }),
+          );
+        });
+        res.on("error", reject);
+      },
+    );
+
+    const onAbort = () => {
+      req.destroy(init.signal?.reason instanceof Error ? init.signal.reason : new Error("Request aborted"));
+    };
+    if (init.signal) {
+      if (init.signal.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal.addEventListener("abort", onAbort, { once: true });
+      req.on("close", () => init.signal?.removeEventListener("abort", onAbort));
+    }
+
+    req.on("error", reject);
+    if (typeof init.body === "string" || init.body instanceof Uint8Array) {
+      req.write(init.body);
+    }
+    req.end();
+  });
 }
 
 async function resolvePlushkinControl(): Promise<{ baseUrl: string; secret: string } | null> {
@@ -215,10 +274,11 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       const { code, state, error, error_description } = request.query;
       if (error) {
         return reply
+          .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
           .type("text/html; charset=utf-8")
           .code(400)
           .send(
-            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fff;padding:24px"><h2>Ошибка OAuth авторизации</h2><p>${String(error)}: ${String(error_description ?? "")}</p></body></html>`,
+            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fff;padding:24px"><h2>Ошибка OAuth авторизации</h2><p>${escapeHtml(String(error))}: ${escapeHtml(String(error_description ?? ""))}</p></body></html>`,
           );
       }
       if (!code || !state) {
@@ -323,10 +383,11 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       } catch (err) {
         const msg = err instanceof Error ? err.message : "OAuth exchange failed";
         return reply
+          .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
           .type("text/html; charset=utf-8")
           .code(502)
           .send(
-            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fda4af;padding:24px"><h2>Не удалось обменять OAuth-код</h2><p>${msg}</p></body></html>`,
+            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fda4af;padding:24px"><h2>Не удалось обменять OAuth-код</h2><p>${escapeHtml(msg)}</p></body></html>`,
           );
       }
     },
@@ -377,42 +438,70 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       return reply.code(400).send({ error: "Не указан OAuth Token URL" });
     }
 
-    const body = new URLSearchParams({
-      grant_type: "authorization_code",
-      code: parsed.data.code,
-      redirect_uri: pkce.redirectUri,
-      code_verifier: pkce.codeVerifier,
-    });
-    if (runtime.oauthClientId) body.set("client_id", runtime.oauthClientId);
-    if (runtime.oauthClientSecret) body.set("client_secret", runtime.oauthClientSecret);
+    let accessToken = "";
+    let refreshToken: string | null = null;
+    let expiresAt: Date | null = null;
 
-    const res = await fetch(tokenUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        accept: "application/json",
-      },
-      body: body.toString(),
-      signal: AbortSignal.timeout(15_000),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-      error_description?: string;
-      error?: string;
-    };
-    if (!res.ok || !data.access_token) {
-      return reply.code(502).send({
-        error: data.error_description || data.error || `OAuth token endpoint HTTP ${res.status}`,
+    if (runtime.oauthPreset === "openrouter_oauth") {
+      const res = await fetch(tokenUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          code: parsed.data.code,
+          code_verifier: pkce.codeVerifier,
+          code_challenge_method: "S256",
+        }),
+        signal: AbortSignal.timeout(15_000),
       });
+      const data = (await res.json().catch(() => ({}))) as { key?: string; error?: string };
+      if (!res.ok || !data.key) {
+        return reply.code(502).send({
+          error: data.error || `OpenRouter OAuth HTTP ${res.status}`,
+        });
+      }
+      accessToken = data.key;
+    } else {
+      const body = new URLSearchParams({
+        grant_type: "authorization_code",
+        code: parsed.data.code,
+        redirect_uri: pkce.redirectUri,
+        code_verifier: pkce.codeVerifier,
+      });
+      if (runtime.oauthClientId) body.set("client_id", runtime.oauthClientId);
+      if (runtime.oauthClientSecret) body.set("client_secret", runtime.oauthClientSecret);
+
+      const res = await fetch(tokenUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json",
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error_description?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.access_token) {
+        return reply.code(502).send({
+          error: data.error_description || data.error || `OAuth token endpoint HTTP ${res.status}`,
+        });
+      }
+      accessToken = data.access_token;
+      refreshToken = data.refresh_token ?? null;
+      if (typeof data.expires_in === "number" && data.expires_in > 0) {
+        expiresAt = new Date(Date.now() + data.expires_in * 1000);
+      }
     }
 
     const updated = await saveOAuthTokens({
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token ?? null,
-      expiresAt:
-        typeof data.expires_in === "number" ? new Date(Date.now() + data.expires_in * 1000) : null,
+      accessToken,
+      refreshToken,
+      expiresAt,
       accountLabel: parsed.data.accountLabel,
       updatedById: auth.sub,
     });
@@ -429,6 +518,67 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
     return reply.send({ ok: true, config: updated });
   });
 
+  // Получение каталога моделей ModelProxy (живой GET /v1/models по ключу + актуальный встроенный список)
+  app.post("/api/v1/admin/ai-config/modelproxy/models", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const body = (request.body ?? {}) as { apiKey?: string };
+    const cfg = await getRuntimeAiConfig();
+    const apiKey = body.apiKey?.trim() || cfg.modelProxyApiKey || cfg.llmApiKey;
+    const rawUrl = (cfg.modelProxyUrl || "").trim();
+    const baseUrl = (
+      !rawUrl || rawUrl === "http://localhost:8090/v1"
+        ? "https://api.modelproxy.org/v1"
+        : rawUrl
+    ).replace(/\/+$/, "");
+
+    if (!apiKey) {
+      return reply.code(400).send({
+        ok: false,
+        error: "Введите API-ключ ModelProxy (mp-...), чтобы загрузить список доступных моделей",
+      });
+    }
+
+    try {
+      const res = await fetch(`${baseUrl}/models`, {
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          accept: "application/json",
+        },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        return reply.code(502).send({
+          ok: false,
+          error: `ModelProxy HTTP ${res.status}: ${text.slice(0, 200)}`,
+        });
+      }
+      const data = (await res.json()) as {
+        data?: Array<{ id?: string; owned_by?: string }>;
+      };
+      const models = (data.data ?? [])
+        .filter((m) => typeof m.id === "string" && m.id.trim().length > 0)
+        .map((m) => ({
+          id: m.id!.trim(),
+          name: m.id!.trim(),
+          provider: m.owned_by || (m.id!.startsWith("claude") ? "Anthropic" : m.id!.startsWith("glm") ? "Z.AI" : "OpenAI"),
+        }))
+        .sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+
+      return reply.send({ ok: true, models, source: "live" });
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : "Не удалось загрузить модели ModelProxy",
+      });
+    }
+  });
+
   // Проверка подключения LLM (поддерживает все 7 режимов: OpenAI-compat, OpenRouter, ModelProxy, OAuth, Anthropic, Gemini, local_heuristic)
   app.post("/api/v1/admin/ai-config/test-llm", async (request, reply) => {
     const auth = await requireUser(request, reply);
@@ -437,8 +587,16 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       return reply.code(403).send({ error: "Доступ только для администраторов" });
     }
 
+    const body = (request.body ?? {}) as {
+      llmProvider?: string;
+      llmModel?: string;
+      apiKey?: string;
+    };
     const cfg = await getRuntimeAiConfig();
-    if (cfg.llmProvider === "local_heuristic") {
+    const effectiveProvider = (body.llmProvider as typeof cfg.llmProvider) || cfg.llmProvider;
+    const effectiveModel = body.llmModel?.trim() || cfg.llmModel;
+
+    if (effectiveProvider === "local_heuristic") {
       return reply.send({
         ok: true,
         provider: "local_heuristic",
@@ -448,8 +606,9 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
     }
 
     try {
-      if (cfg.llmProvider === "anthropic") {
-        if (!cfg.llmApiKey) {
+      if (effectiveProvider === "anthropic") {
+        const key = body.apiKey?.trim() || cfg.llmApiKey;
+        if (!key) {
           return reply.code(400).send({ ok: false, error: "Не задан API-ключ Anthropic" });
         }
         const base = (cfg.llmBaseUrl || "https://api.anthropic.com/v1").replace(/\/+$/, "");
@@ -457,11 +616,11 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-api-key": cfg.llmApiKey,
+            "x-api-key": key,
             "anthropic-version": "2023-06-01",
           },
           body: JSON.stringify({
-            model: cfg.llmModel || "claude-sonnet-4-20250514",
+            model: effectiveModel || "claude-sonnet-4-20250514",
             max_tokens: 16,
             messages: [{ role: "user", content: "Ответь словом OK" }],
           }),
@@ -471,17 +630,18 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
           const text = await res.text().catch(() => "");
           return reply.code(502).send({ ok: false, error: `Anthropic HTTP ${res.status}: ${text.slice(0, 200)}` });
         }
-        return reply.send({ ok: true, provider: "anthropic", model: cfg.llmModel, detail: "Anthropic API доступен" });
+        return reply.send({ ok: true, provider: "anthropic", model: effectiveModel, detail: "Anthropic API доступен" });
       }
 
-      if (cfg.llmProvider === "gemini") {
-        if (!cfg.llmApiKey) {
+      if (effectiveProvider === "gemini") {
+        const key = body.apiKey?.trim() || cfg.llmApiKey;
+        if (!key) {
           return reply.code(400).send({ ok: false, error: "Не задан API-ключ Google Gemini" });
         }
         const base = (cfg.llmBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
-        const model = cfg.llmModel || "gemini-2.5-flash";
+        const model = effectiveModel || "gemini-2.5-flash";
         const res = await fetch(
-          `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.llmApiKey)}`,
+          `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
           {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -500,24 +660,30 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
 
       // OpenAI-compatible / OpenRouter / ModelProxy / OAuth Subscription
       let baseUrl = cfg.llmBaseUrl;
-      let token = cfg.llmApiKey;
+      let token = body.apiKey?.trim() || cfg.llmApiKey;
       const headers: Record<string, string> = {
         "content-type": "application/json",
         ...cfg.llmCustomHeaders,
       };
 
-      if (cfg.llmProvider === "openrouter") {
+      if (effectiveProvider === "openrouter") {
         baseUrl = cfg.llmBaseUrl || "https://openrouter.ai/api/v1";
         if (cfg.openRouterSiteUrl) headers["HTTP-Referer"] = cfg.openRouterSiteUrl;
         if (cfg.openRouterAppName) headers["X-Title"] = cfg.openRouterAppName;
-      } else if (cfg.llmProvider === "modelproxy") {
-        baseUrl = cfg.modelProxyUrl || "http://localhost:8090/v1";
-        token = cfg.modelProxyApiKey || cfg.llmApiKey;
-        if (cfg.modelProxyProfile) headers["X-ModelProxy-Profile"] = cfg.modelProxyProfile;
-        if (cfg.modelProxyProviderHeader) {
-          headers["X-ModelProxy-Provider"] = cfg.modelProxyProviderHeader;
+      } else if (effectiveProvider === "modelproxy") {
+        const rawMpUrl = (cfg.modelProxyUrl || "").trim();
+        baseUrl =
+          !rawMpUrl || rawMpUrl === "http://localhost:8090/v1"
+            ? "https://api.modelproxy.org/v1"
+            : rawMpUrl;
+        token = body.apiKey?.trim() || cfg.modelProxyApiKey || cfg.llmApiKey;
+        if (!token) {
+          return reply.code(400).send({
+            ok: false,
+            error: "Укажите API-ключ ModelProxy (mp-...)",
+          });
         }
-      } else if (cfg.llmProvider === "oauth_subscription") {
+      } else if (effectiveProvider === "oauth_subscription") {
         const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === cfg.oauthPreset);
         baseUrl = cfg.oauthApiBaseUrl || preset?.apiBaseUrl || cfg.llmBaseUrl;
         token = cfg.oauthAccessToken;
@@ -534,31 +700,70 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       }
 
       const normalizedBase = baseUrl.replace(/\/+$/, "");
-      const res = await fetch(`${normalizedBase}/chat/completions`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model: cfg.llmModel || "gpt-4o-mini",
-          max_tokens: 16,
-          temperature: 0,
-          messages: [{ role: "user", content: "Reply with OK" }],
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
+      const modelToSend =
+        effectiveModel || (effectiveProvider === "modelproxy" ? "gpt-5.6-luna" : "gpt-4o-mini");
+      const protocol =
+        effectiveProvider === "oauth_subscription" ? cfg.oauthApiProtocol : "openai";
+
+      let res: Response;
+      if (protocol === "anthropic") {
+        const anthropicHeaders: Record<string, string> = {
+          ...headers,
+          "anthropic-version": "2023-06-01",
+        };
+        if (token && !anthropicHeaders["x-api-key"]) {
+          anthropicHeaders["x-api-key"] = token;
+        }
+        res = await fetch(`${normalizedBase}/messages`, {
+          method: "POST",
+          headers: anthropicHeaders,
+          body: JSON.stringify({
+            model: modelToSend,
+            max_tokens: 16,
+            messages: [{ role: "user", content: "Reply with OK" }],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+      } else if (protocol === "gemini") {
+        res = await fetch(
+          `${normalizedBase}/models/${encodeURIComponent(modelToSend)}:generateContent`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: "Reply with OK" }] }],
+              generationConfig: { maxOutputTokens: 16, temperature: 0 },
+            }),
+            signal: AbortSignal.timeout(15_000),
+          },
+        );
+      } else {
+        res = await fetch(`${normalizedBase}/chat/completions`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model: modelToSend,
+            max_tokens: 16,
+            temperature: 0,
+            messages: [{ role: "user", content: "Reply with OK" }],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+      }
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         return reply.code(502).send({
           ok: false,
-          error: `${cfg.llmProvider} HTTP ${res.status}: ${text.slice(0, 240)}`,
+          error: `${effectiveProvider} HTTP ${res.status}: ${text.slice(0, 240)}`,
         });
       }
 
       return reply.send({
         ok: true,
-        provider: cfg.llmProvider,
-        model: cfg.llmModel,
-        detail: `Успешный ответ от ${cfg.llmProvider} (${normalizedBase})`,
+        provider: effectiveProvider,
+        model: modelToSend,
+        detail: `Успешный ответ от ${effectiveProvider} (${modelToSend})`,
       });
     } catch (err) {
       return reply.code(502).send({

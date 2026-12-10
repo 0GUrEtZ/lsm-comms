@@ -90,12 +90,25 @@ function startMockIntegrationsServer() {
       // ignore
     }
 
-    // ModelProxy endpoint
+    // ModelProxy endpoints (/v1/models & /v1/chat/completions)
+    if (url.pathname === "/modelproxy/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: "gpt-5.6-luna", owned_by: "OpenAI" },
+            { id: "claude-sonnet-4-6", owned_by: "Anthropic" },
+            { id: "glm-5", owned_by: "Z.AI" },
+          ],
+        }),
+      );
+      return;
+    }
+
     if (url.pathname === "/modelproxy/v1/chat/completions") {
       state.modelProxyHeaders = {
-        profile: req.headers["x-modelproxy-profile"] || null,
-        provider: req.headers["x-modelproxy-provider"] || null,
         auth: req.headers.authorization || null,
+        model: json.model || null,
       };
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
@@ -242,16 +255,14 @@ async function main() {
     assert(regCol.ok, "Colleague register failed");
     const colleagueToken = regCol.data.token;
 
-    // 3. Test Admin AI Config: ModelProxy + OAuth2 + Jira + Confluence
+    // 3. Test Admin AI Config: ModelProxy (key + model + live /v1/models) + OAuth2 + Jira + Confluence
     const mpSave = await apiJson("/api/v1/admin/ai-config", {
       method: "PUT",
       token: adminToken,
       body: {
         llmProvider: "modelproxy",
-        llmModel: "gpt-4o-mini",
+        llmModel: "gpt-5.6-luna",
         modelProxyUrl: `${mock.baseUrl}/modelproxy/v1`,
-        modelProxyProfile: "corp-fast",
-        modelProxyProviderHeader: "openrouter",
         modelProxyApiKey: "mp-secret-token-123",
         heartbeatIntervalSec: 20,
         silenceWaitMs: 400,
@@ -275,17 +286,31 @@ async function main() {
     assert(mpSave.data.config.hasJiraToken === true, "Jira token must be saved");
     assert(mpSave.data.config.hasConfluenceToken === true, "Confluence token must be saved");
 
+    const mpModels = await apiJson("/api/v1/admin/ai-config/modelproxy/models", {
+      method: "POST",
+      token: adminToken,
+      body: {},
+    });
+    assert(
+      mpModels.ok && mpModels.data.models.some((m) => m.id === "gpt-5.6-luna"),
+      `ModelProxy models fetch failed: ${JSON.stringify(mpModels.data)}`,
+    );
+
     const testMp = await apiJson("/api/v1/admin/ai-config/test-llm", {
       method: "POST",
       token: adminToken,
+      body: { llmProvider: "modelproxy", llmModel: "gpt-5.6-luna" },
     });
     assert(testMp.ok && testMp.data.ok, `ModelProxy test failed: ${JSON.stringify(testMp.data)}`);
     assert(
-      mock.state.modelProxyHeaders?.profile === "corp-fast" &&
-        mock.state.modelProxyHeaders?.provider === "openrouter",
-      `ModelProxy headers mismatch: ${JSON.stringify(mock.state.modelProxyHeaders)}`,
+      mock.state.modelProxyHeaders?.auth === "Bearer mp-secret-token-123" &&
+        mock.state.modelProxyHeaders?.model === "gpt-5.6-luna",
+      `ModelProxy request mismatch: ${JSON.stringify(mock.state.modelProxyHeaders)}`,
     );
-    report.checks.modelProxyRouting = mock.state.modelProxyHeaders;
+    report.checks.modelProxyRouting = {
+      ...mock.state.modelProxyHeaders,
+      modelsLoaded: mpModels.data.models.length,
+    };
 
     // Test OAuth 2.0 PKCE start + direct token + disconnect
     await apiJson("/api/v1/admin/ai-config", {
@@ -470,9 +495,13 @@ async function main() {
       })),
     };
 
-    // Refresh Admin UI pool view and capture screenshot showing live multi-worker pool!
+    // Refresh Admin UI pool view, switch UI dropdown to modelproxy to visually verify clean 2-field setup!
     await page.locator('[data-testid="admin-ai-config-tab"] button:has-text("Обновить")').first().click();
-    await page.waitForTimeout(700);
+    await page.waitForTimeout(500);
+    await page.locator('[data-testid="admin-ai-llm-provider"]').selectOption("modelproxy");
+    await page.locator('[data-testid="admin-ai-modelproxy-key"]').waitFor({ timeout: 5_000 });
+    await page.locator('[data-testid="admin-ai-llm-provider"]').scrollIntoViewIfNeeded();
+    await page.waitForTimeout(300);
     const shot1 = path.join(SCREENSHOT_DIR, "01-admin-plushkin-config.png");
     await page.screenshot({ path: shot1, fullPage: false });
     report.screenshots.push(shot1);
@@ -685,6 +714,7 @@ async function main() {
       token: adminToken,
       body: {
         llmProvider: "local_heuristic",
+        modelProxyUrl: "https://api.modelproxy.org/v1",
         jiraEnabled: false,
         jiraBaseUrl: "",
         confluenceEnabled: false,
