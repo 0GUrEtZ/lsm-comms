@@ -362,7 +362,11 @@ async function runHeartbeatTick(session: PlushkinSession): Promise<void> {
   if (session.mode !== "active_voice") return;
   if (session.isProcessingHeartbeat || session.isProcessingDirect) return;
 
-  const newUtterances = session.transcriptBuffer.slice(session.lastHeartbeatProcessedIndex);
+  const snapshotLen = session.transcriptBuffer.length;
+  const newUtterances = session.transcriptBuffer.slice(
+    session.lastHeartbeatProcessedIndex,
+    snapshotLen,
+  );
   if (newUtterances.length === 0) {
     return;
   }
@@ -371,7 +375,7 @@ async function runHeartbeatTick(session: PlushkinSession): Promise<void> {
   try {
     const cfg = await getPlushkinConfig();
     session.heartbeatTick++;
-    session.lastHeartbeatProcessedIndex = session.transcriptBuffer.length;
+    session.lastHeartbeatProcessedIndex = Math.min(snapshotLen, session.transcriptBuffer.length);
 
     const newLines = newUtterances
       .map((u) => `[${u.startedAt.slice(11, 19)}] ${u.speakerName}: ${u.text}`)
@@ -647,10 +651,12 @@ export async function handleSessionTerminated(
 
 export async function handleCallEnded(payload: AgentCallEndedWebhook): Promise<void> {
   let wasActiveMode = meetingModeHistory.get(payload.meetingId) === "active_voice";
+  meetingModeHistory.delete(payload.meetingId);
   for (const [id, session] of sessions.entries()) {
     if (session.meetingId === payload.meetingId) {
       if (session.mode === "active_voice") wasActiveMode = true;
       if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
+      if (session.speakingDoneTimer) clearTimeout(session.speakingDoneTimer);
       sessions.delete(id);
     }
   }

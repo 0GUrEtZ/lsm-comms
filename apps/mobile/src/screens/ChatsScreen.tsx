@@ -145,6 +145,15 @@ export function ChatsScreen({
           </Pressable>
           {folders.map((folder) => {
             const active = activeFolderId === folder.id;
+            const folderUnread = conversations
+              .filter((c) => {
+                if (c.type === "meeting") return false;
+                return (
+                  folder.conversationIds.includes(c.id) ||
+                  folder.includeTypes.includes(c.type as "dm" | "group" | "channel")
+                );
+              })
+              .reduce((acc, c) => acc + (c.unreadCount || 0), 0);
             return (
               <Pressable
                 key={folder.id}
@@ -153,7 +162,7 @@ export function ChatsScreen({
               >
                 <Text style={[styles.folderChipText, active && styles.folderChipTextActive]}>
                   {folder.name}
-                  {folder.unreadCount > 0 ? ` (${folder.unreadCount})` : ""}
+                  {folderUnread > 0 ? ` (${folderUnread})` : ""}
                 </Text>
               </Pressable>
             );
@@ -203,7 +212,7 @@ export function ChatsScreen({
                   <Text style={styles.rowTitle} numberOfLines={1}>
                     {item.title}
                   </Text>
-                  {item.hasExternalParticipants && (
+                  {(item.hasExternalMember ?? item.hasExternalParticipants) && (
                     <View style={styles.extBadge}>
                       <Text style={styles.extBadgeText}>Внеш.</Text>
                     </View>
@@ -216,7 +225,17 @@ export function ChatsScreen({
               <View style={styles.rowFooter}>
                 <Text style={styles.rowPreview} numberOfLines={1}>
                   {item.lastMessage
-                    ? `${item.lastMessage.senderName}: ${item.lastMessage.content}`
+                    ? `${item.lastMessage.senderName}: ${
+                        item.lastMessage.type === "sticker"
+                          ? "Стикер"
+                          : item.lastMessage.type === "gif"
+                            ? "GIF"
+                            : item.lastMessage.type === "voice"
+                              ? "Голосовое сообщение"
+                              : item.lastMessage.type === "media" || item.lastMessage.type === "file"
+                                ? item.lastMessage.content?.trim() || "Файл"
+                                : item.lastMessage.content
+                      }`
                     : "Нет сообщений"}
                 </Text>
                 {item.unreadCount > 0 && (
@@ -232,12 +251,27 @@ export function ChatsScreen({
         )}
       />
 
-      <Modal visible={newChatModalOpen} animationType="slide" transparent>
+      <Modal
+        visible={newChatModalOpen}
+        animationType="slide"
+        transparent
+        onRequestClose={() => {
+          setNewChatModalOpen(false);
+          setGroupTitle("");
+          setSelectedMemberIds([]);
+        }}
+      >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Новый чат</Text>
-              <Pressable onPress={() => setNewChatModalOpen(false)}>
+              <Pressable
+                onPress={() => {
+                  setNewChatModalOpen(false);
+                  setGroupTitle("");
+                  setSelectedMemberIds([]);
+                }}
+              >
                 <Ionicons name="close" size={22} color={COLORS.textMuted} />
               </Pressable>
             </View>

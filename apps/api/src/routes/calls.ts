@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lt, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
   inviteToCallSchema,
@@ -471,7 +471,39 @@ export async function cancelAllRingingInvitesForCall(
   }
 }
 
+let staleCallReaperTimer: NodeJS.Timeout | null = null;
+
+async function reapStaleRingingCalls(): Promise<void> {
+  const cutoff = new Date(Date.now() - MISSED_CALL_TIMEOUT_MS - 10_000);
+  const now = new Date();
+  try {
+    await db
+      .update(callSessions)
+      .set({ status: "ended", endedAt: now })
+      .where(
+        and(
+          eq(callSessions.kind, "direct_call"),
+          eq(callSessions.status, "ringing"),
+          lt(callSessions.createdAt, cutoff),
+        ),
+      );
+    await db
+      .update(callInvites)
+      .set({ status: "missed", respondedAt: now })
+      .where(and(eq(callInvites.status, "ringing"), lt(callInvites.createdAt, cutoff)));
+  } catch {
+    // ignore transient DB error during startup/reap
+  }
+}
+
 export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
+  void reapStaleRingingCalls();
+  if (!staleCallReaperTimer) {
+    staleCallReaperTimer = setInterval(() => {
+      void reapStaleRingingCalls();
+    }, 30_000);
+    staleCallReaperTimer.unref();
+  }
   app.post<{ Params: { id: string } }>(
     "/api/v1/conversations/:id/call",
     async (request, reply) => {
@@ -1280,6 +1312,8 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
     const auth = await requireUser(request, reply);
     if (!auth) return;
 
+    const activeCutoff = new Date(Date.now() - MISSED_CALL_TIMEOUT_MS - 20_000);
+
     const [directRows, inviteRows] = await Promise.all([
       db
         .select({
@@ -1307,6 +1341,7 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
             eq(callSessions.kind, "direct_call"),
             eq(callSessions.status, "ringing"),
             ne(callSessions.createdById, auth.sub),
+            gte(callSessions.createdAt, activeCutoff),
           ),
         )
         .orderBy(desc(callSessions.createdAt)),
@@ -1331,6 +1366,7 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
             eq(callInvites.inviteeId, auth.sub),
             eq(callInvites.status, "ringing"),
             ne(callSessions.status, "ended"),
+            gte(callInvites.createdAt, activeCutoff),
           ),
         )
         .orderBy(desc(callInvites.createdAt)),

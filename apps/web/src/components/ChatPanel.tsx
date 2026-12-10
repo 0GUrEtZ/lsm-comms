@@ -12,7 +12,7 @@ import {
   ArrowLeft,
   Bot,
   CalendarClock,
-  CheckCheck,
+  Check,
   ChevronDown,
   Clock,
   Download,
@@ -256,7 +256,39 @@ interface ChatPanelProps {
     displayName: string;
     mode: "passive_notetaker" | "active_voice";
     status: string;
+    detail?: string | null;
   }) => void;
+}
+
+const DRAFT_STORAGE_PREFIX = "lsm_chat_draft_v1:";
+const draftMemoryMap = new Map<string, string>();
+
+function loadChatDraft(conversationId: string): string {
+  const mem = draftMemoryMap.get(conversationId);
+  if (mem !== undefined) return mem;
+  try {
+    return window.sessionStorage.getItem(`${DRAFT_STORAGE_PREFIX}${conversationId}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveChatDraft(conversationId: string, value: string): void {
+  if (value) {
+    draftMemoryMap.set(conversationId, value);
+    try {
+      window.sessionStorage.setItem(`${DRAFT_STORAGE_PREFIX}${conversationId}`, value);
+    } catch {
+      // ignore storage quota errors
+    }
+  } else {
+    draftMemoryMap.delete(conversationId);
+    try {
+      window.sessionStorage.removeItem(`${DRAFT_STORAGE_PREFIX}${conversationId}`);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function ChatPanel({
@@ -276,8 +308,12 @@ export function ChatPanel({
   onAgentStatusEvent,
 }: ChatPanelProps) {
   const [messages, setMessages] = useState<ChatMessageDTO[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [unreadBelowCount, setUnreadBelowCount] = useState(0);
   const [loadedConversationId, setLoadedConversationId] = useState<string | null>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => loadChatDraft(conversationId));
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -307,7 +343,8 @@ export function ChatPanel({
   const endRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const textInputRef = useRef<HTMLInputElement>(null);
+  const textInputRef = useRef<HTMLTextAreaElement>(null);
+  const mediaPickerWrapRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const highlightTimerRef = useRef<number | null>(null);
@@ -345,7 +382,44 @@ export function ChatPanel({
     const nearBottom = distanceFromBottom <= 140;
     isNearBottomRef.current = nearBottom;
     setShowScrollDownBtn(distanceFromBottom > 240);
+    if (nearBottom) {
+      setUnreadBelowCount(0);
+    }
   }, []);
+
+  const handleLoadOlderMessages = useCallback(async () => {
+    if (!hasMoreOlder || !olderCursor || loadingOlder || activeSearchQueryRef.current) return;
+    const el = listRef.current;
+    const prevScrollHeight = el?.scrollHeight ?? 0;
+    const prevScrollTop = el?.scrollTop ?? 0;
+    setLoadingOlder(true);
+    try {
+      const res = await api.listMessages(token, conversationId, {
+        before: olderCursor,
+        limit: 100,
+      });
+      setHasMoreOlder(Boolean(res.hasMore));
+      setOlderCursor(res.nextCursor ?? null);
+      if (res.messages.length > 0) {
+        setMessages((prev) => {
+          const existing = new Set(prev.map((m) => m.id));
+          const older = res.messages.filter((m) => !existing.has(m.id));
+          return [...older, ...prev];
+        });
+        requestAnimationFrame(() => {
+          const container = listRef.current;
+          if (container) {
+            const diff = container.scrollHeight - prevScrollHeight;
+            container.scrollTop = prevScrollTop + diff;
+          }
+        });
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [conversationId, hasMoreOlder, loadingOlder, olderCursor, token]);
 
   const handleMediaLoadScroll = useCallback(() => {
     if (activeSearchQueryRef.current) return;
@@ -385,12 +459,16 @@ export function ChatPanel({
   useEffect(() => {
     let active = true;
     setMessages([]);
+    setHasMoreOlder(false);
+    setOlderCursor(null);
+    setLoadingOlder(false);
+    setUnreadBelowCount(0);
     setLoadedConversationId(null);
     initialScrollDoneRef.current = false;
     isNearBottomRef.current = true;
     setShowScrollDownBtn(false);
     setError(null);
-    setText("");
+    setText(loadChatDraft(conversationId));
     setLightboxAtt(null);
     setReplyTo(null);
     setOpenPickerMessageId(null);
@@ -422,10 +500,12 @@ export function ChatPanel({
     };
 
     api
-      .listMessages(token, conversationId)
+      .listMessages(token, conversationId, { limit: 100 })
       .then((res) => {
         if (active) {
           setMessages(res.messages);
+          setHasMoreOlder(Boolean(res.hasMore));
+          setOlderCursor(res.nextCursor ?? null);
           setLoadedConversationId(conversationId);
         }
       })
@@ -459,7 +539,13 @@ export function ChatPanel({
     socket.on("message:new", (msg) => {
       if (msg.conversationId !== conversationId) return;
       if (activeSearchQueryRef.current) return;
-      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === msg.id)) return prev;
+        if (!isNearBottomRef.current && msg.senderId !== currentUserIdRef.current) {
+          setUnreadBelowCount((c) => c + 1);
+        }
+        return [...prev, msg];
+      });
     });
 
     socket.on("message:reaction", (payload) => {
@@ -531,6 +617,14 @@ export function ChatPanel({
         .then((res) => {
           if (!active) return;
           lastFetchedQueryRef.current = trimmed;
+          if (!trimmed) {
+            initialScrollDoneRef.current = false;
+            setHasMoreOlder(Boolean(res.hasMore));
+            setOlderCursor(res.nextCursor ?? null);
+          } else {
+            setHasMoreOlder(false);
+            setOlderCursor(null);
+          }
           setMessages(res.messages);
         })
         .catch((err) => {
@@ -585,6 +679,49 @@ export function ChatPanel({
       }
     };
   }, []);
+
+  const draftConvIdRef = useRef(conversationId);
+
+  // Persist draft per conversation + auto-resize textarea
+  useEffect(() => {
+    if (draftConvIdRef.current !== conversationId) {
+      draftConvIdRef.current = conversationId;
+      return;
+    }
+    saveChatDraft(conversationId, text);
+    const ta = textInputRef.current;
+    if (ta) {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.min(ta.scrollHeight, 128)}px`;
+    }
+  }, [conversationId, text]);
+
+  // Close open reaction popover or media picker on outside click
+  useEffect(() => {
+    if (!openPickerMessageId && !mediaPickerOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        openPickerMessageId &&
+        target &&
+        !target.closest('[data-testid="reaction-picker-popover"]') &&
+        !target.closest('[data-testid="react-picker-btn"]')
+      ) {
+        setOpenPickerMessageId(null);
+      }
+      if (
+        mediaPickerOpen &&
+        mediaPickerWrapRef.current &&
+        target &&
+        !mediaPickerWrapRef.current.contains(target) &&
+        !target.closest('[data-testid="chat-media-picker-btn"]')
+      ) {
+        setMediaPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [openPickerMessageId, mediaPickerOpen]);
 
   useEffect(() => {
     if (
@@ -749,6 +886,7 @@ export function ChatPanel({
           replyToId: replyTo?.id,
         },
       );
+      isNearBottomRef.current = true;
       setMessages((prev) =>
         prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
       );
@@ -873,7 +1011,7 @@ export function ChatPanel({
     }
   }
 
-  function handleComposerPaste(e: React.ClipboardEvent<HTMLInputElement>) {
+  function handleComposerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     if (!canPost) return;
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -1371,6 +1509,26 @@ export function ChatPanel({
           onScroll={handleListScroll}
           className="tg-chat-bg lsm-scroll flex-1 overflow-y-auto px-3 py-3 sm:px-4"
         >
+        {hasMoreOlder && !searchQuery.trim() && (
+          <div className="mb-3 flex justify-center">
+            <button
+              type="button"
+              data-testid="load-older-messages-btn"
+              disabled={loadingOlder}
+              onClick={() => void handleLoadOlderMessages()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-[#17212b]/90 px-3.5 py-1 text-xs font-medium text-sky-300 shadow-sm transition-colors hover:bg-[#1e2d3b] disabled:opacity-50"
+            >
+              {loadingOlder ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Загрузка...</span>
+                </>
+              ) : (
+                <span>Загрузить более ранние сообщения</span>
+              )}
+            </button>
+          </div>
+        )}
         {error && (
           <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-red-500/30 bg-red-950/75 px-3 py-2 text-xs text-red-200 shadow-sm">
             <span>{error}</span>
@@ -1542,8 +1700,9 @@ export function ChatPanel({
           const reactionPickerPopover =
             openPickerMessageId === msg.id && isEmployee ? (
               <div
-                className={`animate-lsm-pop mb-1.5 inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#1c2a3a]/95 px-1.5 py-1 shadow-xl backdrop-blur-md ${
-                  isOutgoing ? "self-end" : "self-start"
+                data-testid="reaction-picker-popover"
+                className={`animate-lsm-pop absolute -top-11 z-20 inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#1c2a3a]/95 px-1.5 py-1 shadow-xl backdrop-blur-md ${
+                  isOutgoing ? "right-0" : "left-0"
                 }`}
               >
                 {QUICK_EMOJIS.map((emoji) => (
@@ -1649,7 +1808,7 @@ export function ChatPanel({
                     </span>
                   )}
                   <span>{timeLabel}</span>
-                  {isOutgoing && <CheckCheck className="h-3.5 w-3.5 text-sky-300/90" />}
+                  {isOutgoing && <Check className="h-3.5 w-3.5 text-sky-200/90" />}
                 </div>
               </div>
 
@@ -1657,7 +1816,7 @@ export function ChatPanel({
             </div>
           ) : (
             <div
-              className={`relative min-w-[88px] px-3 py-2 text-sm shadow-xs transition-shadow ${bubbleSurfaceClass} ${
+              className={`relative min-w-[88px] max-w-full px-3 py-2 text-sm shadow-xs transition-shadow ${bubbleSurfaceClass} ${
                 isHighlighted ? "ring-2 ring-sky-400" : ""
               }`}
             >
@@ -1813,7 +1972,7 @@ export function ChatPanel({
 
               {!isSticker && !isGif && !isRedundantAttachmentName && msg.content && (
                 <div
-                  className={`whitespace-pre-wrap break-words leading-relaxed ${
+                  className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed ${
                     attachments.length > 0 ? "mt-2" : ""
                   }`}
                 >
@@ -1842,7 +2001,7 @@ export function ChatPanel({
                   </span>
                 )}
                 <span>{timeLabel}</span>
-                {isOutgoing && <CheckCheck className="h-3.5 w-3.5 text-sky-300/90" />}
+                {isOutgoing && <Check className="h-3.5 w-3.5 text-sky-200/90" />}
               </div>
             </div>
           );
@@ -1858,7 +2017,7 @@ export function ChatPanel({
                   data-bubble-side="outgoing"
                   className={`group relative flex justify-end ${spacingClass}`}
                 >
-                  <div className="flex max-w-[85%] flex-col items-end sm:max-w-[78%]">
+                  <div className="relative flex min-w-0 max-w-[85%] flex-col items-end sm:max-w-[78%]">
                     {reactionPickerPopover}
                     {bubbleContent}
                   </div>
@@ -1888,7 +2047,7 @@ export function ChatPanel({
                     <div className="w-8 shrink-0" />
                   )}
 
-                  <div className="flex min-w-0 flex-1 flex-col items-start">
+                  <div className="relative flex min-w-0 flex-1 flex-col items-start">
                     {reactionPickerPopover}
                     {bubbleContent}
                   </div>
@@ -1904,10 +2063,19 @@ export function ChatPanel({
           <button
             type="button"
             data-testid="chat-scroll-to-bottom-btn"
-            onClick={() => scrollToBottom("smooth")}
+            onClick={() => {
+              setUnreadBelowCount(0);
+              scrollToBottom("smooth");
+            }}
             title="Прокрутить вниз"
+            aria-label="Прокрутить вниз"
             className="absolute bottom-4 right-4 z-10 inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-[#17212b]/95 text-slate-200 shadow-lg backdrop-blur-sm transition-all hover:bg-[#223243] hover:text-white"
           >
+            {unreadBelowCount > 0 && (
+              <span className="absolute -top-2 -right-1 inline-flex min-w-[20px] items-center justify-center rounded-full bg-[#3390ec] px-1.5 py-0.5 text-[10px] font-bold leading-none text-white shadow">
+                {unreadBelowCount > 99 ? "99+" : unreadBelowCount}
+              </span>
+            )}
             <ChevronDown className="h-5 w-5" />
           </button>
         )}
@@ -1917,7 +2085,7 @@ export function ChatPanel({
       {canPost ? (
         <div className="relative border-t border-white/[0.06] bg-[#17212b]">
           {mediaPickerOpen && (
-            <div className="absolute bottom-full left-3 z-30 mb-2 max-w-[calc(100%-1.5rem)]">
+            <div ref={mediaPickerWrapRef} className="absolute bottom-full left-3 z-30 mb-2 max-w-[calc(100%-1.5rem)]">
               <EmojiStickerGifPicker
                 open={mediaPickerOpen}
                 onClose={handleCloseMediaPicker}
@@ -2041,13 +2209,14 @@ export function ChatPanel({
                 className="hidden"
               />
 
-              <div className="flex flex-1 items-center gap-1 rounded-full border border-white/[0.08] bg-[#0e1621] px-2 py-1 transition focus-within:border-sky-500/60">
+              <div className="flex flex-1 items-end gap-1 rounded-3xl border border-white/[0.08] bg-[#0e1621] px-2 py-1 transition focus-within:border-sky-500/60">
                 <button
                   type="button"
                   data-testid="chat-media-picker-btn"
                   disabled={uploading || sending}
                   onClick={() => setMediaPickerOpen((prev) => !prev)}
                   title="Эмодзи, стикеры и GIF"
+                  aria-label="Эмодзи, стикеры и GIF"
                   className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors disabled:opacity-40 ${
                     mediaPickerOpen
                       ? "bg-sky-500/20 text-sky-300"
@@ -2057,14 +2226,20 @@ export function ChatPanel({
                   <Sticker className="h-4 w-4" />
                 </button>
 
-                <input
+                <textarea
                   ref={textInputRef}
-                  type="text"
+                  rows={1}
                   value={text}
                   onChange={(e) => setText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleSend(e as unknown as React.FormEvent);
+                    }
+                  }}
                   onPaste={handleComposerPaste}
                   placeholder="Написать в чат..."
-                  className="min-w-0 flex-1 bg-transparent px-1.5 py-1 text-sm text-slate-100 placeholder-slate-400 focus:outline-none"
+                  className="max-h-32 min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1.5 text-sm leading-5 text-slate-100 placeholder-slate-400 focus:outline-none"
                 />
 
                 {isEmployee && scheduledMessages.length > 0 && (

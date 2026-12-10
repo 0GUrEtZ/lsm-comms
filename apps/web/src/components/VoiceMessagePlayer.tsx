@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play } from "lucide-react";
 
+let activeVoiceAudio: HTMLAudioElement | null = null;
+
 interface VoiceMessagePlayerProps {
   src: string;
   durationSec?: number | null;
@@ -51,6 +53,14 @@ export function VoiceMessagePlayer({
     if (playing) {
       audio.pause();
     } else {
+      if (activeVoiceAudio && activeVoiceAudio !== audio) {
+        try {
+          activeVoiceAudio.pause();
+        } catch {
+          // ignore
+        }
+      }
+      activeVoiceAudio = audio;
       audio.playbackRate = playbackRate;
       void audio.play().catch(() => {
         setPlaying(false);
@@ -84,7 +94,7 @@ export function VoiceMessagePlayer({
   return (
     <div
       data-testid="voice-message-player"
-      className="flex min-w-[230px] max-w-[300px] items-center gap-2.5 py-0.5"
+      className="flex min-w-[190px] w-full max-w-[300px] items-center gap-2.5 py-0.5"
     >
       <audio
         ref={audioRef}
@@ -127,12 +137,26 @@ export function VoiceMessagePlayer({
 
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div
-          className="flex h-7 items-end gap-[2px]"
+          className="flex h-7 items-end gap-[2px] focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 rounded"
           role="slider"
+          tabIndex={0}
           aria-label="Позиция воспроизведения"
           aria-valuemin={0}
           aria-valuemax={Math.round(effectiveDuration)}
           aria-valuenow={Math.round(currentTime)}
+          onKeyDown={(e) => {
+            const audio = audioRef.current;
+            if (!audio || effectiveDuration <= 0) return;
+            if (e.key === "ArrowRight") {
+              e.preventDefault();
+              audio.currentTime = Math.min(effectiveDuration, audio.currentTime + 5);
+              setCurrentTime(audio.currentTime);
+            } else if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              audio.currentTime = Math.max(0, audio.currentTime - 5);
+              setCurrentTime(audio.currentTime);
+            }
+          }}
         >
           {bars.map((amp, idx) => {
             const heightPct = Math.max(16, Math.min(100, amp));

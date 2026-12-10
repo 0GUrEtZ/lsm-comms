@@ -1,4 +1,5 @@
 import type { AiAgentRuntimeConfigDTO } from "@lsm/shared";
+import { escapeQueryString, fetchWithOptionalInsecureTls, sanitizeKey } from "./http.js";
 
 async function jiraFetch(
   cfg: AiAgentRuntimeConfigDTO,
@@ -18,22 +19,15 @@ async function jiraFetch(
     headers.authorization = `Basic ${Buffer.from(`${cfg.jiraEmailOrUsername}:${cfg.jiraToken}`).toString("base64")}`;
   }
 
-  const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-  if (cfg.jiraAllowSelfSignedTls) {
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-  }
-  try {
-    return await fetch(`${base}${path}`, {
+  return fetchWithOptionalInsecureTls(
+    `${base}${path}`,
+    {
       ...init,
       headers,
       signal: AbortSignal.timeout(15_000),
-    });
-  } finally {
-    if (cfg.jiraAllowSelfSignedTls) {
-      if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
-    }
-  }
+    },
+    Boolean(cfg.jiraAllowSelfSignedTls),
+  );
 }
 
 function buildDescriptionField(cfg: AiAgentRuntimeConfigDTO, text: string): unknown {
@@ -67,13 +61,16 @@ export async function jiraSearchIssues(
 
   const rawQuery = (args.query || "").trim();
   const isJql = /[=~<>]|ORDER BY/i.test(rawQuery);
-  const projectPrefix = cfg.jiraDefaultProjectKey ? `project = "${cfg.jiraDefaultProjectKey}" AND ` : "";
-  const escaped = rawQuery.replace(/"/g, '\\"');
+  const projectKey = sanitizeKey(cfg.jiraDefaultProjectKey || "");
+  const escaped = escapeQueryString(rawQuery);
+  const clauses: string[] = [];
+  if (projectKey) clauses.push(`project = "${projectKey}"`);
+  if (rawQuery) clauses.push(`(summary ~ "${escaped}" OR description ~ "${escaped}")`);
   const jql = isJql
     ? rawQuery
-    : rawQuery
-      ? `${projectPrefix}(summary ~ "${escaped}" OR description ~ "${escaped}") ORDER BY updated DESC`
-      : `${projectPrefix}ORDER BY updated DESC`;
+    : clauses.length > 0
+      ? `${clauses.join(" AND ")} ORDER BY updated DESC`
+      : `ORDER BY updated DESC`;
 
   const maxResults = Math.min(10, Math.max(1, Number(args.maxResults ?? 5)));
   const apiPath =

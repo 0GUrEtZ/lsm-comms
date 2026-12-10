@@ -1,4 +1,5 @@
 import type { AiAgentRuntimeConfigDTO } from "@lsm/shared";
+import { escapeQueryString, fetchWithOptionalInsecureTls, sanitizeKey } from "./http.js";
 
 async function confluenceFetch(
   cfg: AiAgentRuntimeConfigDTO,
@@ -21,22 +22,15 @@ async function confluenceFetch(
     headers.authorization = `Basic ${Buffer.from(`${cfg.confluenceEmailOrUsername}:${cfg.confluenceToken}`).toString("base64")}`;
   }
 
-  const prevTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-  if (cfg.confluenceAllowSelfSignedTls) {
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-  }
-  try {
-    return await fetch(`${base}${apiPrefix}${path}`, {
+  return fetchWithOptionalInsecureTls(
+    `${base}${apiPrefix}${path}`,
+    {
       ...init,
       headers,
       signal: AbortSignal.timeout(15_000),
-    });
-  } finally {
-    if (cfg.confluenceAllowSelfSignedTls) {
-      if (prevTls === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls;
-    }
-  }
+    },
+    Boolean(cfg.confluenceAllowSelfSignedTls),
+  );
 }
 
 function stripHtml(html: string): string {
@@ -61,10 +55,13 @@ export async function confluenceSearch(
     };
   }
 
-  const q = (args.query || "").trim().replace(/"/g, '\\"');
-  const space = (args.spaceKey || cfg.confluenceDefaultSpaceKey || "").trim();
-  const spaceClause = space ? `space = "${space}" AND ` : "";
-  const cql = `${spaceClause}type = page AND text ~ "${q}"`;
+  const rawQ = (args.query || "").trim();
+  const q = escapeQueryString(rawQ);
+  const space = sanitizeKey(args.spaceKey || cfg.confluenceDefaultSpaceKey || "");
+  const clauses: string[] = ["type = page"];
+  if (space) clauses.push(`space = "${space}"`);
+  if (q) clauses.push(`text ~ "${q}"`);
+  const cql = clauses.join(" AND ");
   const limit = Math.min(8, Math.max(1, Number(args.limit ?? 4)));
 
   const res = await confluenceFetch(

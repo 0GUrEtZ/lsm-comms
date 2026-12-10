@@ -47,13 +47,32 @@ async function synthesizeWithPiper(
         { stdio: ["pipe", "ignore", "pipe"] },
       );
       let stderr = "";
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish(new Error("piper timed out"));
+      }, 25_000);
       child.stderr.on("data", (d) => {
         stderr += d.toString();
       });
-      child.on("error", reject);
+      child.stdin.on("error", () => {
+        // Ignore EPIPE when piper exits before stdin closes
+      });
+      child.on("error", (err) => finish(err));
       child.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`piper exited ${code}: ${stderr.slice(0, 180)}`));
+        if (code === 0) finish();
+        else finish(new Error(`piper exited ${code}: ${stderr.slice(0, 180)}`));
       });
       child.stdin.write(text);
       child.stdin.end();

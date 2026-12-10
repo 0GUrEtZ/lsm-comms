@@ -135,6 +135,7 @@ export function ScheduleMessageModal({
             <input
               type="datetime-local"
               data-testid="schedule-datetime-input"
+              min={new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16)}
               value={dateTimeValue}
               onChange={(e) => {
                 setDateTimeValue(e.target.value);

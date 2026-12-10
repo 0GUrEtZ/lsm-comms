@@ -217,40 +217,43 @@ async function callAnthropicStyle(input: {
     .map((m) => m.content)
     .join("\n\n");
 
-  const nonSystem = input.messages
-    .filter((m) => m.role !== "system")
-    .map((m) => {
-      if (m.role === "tool") {
-        return {
-          role: "user",
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: m.toolCallId || "tool_0",
-              content: m.content,
-            },
-          ],
-        };
-      }
-      if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
-        return {
-          role: "assistant",
-          content: [
-            ...(m.content ? [{ type: "text", text: m.content }] : []),
-            ...m.toolCalls.map((tc) => ({
-              type: "tool_use",
-              id: tc.id,
-              name: tc.name,
-              input: tc.arguments,
-            })),
-          ],
-        };
-      }
-      return {
-        role: m.role === "assistant" ? "assistant" : "user",
+  const nonSystem: Array<{ role: "user" | "assistant"; content: unknown }> = [];
+  for (const m of input.messages) {
+    if (m.role === "system") continue;
+    if (m.role === "tool") {
+      const block = {
+        type: "tool_result",
+        tool_use_id: m.toolCallId || "tool_0",
         content: m.content,
       };
+      const prev = nonSystem[nonSystem.length - 1];
+      if (prev && prev.role === "user" && Array.isArray(prev.content)) {
+        (prev.content as unknown[]).push(block);
+      } else {
+        nonSystem.push({ role: "user", content: [block] });
+      }
+      continue;
+    }
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      nonSystem.push({
+        role: "assistant",
+        content: [
+          ...(m.content ? [{ type: "text", text: m.content }] : []),
+          ...m.toolCalls.map((tc) => ({
+            type: "tool_use",
+            id: tc.id,
+            name: tc.name,
+            input: tc.arguments,
+          })),
+        ],
+      });
+      continue;
+    }
+    nonSystem.push({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: m.content,
     });
+  }
 
   const payload: Record<string, unknown> = {
     model: input.model,
@@ -334,12 +337,54 @@ async function callGeminiStyle(input: {
     .map((m) => m.content)
     .join("\n\n");
 
-  const contents = input.messages
-    .filter((m) => m.role !== "system")
-    .map((m) => ({
+  const contents: Array<{ role: "user" | "model"; parts: unknown[] }> = [];
+  const toolNameByCallId = new Map<string, string>();
+  for (const m of input.messages) {
+    if (m.role === "system") continue;
+    if (m.role === "tool") {
+      let parsedResp: unknown = { result: m.content };
+      try {
+        const obj = JSON.parse(m.content);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          parsedResp = obj;
+        }
+      } catch {
+        // keep string wrapper
+      }
+      const part = {
+        functionResponse: {
+          name: (m.toolCallId ? toolNameByCallId.get(m.toolCallId) : undefined) || "tool",
+          response: parsedResp,
+        },
+      };
+      const prev = contents[contents.length - 1];
+      if (prev && prev.role === "user") {
+        prev.parts.push(part);
+      } else {
+        contents.push({ role: "user", parts: [part] });
+      }
+      continue;
+    }
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      const parts: unknown[] = [];
+      if (m.content) parts.push({ text: m.content });
+      for (const tc of m.toolCalls) {
+        toolNameByCallId.set(tc.id, tc.name);
+        parts.push({
+          functionCall: {
+            name: tc.name,
+            args: tc.arguments,
+          },
+        });
+      }
+      contents.push({ role: "model", parts });
+      continue;
+    }
+    contents.push({
       role: m.role === "assistant" ? "model" : "user",
       parts: [{ text: m.content }],
-    }));
+    });
+  }
 
   const payload: Record<string, unknown> = {
     contents,
@@ -648,7 +693,7 @@ function runLocalHeuristic(input: {
 
   // Default helpful conversational response
   return {
-    content: `Слушаю вас! Вы сказали: «${lastUser.slice(0, 160)}». Я могу поставить задачу в Jira, поискать в Confluence, назначить встречу в LSM.Comms или подготовить саммари.`,
+    content: `Слушаю вас! Вы сказали: «${commandFocus.slice(0, 160)}». Я могу поставить задачу в Jira, поискать в Confluence, назначить встречу в LSM.Comms или подготовить саммари.`,
     toolCalls: [],
     providerUsed: "local_heuristic",
     modelUsed: "builtin-ru-v1",

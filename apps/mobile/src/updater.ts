@@ -53,8 +53,14 @@ export interface MobileUpdateCheckResult {
 export async function checkForMobileUpdate(serverUrl: string): Promise<MobileUpdateCheckResult> {
   const info = await getAppVersionInfo();
   const baseUrl = serverUrl.replace(/\/+$/, "");
+  const platformKey =
+    info.abi === "armeabi-v7a"
+      ? "android_armv7"
+      : info.abi === "x86_64"
+        ? "android_x64"
+        : "android_arm64";
   const checkUrl =
-    `${baseUrl}/api/v1/updates/check?platform=android_arm64` +
+    `${baseUrl}/api/v1/updates/check?platform=${platformKey}` +
     `&version=${encodeURIComponent(info.versionName)}` +
     `&build=${info.versionCode}&channel=stable`;
 

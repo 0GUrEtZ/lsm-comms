@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 export type WakeLockMode = "inactive" | "acquiring" | "native" | "video-fallback" | "hybrid";
 
@@ -203,8 +203,14 @@ export function useScreenWakeLock(enabled: boolean): ScreenWakeLockState {
               document.visibilityState === "visible"
             ) {
               // Re-acquire asynchronously after OS/browser released the lock while visible
-              window.setTimeout(() => {
-                void acquire();
+              if (reacquireTimerRef.current !== null) {
+                window.clearTimeout(reacquireTimerRef.current);
+              }
+              reacquireTimerRef.current = window.setTimeout(() => {
+                reacquireTimerRef.current = null;
+                if (!unmountedRef.current && enabledRef.current) {
+                  void acquire();
+                }
               }, 150);
             } else if (!unmountedRef.current) {
               setMode(enabledRef.current ? "acquiring" : "inactive");
@@ -303,15 +309,24 @@ export function useScreenWakeLock(enabled: boolean): ScreenWakeLockState {
     };
   }, [enabled, acquire, releaseAll]);
 
+  const reacquireTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     return () => {
       unmountedRef.current = true;
+      if (reacquireTimerRef.current !== null) {
+        window.clearTimeout(reacquireTimerRef.current);
+        reacquireTimerRef.current = null;
+      }
     };
   }, []);
 
-  return {
-    active: mode === "native" || mode === "video-fallback" || mode === "hybrid",
-    mode,
-    reacquire: acquire,
-  };
+  return useMemo(
+    () => ({
+      active: mode === "native" || mode === "video-fallback" || mode === "hybrid",
+      mode,
+      reacquire: acquire,
+    }),
+    [mode, acquire],
+  );
 }

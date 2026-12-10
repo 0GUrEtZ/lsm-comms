@@ -81,14 +81,18 @@ async function main() {
     return reply.send({ ok: true, pool: supervisor.getStatus() });
   });
 
-  app.get("/debug/sessions", async () => ({
-    sessions: supervisor.getAllSessionsSnapshot(),
-    pool: supervisor.getStatus(),
-  }));
+  app.get("/debug/sessions", async (request, reply) => {
+    if (!verifyAdminHeader(request, reply)) return;
+    return {
+      sessions: supervisor.getAllSessionsSnapshot(),
+      pool: supervisor.getStatus(),
+    };
+  });
 
   app.post<{ Params: { sessionId: string } }>(
     "/debug/sessions/:sessionId/heartbeat-now",
     async (request, reply) => {
+      if (!verifyAdminHeader(request, reply)) return;
       const ok = supervisor.triggerHeartbeatNow(request.params.sessionId);
       if (!ok) return reply.code(404).send({ error: "Session not found" });
       return reply.send({ ok: true });
@@ -155,9 +159,17 @@ async function main() {
 
   await supervisor.start();
 
+  let shuttingDown = false;
   const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     supervisor.stop();
-    process.exit(0);
+    void app
+      .close()
+      .catch(() => {})
+      .finally(() => {
+        setTimeout(() => process.exit(0), 500).unref();
+      });
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);

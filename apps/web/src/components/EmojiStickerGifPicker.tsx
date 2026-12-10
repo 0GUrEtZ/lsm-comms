@@ -167,7 +167,7 @@ export function EmojiStickerGifPicker({
       data-testid="media-picker-popover"
       role="dialog"
       aria-label="Выбор эмодзи, стикеров и GIF"
-      className="w-80 sm:w-96 rounded-2xl border border-zinc-800 bg-zinc-950/95 shadow-2xl backdrop-blur-md text-zinc-100 overflow-hidden flex flex-col"
+      className="w-[min(20rem,calc(100vw-1.5rem))] sm:w-96 max-w-full rounded-2xl border border-zinc-800 bg-zinc-950/95 shadow-2xl backdrop-blur-md text-zinc-100 overflow-hidden flex flex-col"
     >
       {/* Header & Tabs */}
       <div className="flex items-center justify-between gap-2 px-3 pt-2.5 pb-2 border-b border-zinc-800/80 bg-zinc-900/60">

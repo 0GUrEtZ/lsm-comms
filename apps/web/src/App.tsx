@@ -206,9 +206,12 @@ function formatLastMessageSnippet(conv: ConversationSummaryDTO): string {
     case "gif":
       body = "GIF";
       break;
+    case "voice":
+      body = "Голосовое сообщение";
+      break;
     case "media":
     case "file":
-      body = "Файл";
+      body = last.content?.trim() ? last.content.trim() : "Файл";
       break;
     case "call_log":
     case "system":
@@ -1356,6 +1359,7 @@ export function App() {
             setActiveNav("chats");
             setActiveFolderId("all");
             setSelectedConversationId(payload.conversationId);
+            setMobileDetailOpen(true);
             notif.close();
           };
         } catch {
@@ -1494,32 +1498,38 @@ export function App() {
       waitingToken: lobbyWaiting.waitingToken,
     });
 
+    let resolved = false;
     socket.on("lobby:admitted", (session) => {
-      if (!active) return;
+      if (!active || resolved) return;
+      resolved = true;
       setActiveCall({ session, mediaConfig: lobbyWaiting.mediaConfig });
       setLobbyWaiting(null);
       setLobbyRejectedReason(null);
     });
 
     socket.on("lobby:rejected", (payload) => {
-      if (!active) return;
+      if (!active || resolved) return;
+      resolved = true;
       setLobbyRejectedReason(payload.reason || "Организатор отклонил ваш запрос на вход.");
       setLobbyWaiting(null);
     });
 
     const pollStatus = async () => {
+      if (resolved) return;
       try {
         const res = await api.getLobbyStatus(
           lobbyWaiting.meeting.inviteSlug,
           lobbyWaiting.requestId,
           lobbyWaiting.waitingToken,
         );
-        if (!active) return;
+        if (!active || resolved) return;
         if (res.status === "admitted") {
+          resolved = true;
           setActiveCall({ session: res.session, mediaConfig: lobbyWaiting.mediaConfig });
           setLobbyWaiting(null);
           setLobbyRejectedReason(null);
         } else if (res.status === "rejected") {
+          resolved = true;
           setLobbyRejectedReason(res.reason || "Организатор отклонил ваш запрос на вход.");
           setLobbyWaiting(null);
         }
@@ -2606,6 +2616,7 @@ export function App() {
     setActiveNav("chats");
     setActiveFolderId("all");
     setSelectedConversationId(toast.conversationId);
+    setMobileDetailOpen(true);
   }
 
   async function handleOpenMembersModal() {

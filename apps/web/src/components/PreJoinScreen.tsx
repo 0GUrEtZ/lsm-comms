@@ -160,6 +160,11 @@ export function PreJoinScreen({
       setAudioTrack(null);
     }
     try {
+      void target.stopProcessor().catch(() => {});
+    } catch {
+      // ignore
+    }
+    try {
       target.detach();
     } catch {
       // ignore
@@ -177,6 +182,7 @@ export function PreJoinScreen({
     releasedRef.current = true;
     await videoLifecycleRef.current.catch(() => undefined);
     await bgManager.dispose();
+    await noiseManagerRef.current?.dispose().catch(() => undefined);
     await stopVideoPreviewTrack();
     stopAudioPreviewTrack();
   }, [bgManager, stopAudioPreviewTrack, stopVideoPreviewTrack]);
@@ -298,7 +304,7 @@ export function PreJoinScreen({
             throw err;
           }
         }
-        if (cancelled) {
+        if (cancelled || releasedRef.current) {
           track.stop();
           return;
         }

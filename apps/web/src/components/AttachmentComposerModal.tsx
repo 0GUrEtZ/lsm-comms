@@ -64,17 +64,17 @@ export function AttachmentComposerModal({
 
   const items = useMemo<PendingAttachmentItem[]>(() => {
     return files.map((file, idx) => {
-      const key = `${file.name}-${file.size}-${file.lastModified}-${idx}`;
+      const dimsKey = `${file.name}-${file.size}-${file.lastModified}`;
       const isImg = isPreviewableImage(file);
       const isVid = file.type.startsWith("video/");
       return {
-        id: key,
+        id: `${dimsKey}-${idx}`,
         file,
         previewUrl: previewUrls[idx] ?? null,
         isImage: isImg,
         isVideo: isVid,
         compressible: isCompressibleImage(file),
-        dimensions: dimensionsMap[key] ?? null,
+        dimensions: dimensionsMap[dimsKey] ?? null,
       };
     });
   }, [files, previewUrls, dimensionsMap]);
@@ -83,13 +83,13 @@ export function AttachmentComposerModal({
 
   useEffect(() => {
     let cancelled = false;
-    for (const [idx, file] of files.entries()) {
-      const key = `${file.name}-${file.size}-${file.lastModified}-${idx}`;
-      if (!isPreviewableImage(file) || decodedKeysRef.current.has(key)) continue;
-      decodedKeysRef.current.add(key);
+    for (const file of files) {
+      const dimsKey = `${file.name}-${file.size}-${file.lastModified}`;
+      if (!isPreviewableImage(file) || decodedKeysRef.current.has(dimsKey)) continue;
+      decodedKeysRef.current.add(dimsKey);
       void getImageDimensions(file).then((dims) => {
         if (cancelled || !dims) return;
-        setDimensionsMap((prev) => (prev[key] ? prev : { ...prev, [key]: dims }));
+        setDimensionsMap((prev) => (prev[dimsKey] ? prev : { ...prev, [dimsKey]: dims }));
       });
     }
     return () => {

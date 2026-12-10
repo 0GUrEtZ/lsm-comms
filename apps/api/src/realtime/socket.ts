@@ -38,6 +38,11 @@ async function verifyLobbyWaitingToken(requestId: string, waitingToken: string):
 
 export function attachSocketServer(httpServer: HttpServer): AppSocketServer {
   const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
+    pingInterval: 15_000,
+    pingTimeout: 10_000,
+    connectionStateRecovery: {
+      maxDisconnectionDuration: 120_000,
+    },
     cors: {
       origin: (origin, cb) => {
         if (!origin || origin === env.WEB_URL) {

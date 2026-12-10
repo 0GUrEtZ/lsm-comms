@@ -28,33 +28,61 @@ export class ApiError extends Error {
 async function request<T>(
   baseUrl: string,
   path: string,
-  options: RequestInit = {},
+  options: RequestInit & { timeoutMs?: number } = {},
   token?: string | null,
 ): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...fetchOptions } = options;
   const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const isFormData = fetchOptions.body instanceof FormData;
+  const effectiveTimeoutMs = timeoutMs ?? (isFormData ? 60_000 : 15_000);
   const headers: Record<string, string> = {
-    ...(options.body && !(options.body instanceof FormData)
-      ? { "content-type": "application/json" }
-      : {}),
+    ...(fetchOptions.body && !isFormData ? { "content-type": "application/json" } : {}),
     ...(token ? { authorization: `Bearer ${token}` } : {}),
   };
 
-  const res = await fetch(`${normalizedBase}${path}`, {
-    ...options,
-    headers: {
-      ...headers,
-      ...(options.headers as Record<string, string> | undefined),
-    },
-  });
+  let controller: AbortController | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let signal = externalSignal;
+  let onExternalAbort: (() => void) | null = null;
 
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    throw new ApiError(
-      typeof data.error === "string" ? data.error : `HTTP ${res.status}`,
-      res.status,
-    );
+  if (effectiveTimeoutMs > 0) {
+    controller = new AbortController();
+    signal = controller.signal;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        onExternalAbort = () => controller?.abort();
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    timerId = setTimeout(() => controller?.abort(), effectiveTimeoutMs);
   }
-  return data as T;
+
+  try {
+    const res = await fetch(`${normalizedBase}${path}`, {
+      ...fetchOptions,
+      headers: {
+        ...headers,
+        ...(fetchOptions.headers as Record<string, string> | undefined),
+      },
+      signal,
+    });
+
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new ApiError(
+        typeof data.error === "string" ? data.error : `HTTP ${res.status}`,
+        res.status,
+      );
+    }
+    return data as T;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }
 
 export function buildAuthAssetUrl(baseUrl: string, assetPath: string, token: string): string {
@@ -160,15 +188,31 @@ export const mobileApi = {
       token,
     ),
 
-  listMessages: (baseUrl: string, token: string, conversationId: string, pinnedOnly = false) => {
-    const qs = pinnedOnly ? "?pinnedOnly=true" : "";
-    return request<{ messages: ChatMessageDTO[] }>(
+  listMessages: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    options?: boolean | { pinnedOnly?: boolean; before?: string; limit?: number },
+  ) => {
+    const params = new URLSearchParams();
+    if (typeof options === "boolean") {
+      if (options) params.set("pinnedOnly", "true");
+    } else if (options) {
+      if (options.pinnedOnly) params.set("pinnedOnly", "true");
+      if (options.before) params.set("before", options.before);
+      if (options.limit) params.set("limit", String(options.limit));
+    }
+    const qs = params.toString();
+    return request<{ messages: ChatMessageDTO[]; hasMore?: boolean; nextCursor?: string | null }>(
       baseUrl,
-      `/api/v1/conversations/${conversationId}/messages${qs}`,
+      `/api/v1/conversations/${conversationId}/messages${qs ? `?${qs}` : ""}`,
       {},
       token,
     );
   },
+
+  listActiveCalls: (baseUrl: string, token: string) =>
+    request<{ incomingCalls: DirectCallDTO[] }>(baseUrl, "/api/v1/calls/active", {}, token),
 
   sendMessage: (
     baseUrl: string,

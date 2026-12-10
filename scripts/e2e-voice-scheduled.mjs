@@ -92,7 +92,7 @@ async function main() {
     await pageAlice.getByTestId("open-new-dm-btn").click();
     await pageAlice.waitForSelector('[data-testid="new-dm-modal"]', { timeout: 5_000 });
     await pageAlice.locator('[data-testid^="dm-user-"]', { hasText: bobEmail }).first().click();
-    await pageAlice.waitForSelector('input[placeholder="Написать в чат..."]', { timeout: 5_000 });
+    await pageAlice.waitForSelector('[placeholder="Написать в чат..."]', { timeout: 5_000 });
 
     // Send initial message so Bob sees the DM
     await pageAlice.getByPlaceholder("Написать в чат...").fill("Привет! Тестируем голосовые и отложенные");

@@ -201,7 +201,7 @@ async function main() {
 
     // Start DM directly from Contact Card & verify Telegram Bubbles + Frameless Sticker
     await empCardOnAdmin.getByTestId("contact-dm-btn").click();
-    await pageAdmin.waitForSelector('input[placeholder="Написать в чат..."]', { timeout: 8_000 });
+    await pageAdmin.waitForSelector('[placeholder="Написать в чат..."]', { timeout: 8_000 });
 
     await pageAdmin
       .getByPlaceholder("Написать в чат...")

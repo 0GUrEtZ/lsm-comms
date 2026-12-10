@@ -143,7 +143,7 @@ async function main() {
     await pageAlice.getByTestId("open-new-dm-btn").click();
     await pageAlice.waitForSelector('[data-testid="new-dm-modal"]', { timeout: 5_000 });
     await pageAlice.locator('[data-testid^="dm-user-"]', { hasText: bobEmail }).first().click();
-    await pageAlice.waitForSelector('input[placeholder="Написать в чат..."]', { timeout: 5_000 });
+    await pageAlice.waitForSelector('[placeholder="Написать в чат..."]', { timeout: 5_000 });
 
     await pageAlice.getByPlaceholder("Написать в чат...").fill("Привет, Борис! Проверяю мессенджер");
     await pageAlice.getByPlaceholder("Написать в чат...").press("Enter");
@@ -319,7 +319,7 @@ async function main() {
 
     await pageBob.waitForSelector('[data-testid="chat-readonly-notice"]', { timeout: 8_000 });
     assert(
-      (await pageBob.locator('input[placeholder="Написать в чат..."]').count()) === 0,
+      (await pageBob.locator('[placeholder="Написать в чат..."]').count()) === 0,
       "Broadcast channel subscriber must NOT see composer",
     );
 

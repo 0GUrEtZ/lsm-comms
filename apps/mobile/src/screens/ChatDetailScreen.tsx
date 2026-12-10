@@ -4,6 +4,7 @@ import {
   FlatList,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -12,17 +13,20 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as ImagePicker from "expo-image-picker";
 import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
 import { buildAuthAssetUrl, mobileApi } from "../api";
+import { joinMobileConversationRoom } from "../socket";
 import { COLORS, formatShortTime, getAvatarColor, getInitials } from "../theme";
-import type { ChatMessageDTO, ConversationSummaryDTO } from "../types";
+import type { ChatMessageDTO, ConversationSummaryDTO, MessageType, UserRole } from "../types";
 
 interface ChatDetailScreenProps {
   serverUrl: string;
   token: string;
   currentUserId: string;
+  currentUserRole?: UserRole;
   conversation: ConversationSummaryDTO;
   socket: Socket | null;
   onBack: () => void;
@@ -30,35 +34,108 @@ interface ChatDetailScreenProps {
 }
 
 const QUICK_REACTIONS = ["👍", "❤️", "🔥", "😂", "🤡"];
+const mobileDraftMap = new Map<string, string>();
+
+function parseMediaContent(content: string): { url: string; title?: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(content);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "url" in parsed &&
+      typeof (parsed as { url?: unknown }).url === "string"
+    ) {
+      const obj = parsed as { url: string; title?: unknown };
+      return {
+        url: obj.url,
+        title: typeof obj.title === "string" ? obj.title : undefined,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function formatMobilePreview(type: MessageType, content: string): string {
+  if (type === "sticker") {
+    const media = parseMediaContent(content);
+    return media?.title ? `Стикер: ${media.title}` : "Стикер";
+  }
+  if (type === "gif") {
+    const media = parseMediaContent(content);
+    return media?.title ? `GIF: ${media.title}` : "GIF";
+  }
+  if (type === "voice") return "Голосовое сообщение";
+  if (type === "media" || type === "file") return content?.trim() || "Файл";
+  return content;
+}
 
 export function ChatDetailScreen({
   serverUrl,
   token,
   currentUserId,
+  currentUserRole,
   conversation,
   socket,
   onBack,
   onStartDirectCall,
 }: ChatDetailScreenProps) {
+  const insets = useSafeAreaInsets();
   const [messages, setMessages] = useState<ChatMessageDTO[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => mobileDraftMap.get(conversation.id) ?? "");
   const [replyTo, setReplyTo] = useState<ChatMessageDTO | null>(null);
   const [menuMessage, setMenuMessage] = useState<ChatMessageDTO | null>(null);
   const [pinnedModalOpen, setPinnedModalOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const listRef = useRef<FlatList<ChatMessageDTO>>(null);
+  const isNearBottomRef = useRef(true);
+  const initialScrollDoneRef = useRef(false);
 
-  const canPost = !conversation.isBroadcast || conversation.myRole !== "readonly";
+  const canPost =
+    conversation.myRole !== "readonly" &&
+    !(
+      conversation.type === "channel" &&
+      conversation.isBroadcast &&
+      conversation.myRole !== "owner" &&
+      conversation.myRole !== "admin" &&
+      currentUserRole !== "admin"
+    );
   const canDirectCall =
     (conversation.type === "dm" || conversation.type === "group") && Boolean(onStartDirectCall);
+
+  const draftConvIdRef = useRef(conversation.id);
+
+  useEffect(() => {
+    setText(mobileDraftMap.get(conversation.id) ?? "");
+    initialScrollDoneRef.current = false;
+    isNearBottomRef.current = true;
+  }, [conversation.id]);
+
+  useEffect(() => {
+    if (draftConvIdRef.current !== conversation.id) {
+      draftConvIdRef.current = conversation.id;
+      return;
+    }
+    if (text) {
+      mobileDraftMap.set(conversation.id, text);
+    } else {
+      mobileDraftMap.delete(conversation.id);
+    }
+  }, [conversation.id, text]);
 
   const loadMessages = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await mobileApi.listMessages(serverUrl, token, conversation.id);
+      const res = await mobileApi.listMessages(serverUrl, token, conversation.id, { limit: 100 });
       setMessages(res.messages);
+      setHasMoreOlder(Boolean(res.hasMore));
+      setOlderCursor(res.nextCursor ?? null);
       void mobileApi.markConversationRead(serverUrl, token, conversation.id).catch(() => {});
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось загрузить сообщения");
@@ -67,17 +144,60 @@ export function ChatDetailScreen({
     }
   }, [serverUrl, token, conversation.id]);
 
+  const handleLoadOlder = useCallback(async () => {
+    if (!hasMoreOlder || !olderCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const res = await mobileApi.listMessages(serverUrl, token, conversation.id, {
+        before: olderCursor,
+        limit: 100,
+      });
+      setHasMoreOlder(Boolean(res.hasMore));
+      setOlderCursor(res.nextCursor ?? null);
+      if (res.messages.length > 0) {
+        setMessages((prev) => {
+          const existing = new Set(prev.map((m) => m.id));
+          const older = res.messages.filter((m) => !existing.has(m.id));
+          return [...older, ...prev];
+        });
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [conversation.id, hasMoreOlder, loadingOlder, olderCursor, serverUrl, token]);
+
   useEffect(() => {
     void loadMessages();
   }, [loadMessages]);
 
   useEffect(() => {
     if (!socket) return;
-    socket.emit("conversation:join", conversation.id);
+    const leaveRoom = joinMobileConversationRoom(socket, conversation.id);
+
+    const onConnect = () => {
+      void mobileApi
+        .listMessages(serverUrl, token, conversation.id, { limit: 100 })
+        .then((res) => {
+          setMessages((prev) => {
+            if (prev.length === 0) return res.messages;
+            const byId = new Map(prev.map((m) => [m.id, m]));
+            for (const m of res.messages) byId.set(m.id, m);
+            return Array.from(byId.values()).sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+            );
+          });
+        })
+        .catch(() => {});
+    };
 
     const onNew = (msg: ChatMessageDTO) => {
       if (msg.conversationId !== conversation.id) return;
       setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+      if (isNearBottomRef.current) {
+        setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 60);
+      }
       void mobileApi.markConversationRead(serverUrl, token, conversation.id).catch(() => {});
     };
 
@@ -87,9 +207,15 @@ export function ChatDetailScreen({
       reactions: ChatMessageDTO["reactions"];
     }) => {
       if (payload.conversationId !== conversation.id) return;
+      const normalized = (payload.reactions ?? []).map((r) => ({
+        ...r,
+        reactedByMe: Array.isArray(r.userIds)
+          ? r.userIds.includes(currentUserId)
+          : r.reactedByMe,
+      }));
       setMessages((prev) =>
         prev.map((m) =>
-          m.id === payload.messageId ? { ...m, reactions: payload.reactions } : m,
+          m.id === payload.messageId ? { ...m, reactions: normalized } : m,
         ),
       );
     };
@@ -98,26 +224,33 @@ export function ChatDetailScreen({
       conversationId: string;
       messageId: string;
       pinnedAt: string | null;
+      scope?: "all" | "self";
     }) => {
       if (payload.conversationId !== conversation.id) return;
+      const scope = payload.scope ?? "all";
       setMessages((prev) =>
-        prev.map((m) =>
-          m.id === payload.messageId ? { ...m, pinnedAt: payload.pinnedAt } : m,
-        ),
+        prev.map((m) => {
+          if (m.id !== payload.messageId) return m;
+          return scope === "self"
+            ? { ...m, personalPinnedAt: payload.pinnedAt }
+            : { ...m, pinnedAt: payload.pinnedAt };
+        }),
       );
     };
 
+    socket.on("connect", onConnect);
     socket.on("message:new", onNew);
     socket.on("message:reaction", onReaction);
     socket.on("message:pinned", onPinned);
 
     return () => {
-      socket.emit("conversation:leave", conversation.id);
+      leaveRoom();
+      socket.off("connect", onConnect);
       socket.off("message:new", onNew);
       socket.off("message:reaction", onReaction);
       socket.off("message:pinned", onPinned);
     };
-  }, [socket, conversation.id, serverUrl, token]);
+  }, [socket, conversation.id, currentUserId, serverUrl, token]);
 
   const pinnedMessages = useMemo(
     () => messages.filter((m) => Boolean(m.pinnedAt || m.personalPinnedAt)),
@@ -216,7 +349,8 @@ export function ChatDetailScreen({
   return (
     <KeyboardAvoidingView
       style={styles.container}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
     >
       {/* Шапка чата */}
       <View style={styles.header}>
@@ -232,7 +366,7 @@ export function ChatDetailScreen({
           </Text>
           <Text style={styles.subtitle} numberOfLines={1}>
             {conversation.type === "dm"
-              ? conversation.hasExternalParticipants
+              ? (conversation.hasExternalMember ?? conversation.hasExternalParticipants)
                 ? "Внешний собеседник"
                 : "Личный чат"
               : `${conversation.memberCount} участн.`}
@@ -263,7 +397,11 @@ export function ChatDetailScreen({
         <Pressable style={styles.pinBanner} onPress={() => setPinnedModalOpen(true)}>
           <Ionicons name="pin" size={14} color={COLORS.primary} />
           <Text style={styles.pinBannerText} numberOfLines={1}>
-            Закреплено ({pinnedMessages.length}): {pinnedMessages[pinnedMessages.length - 1]!.content}
+            Закреплено ({pinnedMessages.length}):{" "}
+            {formatMobilePreview(
+              pinnedMessages[pinnedMessages.length - 1]!.type,
+              pinnedMessages[pinnedMessages.length - 1]!.content,
+            )}
           </Text>
         </Pressable>
       )}
@@ -284,7 +422,35 @@ export function ChatDetailScreen({
           data={messages}
           keyExtractor={(m) => m.id}
           contentContainerStyle={styles.listContent}
-          onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: false })}
+          keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={100}
+          onScroll={(e) => {
+            const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+            const distanceFromBottom =
+              contentSize.height - contentOffset.y - layoutMeasurement.height;
+            isNearBottomRef.current = distanceFromBottom <= 140;
+          }}
+          onContentSizeChange={() => {
+            if (!initialScrollDoneRef.current && messages.length > 0) {
+              initialScrollDoneRef.current = true;
+              listRef.current?.scrollToEnd({ animated: false });
+            } else if (isNearBottomRef.current) {
+              listRef.current?.scrollToEnd({ animated: false });
+            }
+          }}
+          ListHeaderComponent={
+            hasMoreOlder ? (
+              <Pressable
+                style={{ alignSelf: "center", paddingVertical: 8, paddingHorizontal: 14, marginBottom: 8 }}
+                disabled={loadingOlder}
+                onPress={() => void handleLoadOlder()}
+              >
+                <Text style={{ color: COLORS.primary, fontSize: 12, fontWeight: "600" }}>
+                  {loadingOlder ? "Загрузка..." : "Загрузить более ранние сообщения"}
+                </Text>
+              </Pressable>
+            ) : null
+          }
           renderItem={({ item }) => {
             const isSystem = item.type === "system" || item.type === "call_log";
             if (isSystem) {
@@ -295,6 +461,13 @@ export function ChatDetailScreen({
               );
             }
             const isMine = item.senderId === currentUserId;
+            const mediaItem =
+              item.type === "sticker" || item.type === "gif"
+                ? parseMediaContent(item.content)
+                : null;
+            const isRedundantAttText =
+              (item.attachments?.length ?? 0) > 0 &&
+              item.attachments!.some((a) => a.fileName === item.content.trim());
             return (
               <Pressable
                 onLongPress={() => setMenuMessage(item)}
@@ -316,9 +489,17 @@ export function ChatDetailScreen({
                         {item.replyTo.senderName}
                       </Text>
                       <Text style={styles.replyQuoteText} numberOfLines={1}>
-                        {item.replyTo.content}
+                        {formatMobilePreview(item.replyTo.type, item.replyTo.content)}
                       </Text>
                     </View>
+                  )}
+
+                  {mediaItem && (
+                    <Image
+                      source={{ uri: buildAuthAssetUrl(serverUrl, mediaItem.url, token) }}
+                      style={styles.attImage}
+                      resizeMode="contain"
+                    />
                   )}
 
                   {item.attachments?.map((att) =>
@@ -330,16 +511,29 @@ export function ChatDetailScreen({
                         resizeMode="cover"
                       />
                     ) : (
-                      <View key={att.id} style={styles.attFile}>
-                        <Ionicons name="document-attach-outline" size={16} color={COLORS.primary} />
+                      <Pressable
+                        key={att.id}
+                        style={styles.attFile}
+                        onPress={() => {
+                          const url = buildAuthAssetUrl(serverUrl, att.url, token);
+                          void Linking.openURL(url).catch(() => {});
+                        }}
+                      >
+                        <Ionicons
+                          name={att.kind === "audio" ? "mic-outline" : "document-attach-outline"}
+                          size={16}
+                          color={COLORS.primary}
+                        />
                         <Text style={styles.attFileName} numberOfLines={1}>
-                          {att.fileName}
+                          {att.kind === "audio" ? "Голосовое сообщение" : att.fileName}
                         </Text>
-                      </View>
+                      </Pressable>
                     ),
                   )}
 
-                  <Text style={styles.msgText}>{item.content}</Text>
+                  {!mediaItem && !isRedundantAttText && Boolean(item.content) && (
+                    <Text style={styles.msgText}>{item.content}</Text>
+                  )}
 
                   <View style={styles.msgMeta}>
                     {item.pinnedAt && (
@@ -423,7 +617,12 @@ export function ChatDetailScreen({
       )}
 
       {/* Контекстное меню сообщения */}
-      <Modal visible={Boolean(menuMessage)} transparent animationType="fade">
+      <Modal
+        visible={Boolean(menuMessage)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMenuMessage(null)}
+      >
         <Pressable style={styles.menuBackdrop} onPress={() => setMenuMessage(null)}>
           {menuMessage && (
             <View style={styles.menuCard}>
@@ -463,7 +662,12 @@ export function ChatDetailScreen({
       </Modal>
 
       {/* Список закрепленных сообщений */}
-      <Modal visible={pinnedModalOpen} transparent animationType="slide">
+      <Modal
+        visible={pinnedModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPinnedModalOpen(false)}
+      >
         <View style={styles.menuBackdrop}>
           <View style={styles.pinnedModal}>
             <View style={styles.pinnedHeader}>
@@ -478,7 +682,9 @@ export function ChatDetailScreen({
               renderItem={({ item }) => (
                 <View style={styles.pinnedItem}>
                   <Text style={styles.pinnedAuthor}>{item.senderName}</Text>
-                  <Text style={styles.pinnedContent}>{item.content}</Text>
+                  <Text style={styles.pinnedContent}>
+                    {formatMobilePreview(item.type, item.content)}
+                  </Text>
                 </View>
               )}
             />

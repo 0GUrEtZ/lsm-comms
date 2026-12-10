@@ -112,7 +112,7 @@ async function main() {
     await pageAlice.getByTestId("open-new-dm-btn").click();
     await pageAlice.waitForSelector('[data-testid="new-dm-modal"]', { timeout: 5_000 });
     await pageAlice.locator('[data-testid^="dm-user-"]', { hasText: bobEmail }).first().click();
-    await pageAlice.waitForSelector('input[placeholder="Написать в чат..."]', { timeout: 5_000 });
+    await pageAlice.waitForSelector('[placeholder="Написать в чат..."]', { timeout: 5_000 });
 
     // Seed 24 messages via API from Alice's localStorage token so chat has real overflow
     const aliceAuth = await pageAlice.evaluate(() => ({

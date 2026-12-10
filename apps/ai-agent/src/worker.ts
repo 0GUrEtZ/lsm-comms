@@ -21,6 +21,7 @@ config({ path: path.resolve(import.meta.dirname, "../../../.env") });
 
 const WORKER_ID = process.env.PLUSHKIN_WORKER_ID || `worker-${process.pid}`;
 let totalHandledSessions = 0;
+let startingSessions = 0;
 let activePostProcessJobs = 0;
 let isDraining = false;
 
@@ -70,7 +71,7 @@ function reportStats(): void {
     workerId: WORKER_ID,
     pid: process.pid,
     draining: isDraining,
-    activeSessions: meetings.length,
+    activeSessions: meetings.length + startingSessions,
     activePostProcessJobs,
     memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     uptimeSec: Math.round(process.uptime()),
@@ -78,7 +79,7 @@ function reportStats(): void {
     meetings,
   });
 
-  if (isDraining && meetings.length === 0 && activePostProcessJobs === 0) {
+  if (isDraining && meetings.length === 0 && startingSessions === 0 && activePostProcessJobs === 0) {
     process.exit(0);
   }
 }
@@ -93,7 +94,12 @@ process.on("message", async (msg: SupervisorToWorkerMsg) => {
     switch (msg.type) {
       case "session_requested": {
         totalHandledSessions++;
-        await handleSessionRequested(msg.payload);
+        startingSessions++;
+        try {
+          await handleSessionRequested(msg.payload);
+        } finally {
+          startingSessions = Math.max(0, startingSessions - 1);
+        }
         sendToSupervisor({ type: "session_ack", reqId: msg.reqId, ok: true });
         reportStats();
         break;
@@ -155,6 +161,16 @@ process.on("message", async (msg: SupervisorToWorkerMsg) => {
       });
     }
   }
+});
+
+process.on("disconnect", () => {
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  process.exit(0);
+});
+process.on("SIGINT", () => {
+  process.exit(0);
 });
 
 sendToSupervisor({ type: "ready", workerId: WORKER_ID, pid: process.pid });

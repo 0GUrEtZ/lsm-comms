@@ -75,6 +75,8 @@ export function PlushkinModal({
     try {
       await onSendUtterance(trimmed);
       setInputText("");
+    } catch {
+      // Error surfaced by parent
     } finally {
       setSending(false);
     }
@@ -189,7 +191,7 @@ export function PlushkinModal({
                     {log.provider.toUpperCase()} • {log.toolName}
                   </Text>
                   <Text style={styles.cardText}>{log.summary}</Text>
-                  {log.url && (
+                  {log.url && /^https?:\/\//i.test(log.url) && (
                     <Pressable onPress={() => void Linking.openURL(log.url!)}>
                       <Text style={styles.linkText}>Открыть ссылку</Text>
                     </Pressable>

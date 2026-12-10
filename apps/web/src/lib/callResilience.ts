@@ -548,7 +548,7 @@ export async function disableCameraResilient(room: Room, timeoutMs = 8_000): Pro
 export function createResilientSocket(
   auth: Record<string, string>,
 ): Socket<ServerToClientEvents, ClientToServerEvents> {
-  return io("/", {
+  const socket = io("/", {
     auth,
     reconnection: true,
     reconnectionAttempts: Infinity,
@@ -557,6 +557,17 @@ export function createResilientSocket(
     randomizationFactor: 0.4,
     timeout: 15_000,
   });
+
+  socket.on("connect_error", (err) => {
+    const msg = err?.message ?? "";
+    if (msg === "Invalid token" || msg === "Unauthorized" || msg === "Invalid lobby token") {
+      // Stop infinite reconnect loop on rejected credentials
+      socket.io.opts.reconnection = false;
+      socket.disconnect();
+    }
+  });
+
+  return socket;
 }
 
 /**
@@ -570,7 +581,7 @@ export function attachSocketLifecycleRecovery(
 ): () => void {
   const nudge = () => {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    if (!socket.connected) {
+    if (!socket.connected && socket.io.opts.reconnection !== false) {
       try {
         socket.connect();
       } catch {
@@ -590,9 +601,17 @@ export function attachSocketLifecycleRecovery(
   window.addEventListener("pageshow", nudge);
   document.addEventListener("visibilitychange", handleVisibility);
 
+  const netConn = (
+    navigator as Navigator & {
+      connection?: EventTarget;
+    }
+  ).connection;
+  netConn?.addEventListener?.("change", nudge);
+
   return () => {
     window.removeEventListener("online", nudge);
     window.removeEventListener("pageshow", nudge);
     document.removeEventListener("visibilitychange", handleVisibility);
+    netConn?.removeEventListener?.("change", nudge);
   };
 }

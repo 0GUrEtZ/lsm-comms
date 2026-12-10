@@ -42,6 +42,11 @@ async function fetchWithOptionalInsecureTls(
   if (!allowSelfSignedTls || !url.startsWith("https://")) {
     return fetch(url, init);
   }
+  if (init.signal?.aborted) {
+    throw init.signal.reason instanceof Error
+      ? init.signal.reason
+      : new Error("Request aborted");
+  }
   return new Promise<Response>((resolve, reject) => {
     const parsed = new URL(url);
     const reqHeaders: Record<string, string> = {};
@@ -72,9 +77,11 @@ async function fetchWithOptionalInsecureTls(
               responseHeaders.set(k, v);
             }
           }
+          const status = res.statusCode ?? 500;
+          const isNullBodyStatus = status === 204 || status === 205 || status === 304;
           resolve(
-            new Response(Buffer.concat(chunks), {
-              status: res.statusCode ?? 500,
+            new Response(isNullBodyStatus ? null : Buffer.concat(chunks), {
+              status,
               statusText: res.statusMessage ?? "",
               headers: responseHeaders,
             }),
@@ -84,19 +91,16 @@ async function fetchWithOptionalInsecureTls(
       },
     );
 
+    req.on("error", reject);
+
     const onAbort = () => {
       req.destroy(init.signal?.reason instanceof Error ? init.signal.reason : new Error("Request aborted"));
     };
     if (init.signal) {
-      if (init.signal.aborted) {
-        onAbort();
-        return;
-      }
       init.signal.addEventListener("abort", onAbort, { once: true });
       req.on("close", () => init.signal?.removeEventListener("abort", onAbort));
     }
 
-    req.on("error", reject);
     if (typeof init.body === "string" || init.body instanceof Uint8Array) {
       req.write(init.body);
     }

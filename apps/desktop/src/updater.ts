@@ -279,10 +279,26 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
         errorMessage: null,
       });
 
+      const controller = new AbortController();
+      let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetInactivityTimer = () => {
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        inactivityTimer = setTimeout(() => {
+          controller.abort(new Error("Таймаут загрузки обновления (нет данных более 45с)"));
+        }, 45_000);
+      };
+
       try {
-        const res = await fetch(resolvedUrl.toString());
+        resetInactivityTimer();
+        const res = await fetch(resolvedUrl.toString(), { signal: controller.signal });
         if (!res.ok || !res.body) {
           throw new Error(`Ошибка загрузки обновления: HTTP ${res.status}`);
+        }
+        if (res.url) {
+          const finalOrigin = new URL(res.url).origin;
+          if (finalOrigin !== serverOrigin) {
+            throw new Error(`Недопустимый редирект загрузки: ${finalOrigin}`);
+          }
         }
 
         const hdrLen = Number(res.headers.get("content-length") || 0);
@@ -292,12 +308,18 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
 
         const hash = createHash("sha256");
         const outStream = fs.createWriteStream(partPath);
+        let streamFatalError: Error | null = null;
+        outStream.on("error", (err) => {
+          streamFatalError = err instanceof Error ? err : new Error(String(err));
+        });
         const reader = res.body.getReader();
 
         try {
           while (true) {
+            resetInactivityTimer();
             const { done, value } = await reader.read();
             if (done) break;
+            if (streamFatalError) throw streamFatalError;
             if (!value || value.byteLength === 0) continue;
 
             const buf = Buffer.from(value);
@@ -306,8 +328,20 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
 
             if (!outStream.write(buf)) {
               await new Promise<void>((resolve, reject) => {
-                outStream.once("drain", resolve);
-                outStream.once("error", reject);
+                if (streamFatalError) {
+                  reject(streamFatalError);
+                  return;
+                }
+                const onDrain = () => {
+                  outStream.off("error", onErr);
+                  resolve();
+                };
+                const onErr = (err: Error) => {
+                  outStream.off("drain", onDrain);
+                  reject(err);
+                };
+                outStream.once("drain", onDrain);
+                outStream.once("error", onErr);
               });
             }
 
@@ -320,13 +354,24 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
             }
           }
 
+          if (streamFatalError) throw streamFatalError;
+
           await new Promise<void>((resolve, reject) => {
-            outStream.once("finish", resolve);
-            outStream.once("error", reject);
+            const onFinish = () => {
+              outStream.off("error", onErr);
+              resolve();
+            };
+            const onErr = (err: Error) => {
+              outStream.off("finish", onFinish);
+              reject(err);
+            };
+            outStream.once("finish", onFinish);
+            outStream.once("error", onErr);
             outStream.end();
           });
         } catch (streamErr) {
           outStream.destroy();
+          void reader.cancel().catch(() => {});
           throw streamErr;
         }
 
@@ -369,6 +414,10 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
           errorMessage: err instanceof Error ? err.message : "Не удалось скачать обновление",
         });
       } finally {
+        if (inactivityTimer) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
         activeDownloadPromise = null;
       }
     })();

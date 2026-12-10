@@ -22,6 +22,7 @@ import type {
   TranscriptUtteranceDTO,
 } from "@lsm/shared";
 import type { RegisteredAgentDTO } from "../api";
+import { isSafeHttpUrl } from "../lib/uiHelpers";
 
 export interface PlushkinDrawerProps {
   open: boolean;
@@ -134,6 +135,8 @@ export function PlushkinDrawer({
     try {
       await onSendManualUtterance(text, forceDirect);
       setCommandInput("");
+    } catch {
+      // Error surfaced by parent
     } finally {
       setSending(false);
     }
@@ -408,11 +411,11 @@ export function PlushkinDrawer({
                   </span>
                 </div>
                 <p className="mt-1 text-zinc-200">{log.summary}</p>
-                {log.url && (
+                {isSafeHttpUrl(log.url) && (
                   <a
                     href={log.url}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="mt-1 inline-flex items-center gap-1 text-[11px] text-sky-300 hover:underline"
                   >
                     Открыть ссылку

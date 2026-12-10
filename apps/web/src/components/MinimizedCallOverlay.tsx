@@ -302,7 +302,9 @@ export function MinimizedCallOverlay({
     };
   }, [isDragging, floatingWidth, floatingHeight]);
 
-  // Listen for native Picture-in-Picture events
+  // Listen for native Picture-in-Picture events (including WebKit/iOS Safari)
+  const [pipSupported, setPipSupported] = useState(false);
+
   useEffect(() => {
     const onEnterPiP = () => setNativePiPActive(true);
     const onLeavePiP = () => setNativePiPActive(false);
@@ -314,6 +316,33 @@ export function MinimizedCallOverlay({
       document.removeEventListener("leavepictureinpicture", onLeavePiP);
     };
   }, []);
+
+  const showFloatingVideo = hasActiveVideo && Boolean(featuredTrack) && !floatingDismissed;
+
+  useEffect(() => {
+    const videoEl = videoContainerRef.current?.querySelector("video") ?? null;
+    setPipSupported(supportsBrowserPiP(videoEl));
+    if (!videoEl) return;
+
+    const wkVideo = videoEl as WebKitVideoElement;
+    const onWebkitModeChange = () => {
+      setNativePiPActive(wkVideo.webkitPresentationMode === "picture-in-picture");
+    };
+    videoEl.addEventListener("webkitpresentationmodechanged", onWebkitModeChange);
+    return () => {
+      videoEl.removeEventListener("webkitpresentationmodechanged", onWebkitModeChange);
+      if (
+        wkVideo.webkitPresentationMode === "picture-in-picture" &&
+        typeof wkVideo.webkitSetPresentationMode === "function"
+      ) {
+        try {
+          wkVideo.webkitSetPresentationMode("inline");
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [showFloatingVideo, featuredTrack]);
 
   // Exit native PiP cleanly if minimized overlay unmounts (e.g. user expanded or left call)
   useEffect(() => {
@@ -417,11 +446,6 @@ export function MinimizedCallOverlay({
       <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
       <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
     </span>
-  );
-
-  const showFloatingVideo = hasActiveVideo && Boolean(featuredTrack) && !floatingDismissed;
-  const pipSupported = supportsBrowserPiP(
-    videoContainerRef.current?.querySelector("video") ?? null,
   );
 
   const featuredLabel = featuredTrack

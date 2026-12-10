@@ -1,7 +1,10 @@
 import { execFile } from "node:child_process";
+import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import type {
   AgentRecordingReadyWebhook,
@@ -245,10 +248,12 @@ export async function processRecordingReadyWebhook(
         : "mp4";
     const mediaPath = path.join(tmpDir, `recording.${ext}`);
 
-    const dlRes = await fetch(payload.downloadUrl, { signal: AbortSignal.timeout(60_000) });
-    if (dlRes.ok) {
-      const buf = Buffer.from(await dlRes.arrayBuffer());
-      await fs.writeFile(mediaPath, buf);
+    const dlRes = await fetch(payload.downloadUrl, { signal: AbortSignal.timeout(120_000) });
+    if (dlRes.ok && dlRes.body) {
+      await pipeline(
+        Readable.fromWeb(dlRes.body as unknown as import("node:stream/web").ReadableStream),
+        createWriteStream(mediaPath),
+      );
       const sttResult = await transcribeDownloadedMedia(cfg, mediaPath, tmpDir);
       recordingTranscript = sttResult.text;
       sttEngine = sttResult.engineUsed;

@@ -395,6 +395,7 @@ export async function buildMeetingSummary(
               "joining",
               "listening",
               "thinking",
+              "waiting_for_silence",
               "speaking",
               "summarizing",
             ]),
@@ -1713,6 +1714,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
               "joining",
               "listening",
               "thinking",
+              "waiting_for_silence",
               "speaking",
               "summarizing",
             ]),
@@ -3101,8 +3103,15 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         return reply.code(404).send({ error: "Встреча не найдена" });
       }
 
-      if (auth.kind === "guest" && auth.meetingId !== meeting.id) {
-        return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+      if (auth.kind === "guest") {
+        if (auth.meetingId !== meeting.id) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
+      } else {
+        const canAccess = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
+        if (!canAccess) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
       }
 
       const aiCfg = await getPublicAiConfig();
@@ -3227,9 +3236,14 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         if (auth.meetingId !== meeting.id || meeting.status === "ended") {
           return reply.code(403).send({ error: "Доступ к транскрипту ограничен" });
         }
-      } else {
+      } else if (meeting.status === "ended") {
         const canAccess = await canUserAccessMeetingArtifact(auth, meeting, "transcript");
-        if (!canAccess && meeting.status === "ended") {
+        if (!canAccess) {
+          return reply.code(403).send({ error: "Нет прав на просмотр транскрипта встречи" });
+        }
+      } else {
+        const canView = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
+        if (!canView) {
           return reply.code(403).send({ error: "Нет прав на просмотр транскрипта встречи" });
         }
       }
@@ -3313,6 +3327,17 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         .limit(1);
       if (!meeting) return reply.code(404).send({ error: "Встреча не найдена" });
 
+      if (auth.kind === "guest") {
+        if (auth.meetingId !== meeting.id) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
+      } else {
+        const canView = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
+        if (!canView) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
+      }
+
       const activeSessions = await db
         .select({
           session: aiAgentSessions,
@@ -3380,6 +3405,17 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         .where(eq(callSessions.id, request.params.id))
         .limit(1);
       if (!meeting) return reply.code(404).send({ error: "Встреча не найдена" });
+
+      if (auth.kind === "guest") {
+        if (auth.meetingId !== meeting.id) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
+      } else {
+        const canView = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
+        if (!canView) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
+      }
 
       const activeSessions = await db
         .select({

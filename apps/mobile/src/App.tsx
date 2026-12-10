@@ -64,6 +64,7 @@ export default function App() {
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [isCallMinimized, setIsCallMinimized] = useState(false);
   const [incomingCall, setIncomingCall] = useState<IncomingCallPayload | null>(null);
+  const [socketInstance, setSocketInstance] = useState<Socket | null>(null);
   const [socketConnected, setSocketConnected] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [updateCheck, setUpdateCheck] = useState<MobileUpdateCheckResult | null>(null);
@@ -141,8 +142,13 @@ export default function App() {
           if (!active) return;
           setToken(storedToken);
           setUser(meRes.user);
-        } catch {
-          await saveToken(null);
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            await saveToken(null);
+          } else {
+            // Transient network/offline error at startup: keep stored token and show error banner
+            setGlobalError("Нет связи с сервером — проверьте интернет и попробуйте снова.");
+          }
         }
       }
       if (active) setBooting(false);
@@ -178,7 +184,7 @@ export default function App() {
   }, [booting, serverUrl, runUpdateCheck]);
 
   const refreshWorkspace = useCallback(
-    async (baseUrl: string, authToken: string) => {
+    async (baseUrl: string, authToken: string): Promise<ConversationSummaryDTO[] | null> => {
       setRefreshing(true);
       try {
         const now = new Date();
@@ -197,14 +203,16 @@ export default function App() {
         setUsers(userRes.users);
         setMeetings(meetRes.meetings);
         setCalendarEvents(calRes.events);
+        return convRes.conversations;
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           await saveToken(null);
           setToken(null);
           setUser(null);
-          return;
+          return null;
         }
         setGlobalError(err instanceof Error ? err.message : "Ошибка обновления данных");
+        return null;
       } finally {
         setRefreshing(false);
       }
@@ -216,26 +224,77 @@ export default function App() {
     if (!token || !user) {
       socketRef.current?.disconnect();
       socketRef.current = null;
+      setSocketInstance(null);
       setSocketConnected(false);
       return;
     }
 
+    const syncCallsState = async () => {
+      try {
+        const { incomingCalls } = await mobileApi.listActiveCalls(serverUrl, token);
+        if (!activeCallRef.current) {
+          const first = incomingCalls[0];
+          if (first) {
+            setIncomingCall({
+              callId: first.callId,
+              conversationId: first.conversationId,
+              conversationTitle: first.conversationTitle,
+              callerId: first.callerId,
+              callerName: first.callerName,
+              withVideo: first.withVideo,
+              callKind: first.callKind,
+              inviteId: first.inviteId ?? null,
+            });
+          } else {
+            setIncomingCall(null);
+          }
+        }
+      } catch {
+        // ignore transient errors
+      }
+
+      const curCall = activeCallRef.current;
+      if (curCall?.directCallId) {
+        try {
+          const res = await mobileApi.rejoinDirectCall(serverUrl, token, curCall.directCallId);
+          if (res.status === "ended") {
+            void clearActiveCallRecovery();
+            setActiveCall((prev) => (prev?.directCallId === curCall.directCallId ? null : prev));
+          } else if (res.status === "active" && curCall.directCallRinging) {
+            setActiveCall((prev) =>
+              prev?.directCallId === curCall.directCallId
+                ? { ...prev, directCallRinging: false }
+                : prev,
+            );
+          }
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 404 || err.status === 409 || err.status === 410)) {
+            void clearActiveCallRecovery();
+            setActiveCall((prev) => (prev?.directCallId === curCall.directCallId ? null : prev));
+          }
+        }
+      }
+    };
+
     void refreshWorkspace(serverUrl, token);
+    void syncCallsState();
 
     const socket = connectMobileSocket(serverUrl, token);
     socketRef.current = socket;
+    setSocketInstance(socket);
 
-    socket.on("connect", () => setSocketConnected(true));
+    let hasConnectedOnce = false;
+    socket.on("connect", () => {
+      setSocketConnected(true);
+      if (hasConnectedOnce) {
+        void refreshWorkspace(serverUrl, token);
+        void syncCallsState();
+      }
+      hasConnectedOnce = true;
+    });
     socket.on("disconnect", () => setSocketConnected(false));
 
     socket.on("conversation:updated", () => {
-      void mobileApi
-        .listConversations(serverUrl, token)
-        .then((r) => setConversations(r.conversations))
-        .catch(() => {});
-    });
-
-    socket.on("conversation:message_notify", () => {
       void mobileApi
         .listConversations(serverUrl, token)
         .then((r) => setConversations(r.conversations))
@@ -284,6 +343,7 @@ export default function App() {
 
     const detachAppState = attachMobileAppStateRecovery(socket, () => {
       void refreshWorkspace(serverUrl, token);
+      void syncCallsState();
     });
 
     return () => {
@@ -292,6 +352,7 @@ export default function App() {
       if (socketRef.current === socket) {
         socketRef.current = null;
       }
+      setSocketInstance((prev) => (prev === socket ? null : prev));
       setSocketConnected(false);
     };
   }, [serverUrl, token, user, refreshWorkspace]);
@@ -425,8 +486,8 @@ export default function App() {
 
   const handleOpenMeetingChat = async (meeting: MeetingSummary) => {
     if (!token) return;
-    await refreshWorkspace(serverUrl, token);
-    const found = conversations.find((c) => c.id === meeting.conversationId);
+    const latestConvs = (await refreshWorkspace(serverUrl, token)) ?? conversations;
+    const found = latestConvs.find((c) => c.id === meeting.conversationId);
     if (found) {
       setSelectedConversationId(found.id);
     } else {
@@ -509,7 +570,20 @@ export default function App() {
             <Text style={styles.bootText}>Запуск LSM.Comms...</Text>
           </View>
         ) : !token || !user ? (
-          <AuthScreen initialServerUrl={serverUrl} onAuthenticated={(p) => void handleAuthenticated(p)} />
+          <View style={styles.mainWrap}>
+            {globalError && (
+              <Pressable style={styles.errorBanner} onPress={() => setGlobalError(null)}>
+                <Text style={styles.errorText}>{globalError}</Text>
+              </Pressable>
+            )}
+            <AuthScreen
+              initialServerUrl={serverUrl}
+              onAuthenticated={(p) => {
+                setGlobalError(null);
+                void handleAuthenticated(p);
+              }}
+            />
+          </View>
         ) : (
           <View style={styles.mainWrap}>
             {selectedConversation ? (
@@ -517,8 +591,9 @@ export default function App() {
                 serverUrl={serverUrl}
                 token={token}
                 currentUserId={user.id}
+                currentUserRole={user.role}
                 conversation={selectedConversation}
-                socket={socketRef.current}
+                socket={socketInstance}
                 onBack={() => setSelectedConversationId(null)}
                 onStartDirectCall={(cid, v) => void handleStartDirectCall(cid, v)}
               />
@@ -664,8 +739,9 @@ export default function App() {
                 serverUrl={serverUrl}
                 token={token}
                 currentUserId={user.id}
+                currentUserRole={user.role}
                 callState={activeCall}
-                socket={socketRef.current}
+                socket={socketInstance}
                 minimized={isCallMinimized}
                 onMinimize={() => setIsCallMinimized(true)}
                 onExpand={() => setIsCallMinimized(false)}

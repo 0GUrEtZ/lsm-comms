@@ -342,6 +342,8 @@ function formatMessageNotificationPreview(message: ChatMessageDTO): string {
       return "Стикер";
     case "gif":
       return "GIF";
+    case "voice":
+      return "Голосовое сообщение";
     case "media":
     case "file":
       return message.content?.trim() ? message.content.slice(0, 120) : "Файл";

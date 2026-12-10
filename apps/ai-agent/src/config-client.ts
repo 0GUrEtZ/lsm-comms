@@ -123,30 +123,51 @@ function buildFallbackConfig(): AiAgentRuntimeConfigDTO {
   };
 }
 
+let inFlightConfigFetch: Promise<AiAgentRuntimeConfigDTO> | null = null;
+const NEGATIVE_CACHE_TTL_MS = 5_000;
+
 export async function getPlushkinConfig(forceRefresh = false): Promise<AiAgentRuntimeConfigDTO> {
   const now = Date.now();
   if (!forceRefresh && cachedConfig && now < cacheExpiresAt) {
     return cachedConfig;
   }
 
-  try {
-    const res = await fetch(`${getApiBaseUrl()}/api/v1/connector/config`, {
-      headers: {
-        "x-lsm-agent-secret": getAgentSecret(),
-      },
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { config: AiAgentRuntimeConfigDTO };
-      cachedConfig = data.config;
-      cacheExpiresAt = now + CACHE_TTL_MS;
-      return cachedConfig;
-    }
-  } catch {
-    // Fallback to cached or env defaults
+  if (!forceRefresh && inFlightConfigFetch) {
+    return inFlightConfigFetch;
   }
 
-  return cachedConfig ?? buildFallbackConfig();
+  const promise = (async (): Promise<AiAgentRuntimeConfigDTO> => {
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/v1/connector/config`, {
+        headers: {
+          "x-lsm-agent-secret": getAgentSecret(),
+        },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { config: AiAgentRuntimeConfigDTO };
+        cachedConfig = data.config;
+        cacheExpiresAt = Date.now() + CACHE_TTL_MS;
+        return cachedConfig;
+      }
+    } catch {
+      // Fallback to cached or env defaults
+    }
+
+    const fallback = cachedConfig ?? buildFallbackConfig();
+    cachedConfig = fallback;
+    cacheExpiresAt = Date.now() + NEGATIVE_CACHE_TTL_MS;
+    return fallback;
+  })();
+
+  inFlightConfigFetch = promise;
+  try {
+    return await promise;
+  } finally {
+    if (inFlightConfigFetch === promise) {
+      inFlightConfigFetch = null;
+    }
+  }
 }
 
 export async function persistRefreshedOAuthTokens(input: {

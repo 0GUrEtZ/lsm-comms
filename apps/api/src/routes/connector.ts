@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { and, asc, desc, eq, gte, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentStatusUpdateSchema,
@@ -533,6 +533,10 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
         .limit(1);
       if (!meeting) return reply.code(404).send({ error: "Meeting not found" });
 
+      if (!auth.capabilities.includes("voice_speak")) {
+        return reply.code(403).send({ error: "Agent lacks voice_speak capability" });
+      }
+
       let chatMessageId: string | null = null;
       if (parsed.data.alsoPostToChat && auth.capabilities.includes("chat_write")) {
         const [inserted] = await db
@@ -731,6 +735,14 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
       } else {
         const auth = await requireConnector(request, reply, { allowRecentDisconnectMs: 600_000 });
         if (!auth) return;
+        const [session] = await db
+          .select({ callSessionId: aiAgentSessions.callSessionId })
+          .from(aiAgentSessions)
+          .where(eq(aiAgentSessions.id, auth.sessionId))
+          .limit(1);
+        if (!session || session.callSessionId !== request.params.meetingId) {
+          return reply.code(403).send({ error: "Meeting scope mismatch" });
+        }
       }
 
       const [meeting] = await db
@@ -887,6 +899,43 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
     const auth = await requireConnector(request, reply);
     if (!auth) return;
 
+    const [agentSession] = await db
+      .select({ callSessionId: aiAgentSessions.callSessionId })
+      .from(aiAgentSessions)
+      .where(eq(aiAgentSessions.id, auth.sessionId))
+      .limit(1);
+    if (!agentSession) return reply.code(404).send({ error: "Session not found" });
+
+    const [sourceMeeting] = await db
+      .select({ id: callSessions.id, createdById: callSessions.createdById })
+      .from(callSessions)
+      .where(eq(callSessions.id, agentSession.callSessionId))
+      .limit(1);
+
+    const allowedUserIds = new Set<string>();
+    if (sourceMeeting?.createdById) allowedUserIds.add(sourceMeeting.createdById);
+    if (sourceMeeting) {
+      const sourceParticipants = await db
+        .select({ userId: meetingParticipants.userId })
+        .from(meetingParticipants)
+        .where(eq(meetingParticipants.callSessionId, sourceMeeting.id));
+      for (const p of sourceParticipants) allowedUserIds.add(p.userId);
+    }
+
+    const allowedMeetingIds = new Set<string>();
+    if (sourceMeeting) allowedMeetingIds.add(sourceMeeting.id);
+    if (allowedUserIds.size > 0) {
+      const memberMeetings = await db
+        .select({ callSessionId: meetingParticipants.callSessionId })
+        .from(meetingParticipants)
+        .where(inArray(meetingParticipants.userId, Array.from(allowedUserIds)));
+      for (const m of memberMeetings) allowedMeetingIds.add(m.callSessionId);
+    }
+
+    if (allowedMeetingIds.size === 0) {
+      return reply.send({ meetings: [] });
+    }
+
     const nowMinus1h = new Date(Date.now() - 60 * 60 * 1000);
     const rows = await db
       .select({
@@ -898,7 +947,13 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
         durationMinutes: callSessions.durationMinutes,
       })
       .from(callSessions)
-      .where(and(eq(callSessions.kind, "meeting"), gte(callSessions.createdAt, nowMinus1h)))
+      .where(
+        and(
+          eq(callSessions.kind, "meeting"),
+          gte(callSessions.createdAt, nowMinus1h),
+          inArray(callSessions.id, Array.from(allowedMeetingIds)),
+        ),
+      )
       .orderBy(desc(callSessions.createdAt))
       .limit(30);
 
@@ -967,17 +1022,28 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
       })
       .returning();
 
-    const participantSet = new Set<string>(parsed.data.participantIds);
-    if (organizerId) participantSet.add(organizerId);
+    const candidateParticipantSet = new Set<string>(parsed.data.participantIds);
+    if (organizerId) candidateParticipantSet.add(organizerId);
 
     // Также добавим участников текущей встречи, если список пуст
-    if (participantSet.size <= 1 && sourceMeeting) {
+    if (candidateParticipantSet.size <= 1 && sourceMeeting) {
       const currentParts = await db
         .select({ userId: meetingParticipants.userId })
         .from(meetingParticipants)
         .where(eq(meetingParticipants.callSessionId, sourceMeeting.id));
-      for (const p of currentParts) participantSet.add(p.userId);
+      for (const p of currentParts) candidateParticipantSet.add(p.userId);
     }
+
+    // Фильтруем только реально существующих пользователей (защита от галлюцинации UUID моделью)
+    const candidateIds = Array.from(candidateParticipantSet);
+    const existingUsers =
+      candidateIds.length > 0
+        ? await db
+            .select({ id: users.id })
+            .from(users)
+            .where(inArray(users.id, candidateIds))
+        : [];
+    const participantSet = new Set<string>(existingUsers.map((u) => u.id));
 
     const io = getSocketServer();
     for (const uid of participantSet) {

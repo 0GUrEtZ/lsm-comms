@@ -48,7 +48,9 @@ import type {
   PublicUser,
   RegisteredAgentDTO,
   TranscriptUtteranceDTO,
+  UserRole,
 } from "../types";
+import { joinMobileConversationRoom } from "../socket";
 import { PlushkinModal } from "../components/PlushkinModal";
 import { ChatDetailScreen } from "./ChatDetailScreen";
 
@@ -56,6 +58,7 @@ interface MeetingRoomScreenProps {
   serverUrl: string;
   token: string;
   currentUserId: string;
+  currentUserRole?: UserRole;
   callState: ActiveCallState;
   socket: Socket | null;
   minimized: boolean;
@@ -195,11 +198,14 @@ function RoomContent({
   }, [localParticipant]);
 
   useEffect(() => {
+    let reconnectedTimer: ReturnType<typeof setTimeout> | null = null;
     const handleReconnecting = () => setReconnecting(true);
     const handleReconnected = () => {
       setReconnecting(false);
       onSyncInvites();
-      setTimeout(() => {
+      if (reconnectedTimer) clearTimeout(reconnectedTimer);
+      reconnectedTimer = setTimeout(() => {
+        reconnectedTimer = null;
         void resyncLocalMedia();
       }, 300);
     };
@@ -214,6 +220,7 @@ function RoomContent({
     };
     room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
     return () => {
+      if (reconnectedTimer) clearTimeout(reconnectedTimer);
       room.off(RoomEvent.Reconnecting, handleReconnecting);
       room.off(RoomEvent.Reconnected, handleReconnected);
       room.off(RoomEvent.Connected, handleConnected);
@@ -222,12 +229,19 @@ function RoomContent({
   }, [room, resyncLocalMedia, onSyncInvites, onFloorUpdate]);
 
   useEffect(() => {
-    return attachMobileAppStateRecovery(socket, () => {
+    let appStateTimer: ReturnType<typeof setTimeout> | null = null;
+    const detach = attachMobileAppStateRecovery(socket, () => {
       onSyncInvites();
-      setTimeout(() => {
+      if (appStateTimer) clearTimeout(appStateTimer);
+      appStateTimer = setTimeout(() => {
+        appStateTimer = null;
         void resyncLocalMedia();
       }, 350);
     });
+    return () => {
+      if (appStateTimer) clearTimeout(appStateTimer);
+      detach();
+    };
   }, [socket, resyncLocalMedia, onSyncInvites]);
 
   const toggleMic = async () => {
@@ -268,9 +282,11 @@ function RoomContent({
       }
       if (isMicrophoneEnabled && desiredMicRef.current) {
         await localParticipant.setMicrophoneEnabled(false).catch(() => {});
-        await localParticipant
-          .setMicrophoneEnabled(true, buildMobileAudioCaptureOptions(nextMode))
-          .catch(() => {});
+        if (desiredMicRef.current) {
+          await localParticipant
+            .setMicrophoneEnabled(true, buildMobileAudioCaptureOptions(nextMode))
+            .catch(() => {});
+        }
       }
     } finally {
       setNoiseApplying(false);
@@ -824,6 +840,7 @@ export function MeetingRoomScreen({
   serverUrl,
   token,
   currentUserId,
+  currentUserRole,
   callState,
   socket,
   minimized,
@@ -831,10 +848,22 @@ export function MeetingRoomScreen({
   onExpand,
   onLeave,
 }: MeetingRoomScreenProps) {
-  const [permissionsReady, setPermissionsReady] = useState(Platform.OS !== "android");
+  const [permissionsReady, setPermissionsReady] = useState(false);
   const [noiseMode, setNoiseMode] = useState<MobileNoiseSuppressionMode>(
     DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
   );
+  const [livekitUrl, setLivekitUrl] = useState(() =>
+    resolveLivekitUrlForDevice(serverUrl, callState.session.livekit.url),
+  );
+  const [livekitToken, setLivekitToken] = useState(callState.session.livekit.token);
+  const [lkReconnectKey, setLkReconnectKey] = useState(0);
+  const [lkReconnectingExternal, setLkReconnectingExternal] = useState(false);
+  const [lkErrorBanner, setLkErrorBanner] = useState<string | null>(null);
+  const leavingRef = useRef(false);
+  const externalReconnectAttemptRef = useRef(0);
+  const externalReconnectInFlightRef = useRef(false);
+  const activeLkKeyRef = useRef(0);
+  const externalReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
   const [plushkinOpen, setPlushkinOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -877,10 +906,19 @@ export function MeetingRoomScreen({
 
   useEffect(() => {
     if (!socket) return;
-    const joinConv = () => {
-      socket.emit("conversation:join", conversationId);
+    let speechBannerTimer: ReturnType<typeof setTimeout> | null = null;
+    const leaveRoom = joinMobileConversationRoom(socket, conversationId);
+
+    const onConnect = () => {
+      void mobileApi
+        .getMeetingTranscript(serverUrl, token, callSessionId)
+        .then((res) => {
+          setTranscriptSegments(res.segments);
+          if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
+          setToolLogs(res.toolLogs);
+        })
+        .catch(() => {});
     };
-    if (socket.connected) joinConv();
 
     const onAgentStatus = (ev: {
       meetingId: string;
@@ -922,16 +960,22 @@ export function MeetingRoomScreen({
     const onSpeech = (sp: AgentSpeechEventDTO) => {
       if (sp.meetingId !== callSessionId) return;
       setLastSpeechBanner(sp);
-      setTimeout(() => {
+      if (speechBannerTimer) clearTimeout(speechBannerTimer);
+      speechBannerTimer = setTimeout(() => {
+        speechBannerTimer = null;
         setLastSpeechBanner((cur) => (cur?.speechId === sp.speechId ? null : cur));
       }, 7000);
     };
     const onSpeechCancel = (ev: { meetingId: string }) => {
       if (ev.meetingId !== callSessionId) return;
+      if (speechBannerTimer) {
+        clearTimeout(speechBannerTimer);
+        speechBannerTimer = null;
+      }
       setLastSpeechBanner(null);
     };
 
-    socket.on("connect", joinConv);
+    socket.on("connect", onConnect);
     socket.on("meeting:agent_status", onAgentStatus);
     socket.on("meeting:transcript_segment", onSegment);
     socket.on("meeting:agent_heartbeat", onHeartbeat);
@@ -940,7 +984,9 @@ export function MeetingRoomScreen({
     socket.on("meeting:agent_speech_cancel", onSpeechCancel);
 
     return () => {
-      socket.off("connect", joinConv);
+      if (speechBannerTimer) clearTimeout(speechBannerTimer);
+      leaveRoom();
+      socket.off("connect", onConnect);
       socket.off("meeting:agent_status", onAgentStatus);
       socket.off("meeting:transcript_segment", onSegment);
       socket.off("meeting:agent_heartbeat", onHeartbeat);
@@ -948,7 +994,7 @@ export function MeetingRoomScreen({
       socket.off("meeting:agent_speech", onSpeech);
       socket.off("meeting:agent_speech_cancel", onSpeechCancel);
     };
-  }, [callSessionId, conversationId, socket]);
+  }, [callSessionId, conversationId, serverUrl, socket, token]);
 
   const handleFloorUpdate = useCallback(
     (speakingIdentities: string[]) => {
@@ -980,6 +1026,8 @@ export function MeetingRoomScreen({
           mode,
           status: "requested",
         });
+      } catch {
+        // Ignore transient agent invite error
       } finally {
         setAgentBusy(false);
       }
@@ -994,6 +1042,8 @@ export function MeetingRoomScreen({
       try {
         await mobileApi.switchAgentMode(serverUrl, token, callSessionId, mode);
         setActiveAgent((prev) => (prev ? { ...prev, mode } : prev));
+      } catch {
+        // Ignore transient agent mode error
       } finally {
         setAgentBusy(false);
       }
@@ -1007,6 +1057,8 @@ export function MeetingRoomScreen({
     try {
       await mobileApi.disconnectAgent(serverUrl, token, callSessionId, activeAgent.sessionId);
       setActiveAgent(null);
+    } catch {
+      // Ignore transient disconnect error
     } finally {
       setAgentBusy(false);
     }
@@ -1172,7 +1224,6 @@ export function MeetingRoomScreen({
           // Proceed even if permissions denied so user can at least listen/leave
         }
       }
-      if (active) setPermissionsReady(true);
       const savedNoiseMode = await getNoiseSuppressionMode();
       if (active) setNoiseMode(savedNoiseMode);
       try {
@@ -1192,16 +1243,96 @@ export function MeetingRoomScreen({
       } catch {
         // Ignore audio session startup error on emulator
       }
+      if (active) setPermissionsReady(true);
     }
     void initMedia();
 
     return () => {
       active = false;
+      leavingRef.current = true;
+      if (externalReconnectTimerRef.current) {
+        clearTimeout(externalReconnectTimerRef.current);
+        externalReconnectTimerRef.current = null;
+      }
       void AudioSession.stopAudioSession().catch(() => {});
     };
   }, []);
 
-  const lkUrl = resolveLivekitUrlForDevice(serverUrl, callState.session.livekit.url);
+  const triggerExternalReconnect = useCallback(
+    async (manual = false) => {
+      if (leavingRef.current) return;
+      if (externalReconnectInFlightRef.current && !manual) return;
+      if (externalReconnectTimerRef.current) {
+        clearTimeout(externalReconnectTimerRef.current);
+        externalReconnectTimerRef.current = null;
+      }
+      if (manual) {
+        externalReconnectAttemptRef.current = 0;
+      }
+      externalReconnectInFlightRef.current = true;
+      setLkReconnectingExternal(true);
+      setLkErrorBanner("Восстановление соединения со звонком...");
+      try {
+        if (callState.directCallId) {
+          const res = await mobileApi.rejoinDirectCall(serverUrl, token, callState.directCallId);
+          if (leavingRef.current) return;
+          if (res.status === "ended") {
+            setLkReconnectingExternal(false);
+            setLkErrorBanner(null);
+            leavingRef.current = true;
+            onLeave();
+            return;
+          }
+          setLivekitUrl(resolveLivekitUrlForDevice(serverUrl, res.session.livekit.url));
+          setLivekitToken(res.session.livekit.token);
+        } else {
+          const res = await mobileApi.joinMeeting(serverUrl, token, callSessionId);
+          if (leavingRef.current) return;
+          setLivekitUrl(resolveLivekitUrlForDevice(serverUrl, res.livekit.url));
+          setLivekitToken(res.livekit.token);
+        }
+        externalReconnectAttemptRef.current = 0;
+        setLkReconnectingExternal(false);
+        setLkErrorBanner(null);
+        setLkReconnectKey((k) => {
+          const next = k + 1;
+          activeLkKeyRef.current = next;
+          return next;
+        });
+      } catch (err) {
+        if (leavingRef.current) return;
+        const status = (err as { status?: number })?.status;
+        if (status === 404 || status === 409 || status === 410) {
+          setLkReconnectingExternal(false);
+          setLkErrorBanner(null);
+          leavingRef.current = true;
+          onLeave();
+          return;
+        }
+        setLkReconnectingExternal(false);
+        const attempt = ++externalReconnectAttemptRef.current;
+        const delayMs =
+          Math.min(15_000, 1500 * 2 ** Math.min(attempt - 1, 4)) + Math.floor(Math.random() * 500);
+        setLkErrorBanner(`Нет связи со звонком. Повтор через ${Math.round(delayMs / 1000)}с...`);
+        externalReconnectTimerRef.current = setTimeout(() => {
+          externalReconnectTimerRef.current = null;
+          void triggerExternalReconnect(false);
+        }, delayMs);
+      } finally {
+        externalReconnectInFlightRef.current = false;
+      }
+    },
+    [callSessionId, callState.directCallId, onLeave, serverUrl, token],
+  );
+
+  const handleLeaveExplicit = useCallback(() => {
+    leavingRef.current = true;
+    if (externalReconnectTimerRef.current) {
+      clearTimeout(externalReconnectTimerRef.current);
+      externalReconnectTimerRef.current = null;
+    }
+    onLeave();
+  }, [onLeave]);
 
   if (!permissionsReady) {
     if (minimized) return null;
@@ -1237,19 +1368,62 @@ export function MeetingRoomScreen({
       style={minimized ? styles.minimizedAnchor : styles.fullscreenWrap}
     >
       <LiveKitRoom
-        serverUrl={lkUrl}
-        token={callState.session.livekit.token}
+        key={lkReconnectKey}
+        serverUrl={livekitUrl}
+        token={livekitToken}
         connect={true}
         audio={callState.initialAudio}
         video={callState.initialVideo}
         options={{
           adaptiveStream: true,
           audioCaptureDefaults: buildMobileAudioCaptureOptions(noiseMode),
+          reconnectPolicy: {
+            nextRetryDelayInMs: (ctx) => {
+              if (ctx.retryCount >= 6) return null;
+              return Math.min(10_000, 1000 * 2 ** ctx.retryCount);
+            },
+          },
+        }}
+        onConnected={() => {
+          externalReconnectAttemptRef.current = 0;
+          setLkReconnectingExternal(false);
+          setLkErrorBanner(null);
         }}
         onDisconnected={() => {
-          // Leave handled explicitly by button or call:ended socket event
+          if (!leavingRef.current && lkReconnectKey === activeLkKeyRef.current) {
+            void triggerExternalReconnect(false);
+          }
         }}
       >
+        {!minimized && lkErrorBanner && (
+          <View
+            style={{
+              backgroundColor: "#78350f",
+              paddingHorizontal: 14,
+              paddingVertical: 8,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <Text style={{ color: "#fef3c7", fontSize: 12, flex: 1 }}>{lkErrorBanner}</Text>
+            <Pressable
+              onPress={() => void triggerExternalReconnect(true)}
+              disabled={lkReconnectingExternal}
+              style={{
+                backgroundColor: "#f59e0b",
+                borderRadius: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+              }}
+            >
+              <Text style={{ color: "#111827", fontSize: 12, fontWeight: "700" }}>
+                Переподключиться
+              </Text>
+            </Pressable>
+          </View>
+        )}
         <RoomContent
           title={callState.session.meeting.title}
           directCallRinging={callState.directCallRinging}
@@ -1268,7 +1442,7 @@ export function MeetingRoomScreen({
           onFloorUpdate={handleFloorUpdate}
           onMinimize={onMinimize}
           onExpand={onExpand}
-          onLeave={onLeave}
+          onLeave={handleLeaveExplicit}
           onParticipantsChange={setParticipantIdentities}
           noiseMode={noiseMode}
           onChangeNoiseMode={setNoiseMode}
@@ -1408,12 +1582,17 @@ export function MeetingRoomScreen({
         </View>
       </Modal>
 
-      <Modal visible={!minimized && chatOpen} animationType="slide">
+      <Modal
+        visible={!minimized && chatOpen}
+        animationType="slide"
+        onRequestClose={() => setChatOpen(false)}
+      >
         <View style={{ flex: 1, backgroundColor: COLORS.bg }}>
           <ChatDetailScreen
             serverUrl={serverUrl}
             token={token}
             currentUserId={currentUserId}
+            currentUserRole={currentUserRole}
             conversation={meetingConv}
             socket={socket}
             onBack={() => setChatOpen(false)}

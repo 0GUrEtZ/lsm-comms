@@ -78,9 +78,12 @@ export class ClientLocalSttController {
   private callbacks: LocalSttCallbacks;
 
   private running = false;
+  private runId = 0;
   private recognition: BrowserSpeechRecognition | null = null;
   private restartTimer: number | null = null;
+  private initTimeout: number | null = null;
   private utteranceStartedAt: string | null = null;
+  private lastMicTrack: MediaStreamTrack | null = null;
 
   // Local Whisper WASM/ONNX pipeline state
   private whisperWorker: Worker | null = null;
@@ -108,20 +111,22 @@ export class ClientLocalSttController {
   public async start(mode: ClientSttMode, existingMicTrack?: MediaStreamTrack | null): Promise<void> {
     this.stop();
     this.mode = mode;
+    this.lastMicTrack = existingMicTrack ?? null;
     if (mode === "off") {
       this.callbacks.onStatusChange({ state: "idle", engine: "off", detail: "Локальная STT выключена" });
       return;
     }
 
+    const currentRunId = ++this.runId;
     this.running = true;
 
     if (mode === "whisper_local") {
-      await this.startWhisperLocal(existingMicTrack);
+      await this.startWhisperLocal(existingMicTrack, currentRunId);
       return;
     }
 
     if (mode === "web_speech") {
-      if (!this.startWebSpeech()) {
+      if (!this.startWebSpeech(currentRunId)) {
         this.callbacks.onStatusChange({
           state: "error",
           engine: "off",
@@ -131,18 +136,27 @@ export class ClientLocalSttController {
       return;
     }
 
-    // auto: prefer instant Web Speech if available, else Local Whisper ONNX
-    if (this.startWebSpeech()) {
+    // auto: в Electron Chromium webkitSpeechRecognition не имеет Google API ключей и падает с "network",
+    // поэтому в Desktop сразу запускаем локальный Whisper ONNX.
+    const isDesktop =
+      typeof window !== "undefined" &&
+      Boolean((window as unknown as { lsmDesktop?: { isDesktop?: boolean } }).lsmDesktop?.isDesktop);
+    if (!isDesktop && this.startWebSpeech(currentRunId)) {
       return;
     }
-    await this.startWhisperLocal(existingMicTrack);
+    await this.startWhisperLocal(existingMicTrack, currentRunId);
   }
 
   public stop(): void {
     this.running = false;
+    this.runId++;
     if (this.restartTimer !== null) {
       window.clearTimeout(this.restartTimer);
       this.restartTimer = null;
+    }
+    if (this.initTimeout !== null) {
+      window.clearTimeout(this.initTimeout);
+      this.initTimeout = null;
     }
     if (this.recognition) {
       try {
@@ -184,7 +198,7 @@ export class ClientLocalSttController {
     this.callbacks.onStatusChange({ state: "idle", engine: "off" });
   }
 
-  private startWebSpeech(): boolean {
+  private startWebSpeech(runId: number): boolean {
     const Ctor = getBrowserSpeechCtor();
     if (!Ctor) return false;
 
@@ -194,8 +208,26 @@ export class ClientLocalSttController {
       rec.interimResults = true;
       rec.lang = "ru-RU";
 
+      let quickErrorCount = 0;
+      let lastStartMs = Date.now();
+
+      const detachRecognition = () => {
+        try {
+          rec.onend = null;
+          rec.onerror = null;
+          rec.onresult = null;
+          rec.stop();
+        } catch {
+          // ignore
+        }
+        if (this.recognition === rec) {
+          this.recognition = null;
+        }
+      };
+
       rec.onresult = (event) => {
-        if (!this.running) return;
+        if (!this.running || runId !== this.runId) return;
+        quickErrorCount = 0;
         let interim = "";
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const res = event.results[i];
@@ -233,25 +265,76 @@ export class ClientLocalSttController {
       };
 
       rec.onerror = (ev) => {
-        if (!this.running) return;
+        if (!this.running || runId !== this.runId) return;
         if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+          detachRecognition();
           this.running = false;
           this.callbacks.onStatusChange({
             state: "error",
             engine: "web_speech",
             detail: "Нет доступа к микрофону для локальной транскрибации",
           });
+          return;
+        }
+        if (ev.error === "network" || ev.error === "audio-capture") {
+          detachRecognition();
+          if (this.mode === "auto") {
+            void this.startWhisperLocal(this.lastMicTrack, runId, true);
+          } else {
+            this.running = false;
+            this.callbacks.onStatusChange({
+              state: "error",
+              engine: "web_speech",
+              detail:
+                ev.error === "network"
+                  ? "Браузерный STT недоступен (network). Переключитесь на «Whisper ONNX»."
+                  : "Не удалось захватить микрофон для браузерного STT.",
+            });
+          }
+          return;
+        }
+        if (Date.now() - lastStartMs < 1500) {
+          quickErrorCount++;
         }
       };
 
       rec.onend = () => {
-        if (!this.running) return;
+        if (!this.running || runId !== this.runId) return;
+        if (quickErrorCount >= 4) {
+          detachRecognition();
+          if (this.mode === "auto") {
+            void this.startWhisperLocal(this.lastMicTrack, runId, true);
+          } else {
+            this.running = false;
+            this.callbacks.onStatusChange({
+              state: "error",
+              engine: "web_speech",
+              detail: "Браузерный STT циклически прерывается. Переключитесь на «Whisper ONNX».",
+            });
+          }
+          return;
+        }
         this.restartTimer = window.setTimeout(() => {
-          if (!this.running) return;
+          this.restartTimer = null;
+          if (!this.running || runId !== this.runId) return;
+          lastStartMs = Date.now();
           try {
             rec.start();
           } catch {
-            // Retry next cycle
+            quickErrorCount++;
+            if (quickErrorCount >= 4) {
+              detachRecognition();
+              if (this.mode === "auto") {
+                void this.startWhisperLocal(this.lastMicTrack, runId, true);
+              } else {
+                this.running = false;
+                this.callbacks.onStatusChange({
+                  state: "error",
+                  engine: "web_speech",
+                  detail: "Не удалось перезапустить браузерный STT.",
+                });
+              }
+            }
           }
         }, 350);
       };
@@ -269,7 +352,11 @@ export class ClientLocalSttController {
     }
   }
 
-  private async startWhisperLocal(existingMicTrack?: MediaStreamTrack | null): Promise<void> {
+  private async startWhisperLocal(
+    existingMicTrack: MediaStreamTrack | null | undefined,
+    runId: number,
+    fromWebSpeechFallback = false,
+  ): Promise<void> {
     this.callbacks.onStatusChange({
       state: "loading_model",
       engine: "whisper_local",
@@ -277,6 +364,7 @@ export class ClientLocalSttController {
       progress: 5,
     });
 
+    let worker: Worker | null = null;
     try {
       // Spawn inline module worker that dynamically loads @huggingface/transformers ONNX runtime in browser
       const workerCode = `
@@ -322,13 +410,33 @@ export class ClientLocalSttController {
 
       const blob = new Blob([workerCode], { type: "application/javascript" });
       const workerUrl = URL.createObjectURL(blob);
-      const worker = new Worker(workerUrl, { type: "module" });
+      worker = new Worker(workerUrl, { type: "module" });
+      const currentWorker = worker;
       URL.revokeObjectURL(workerUrl);
-      this.whisperWorker = worker;
+      this.whisperWorker = currentWorker;
 
       await new Promise<void>((resolve, reject) => {
-        const timeout = window.setTimeout(() => reject(new Error("Таймаут загрузки Whisper ONNX")), 45_000);
-        worker.onmessage = (ev) => {
+        let initialized = false;
+        this.initTimeout = window.setTimeout(() => {
+          this.initTimeout = null;
+          reject(new Error("Таймаут загрузки Whisper ONNX"));
+        }, 45_000);
+        const clearInitTimer = () => {
+          if (this.initTimeout !== null) {
+            window.clearTimeout(this.initTimeout);
+            this.initTimeout = null;
+          }
+        };
+        currentWorker.onerror = (errEv) => {
+          clearInitTimer();
+          if (!initialized) {
+            reject(new Error(errEv.message || "Ошибка запуска WebWorker Whisper ONNX"));
+          } else if (this.running && runId === this.runId) {
+            this.callbacks.onInterim("", false);
+          }
+        };
+        currentWorker.onmessage = (ev) => {
+          if (!this.running || runId !== this.runId) return;
           const data = ev.data as {
             type: string;
             progress?: number;
@@ -345,11 +453,16 @@ export class ClientLocalSttController {
               progress: data.progress,
             });
           } else if (data.type === "ready") {
-            window.clearTimeout(timeout);
+            initialized = true;
+            clearInitTimer();
             resolve();
           } else if (data.type === "error") {
-            window.clearTimeout(timeout);
-            reject(new Error(data.error || "Ошибка Whisper ONNX"));
+            clearInitTimer();
+            if (!initialized) {
+              reject(new Error(data.error || "Ошибка Whisper ONNX"));
+            } else {
+              this.callbacks.onInterim("", false);
+            }
           } else if (data.type === "result" && data.text) {
             const clean = data.text.replace(/\[.*?\]|\(.*?\)/g, "").trim();
             if (clean.length >= 2) {
@@ -367,32 +480,62 @@ export class ClientLocalSttController {
             }
           }
         };
-        worker.postMessage({ type: "init", model: this.whisperModel });
+        currentWorker.postMessage({ type: "init", model: this.whisperModel });
       });
 
-      if (!this.running) return;
+      if (!this.running || runId !== this.runId) return;
 
       // Capture local mic stream with lightweight RMS VAD -> 16kHz Float32 PCM
+      let capturedStream: MediaStream;
+      let ownsStream = false;
       if (existingMicTrack && existingMicTrack.readyState === "live") {
-        this.mediaStream = new MediaStream([existingMicTrack]);
-        this.ownsMediaStream = false;
+        capturedStream = new MediaStream([existingMicTrack]);
+        ownsStream = false;
       } else {
-        this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        this.ownsMediaStream = true;
+        capturedStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        ownsStream = true;
       }
 
-      const audioCtx = new AudioContext({ sampleRate: 16000 });
+      if (!this.running || runId !== this.runId) {
+        if (ownsStream) {
+          for (const t of capturedStream.getTracks()) t.stop();
+        }
+        return;
+      }
+
+      this.mediaStream = capturedStream;
+      this.ownsMediaStream = ownsStream;
+
+      // Используем системный sampleRate (совместимо с Firefox) и ресемплим до 16 kHz в JS
+      const audioCtx = new AudioContext();
       this.audioCtx = audioCtx;
       const source = audioCtx.createMediaStreamSource(this.mediaStream);
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       this.processorNode = processor;
+
+      const TARGET_SAMPLE_RATE = 16_000;
+      const srcRate = audioCtx.sampleRate || 48_000;
+      const downsampleTo16k = (input: Float32Array): Float32Array => {
+        if (srcRate === TARGET_SAMPLE_RATE) return new Float32Array(input);
+        const ratio = srcRate / TARGET_SAMPLE_RATE;
+        const outLen = Math.max(1, Math.floor(input.length / ratio));
+        const out = new Float32Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const srcIdx = i * ratio;
+          const idx0 = Math.floor(srcIdx);
+          const idx1 = Math.min(input.length - 1, idx0 + 1);
+          const frac = srcIdx - idx0;
+          out[i] = input[idx0]! * (1 - frac) + input[idx1]! * frac;
+        }
+        return out;
+      };
 
       const SILENCE_HANGOVER_MS = 950;
       const MAX_CHUNK_MS = 12_000;
       const RMS_THRESHOLD = 0.015;
 
       processor.onaudioprocess = (ev) => {
-        if (!this.running || !this.whisperWorker) return;
+        if (!this.running || runId !== this.runId || !this.whisperWorker) return;
         const input = ev.inputBuffer.getChannelData(0);
         let sumSq = 0;
         for (let i = 0; i < input.length; i++) {
@@ -411,13 +554,13 @@ export class ClientLocalSttController {
         }
 
         if (this.isSpeechActive) {
-          this.pcmChunks.push(new Float32Array(input));
+          this.pcmChunks.push(downsampleTo16k(input));
           const silentTooLong = now - this.lastVoiceMs >= SILENCE_HANGOVER_MS;
           const chunkTooLong = now - this.speechStartMs >= MAX_CHUNK_MS;
 
           if (silentTooLong || chunkTooLong) {
             const totalLen = this.pcmChunks.reduce((acc, c) => acc + c.length, 0);
-            if (totalLen >= 16000 * 0.45) {
+            if (totalLen >= TARGET_SAMPLE_RATE * 0.45) {
               const merged = new Float32Array(totalLen);
               let offset = 0;
               for (const c of this.pcmChunks) {
@@ -449,9 +592,23 @@ export class ClientLocalSttController {
         detail: "Локальный Whisper ONNX (16kHz VAD) активен",
       });
     } catch (err) {
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+        if (this.whisperWorker === worker) {
+          this.whisperWorker = null;
+        }
+      }
+      if (!this.running || runId !== this.runId) return;
       const msg = err instanceof Error ? err.message : "Не удалось запустить Whisper ONNX";
-      // Fallback to Web Speech if auto mode
-      if (this.mode === "auto" && this.startWebSpeech()) {
+      const isDesktop =
+        typeof window !== "undefined" &&
+        Boolean((window as unknown as { lsmDesktop?: { isDesktop?: boolean } }).lsmDesktop?.isDesktop);
+      // Fallback to Web Speech if auto mode (outside Electron and not already fallen back from Web Speech)
+      if (this.mode === "auto" && !isDesktop && !fromWebSpeechFallback && this.startWebSpeech(runId)) {
         return;
       }
       this.callbacks.onStatusChange({

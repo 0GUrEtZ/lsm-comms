@@ -220,6 +220,7 @@ async function ensureWorkletRegistered(audioContext: AudioContext): Promise<bool
       await audioContext.audioWorklet.addModule(url);
       return true;
     } catch {
+      registeredContexts.delete(audioContext);
       return false;
     } finally {
       URL.revokeObjectURL(url);
@@ -239,6 +240,8 @@ export class NoiseSuppressionTrackProcessor
   engine: NoiseSuppressionEngine = "webaudio-filters";
 
   private strength: number;
+  private initSeq = 0;
+  private destroyed = false;
   private audioContext: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private highPassNode: BiquadFilterNode | null = null;
@@ -253,15 +256,21 @@ export class NoiseSuppressionTrackProcessor
   }
 
   async init(opts: AudioProcessorOptions): Promise<void> {
+    const seq = ++this.initSeq;
+    this.destroyed = false;
     this.teardownGraph();
     this.audioContext = opts.audioContext;
 
     if (opts.audioContext.state === "suspended") {
       await opts.audioContext.resume().catch(() => {});
     }
+    if (this.destroyed || seq !== this.initSeq) return;
 
     const inputStream = new MediaStream([opts.track]);
     const ctx = opts.audioContext;
+
+    const workletOk = await ensureWorkletRegistered(ctx);
+    if (this.destroyed || seq !== this.initSeq) return;
 
     const source = ctx.createMediaStreamSource(inputStream);
 
@@ -297,7 +306,6 @@ export class NoiseSuppressionTrackProcessor
     this.applyFilterParams(ctx.currentTime);
 
     let workletNode: AudioWorkletNode | null = null;
-    const workletOk = await ensureWorkletRegistered(ctx);
     if (workletOk) {
       try {
         workletNode = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
@@ -415,6 +423,8 @@ export class NoiseSuppressionTrackProcessor
   }
 
   async destroy(): Promise<void> {
+    this.destroyed = true;
+    this.initSeq++;
     this.teardownGraph();
     this.audioContext = null;
   }

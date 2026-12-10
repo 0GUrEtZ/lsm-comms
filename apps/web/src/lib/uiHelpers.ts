@@ -133,3 +133,13 @@ export function formatConversationTime(iso: string): string {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   return `${day}.${month}`;
 }
+
+export function isSafeHttpUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url, typeof window !== "undefined" ? window.location.origin : "http://localhost");
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}

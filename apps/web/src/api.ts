@@ -124,12 +124,14 @@ export class ApiError extends Error {
   }
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
 async function request<T>(
   path: string,
   options: RequestInit & { timeoutMs?: number } = {},
   token?: string | null,
 ): Promise<T> {
-  const { timeoutMs, signal: externalSignal, ...fetchOptions } = options;
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
   const headers: Record<string, string> = {
     ...(fetchOptions.body ? { "content-type": "application/json" } : {}),
     ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -138,12 +140,21 @@ async function request<T>(
   let controller: AbortController | null = null;
   let timerId: number | null = null;
   let signal = externalSignal;
+  let onExternalAbort: (() => void) | null = null;
 
-  if (typeof timeoutMs === "number" && timeoutMs > 0 && !externalSignal) {
+  if (typeof timeoutMs === "number" && timeoutMs > 0) {
     controller = new AbortController();
     signal = controller.signal;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        onExternalAbort = () => controller?.abort(externalSignal.reason);
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
     timerId = window.setTimeout(() => {
-      controller?.abort();
+      controller?.abort(new Error(`Request timeout (${timeoutMs}ms)`));
     }, timeoutMs);
   }
 
@@ -162,6 +173,9 @@ async function request<T>(
   } finally {
     if (timerId !== null) {
       window.clearTimeout(timerId);
+    }
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
     }
   }
 }
@@ -818,13 +832,15 @@ export const api = {
   listMessages: (
     token: string,
     conversationId: string,
-    options?: { q?: string; pinnedOnly?: boolean },
+    options?: { q?: string; pinnedOnly?: boolean; before?: string; limit?: number },
   ) => {
     const params = new URLSearchParams();
     if (options?.q) params.set("q", options.q);
     if (options?.pinnedOnly) params.set("pinnedOnly", "true");
+    if (options?.before) params.set("before", options.before);
+    if (options?.limit) params.set("limit", String(options.limit));
     const qs = params.toString();
-    return request<{ messages: ChatMessageDTO[] }>(
+    return request<{ messages: ChatMessageDTO[]; hasMore?: boolean; nextCursor?: string | null }>(
       `/api/v1/conversations/${conversationId}/messages${qs ? `?${qs}` : ""}`,
       {},
       token,
@@ -875,13 +891,21 @@ export const api = {
       form.append("file", file);
     }
 
-    const res = await fetch(`/api/v1/conversations/${conversationId}/attachments`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-      },
-      body: form,
-    });
+    const uploadController = new AbortController();
+    const uploadTimer = window.setTimeout(() => uploadController.abort(), 60_000);
+    let res: Response;
+    try {
+      res = await fetch(`/api/v1/conversations/${conversationId}/attachments`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+        body: form,
+        signal: uploadController.signal,
+      });
+    } finally {
+      window.clearTimeout(uploadTimer);
+    }
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {

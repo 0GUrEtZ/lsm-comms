@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { isSafeHttpUrl } from "../lib/uiHelpers";
 import {
   Activity,
   Bot,
@@ -192,6 +193,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
       if (ev.data && typeof ev.data === "object" && ev.data.type === "lsm:ai-oauth-connected") {
         onNotice("OAuth-подписка успешно подключена!");
         void loadAll();
@@ -1523,11 +1525,11 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
                       {log.summary}
                     </td>
                     <td className="py-2">
-                      {log.url ? (
+                      {isSafeHttpUrl(log.url) ? (
                         <a
                           href={log.url}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-sky-300 hover:underline"
                         >
                           Открыть

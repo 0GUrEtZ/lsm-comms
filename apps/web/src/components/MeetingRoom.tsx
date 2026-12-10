@@ -2584,6 +2584,7 @@ function MeetingWorkspace({
                     displayName: ev.displayName,
                     mode: ev.mode,
                     status: ev.status as NonNullable<typeof activeAgent>["status"],
+                    detail: ev.detail ?? null,
                   });
                 }
               }}
@@ -3527,10 +3528,12 @@ export function MeetingRoom({
     [clearOuterReconnectTimer],
   );
 
+  const connectAttemptIdRef = useRef(0);
+
   const runReconnectAttempt = useCallback(
     async ({ refreshToken, manual = false }: { refreshToken: boolean; manual?: boolean }) => {
       if (unmountedRef.current || leavingRef.current) return;
-      if (connectInFlightRef.current) return;
+      if (connectInFlightRef.current && !manual) return;
       if (room.state === ConnectionState.Connected) {
         clearOuterReconnectTimer();
         outerAttemptRef.current = 0;
@@ -3557,6 +3560,7 @@ export function MeetingRoom({
         return;
       }
 
+      const attemptId = ++connectAttemptIdRef.current;
       connectInFlightRef.current = true;
       if (manual) {
         setReconnectBusy(true);
@@ -3576,7 +3580,7 @@ export function MeetingRoom({
 
         if (refreshToken) {
           const creds = await refreshLiveKitCredentials();
-          if (unmountedRef.current || leavingRef.current) return;
+          if (unmountedRef.current || leavingRef.current || attemptId !== connectAttemptIdRef.current) return;
           if (creds.status === "ended") {
             fatalDisconnectRef.current = true;
             clearOuterReconnectTimer();
@@ -3593,9 +3597,9 @@ export function MeetingRoom({
           targetToken = creds.token;
         }
 
-        if (unmountedRef.current || leavingRef.current) return;
+        if (unmountedRef.current || leavingRef.current || attemptId !== connectAttemptIdRef.current) return;
 
-        // При ручном «Переподключиться» сбрасываем зависший внутренний Reconnecting,
+        // При ручном «Переподключиться» сбрасываем зависший внутренний Connecting/Reconnecting,
         // чтобы немедленно переподключиться со свежим токеном
         if (room.state !== ConnectionState.Disconnected) {
           if (manual) {
@@ -3607,22 +3611,29 @@ export function MeetingRoom({
             } finally {
               forcingManualReconnectRef.current = false;
             }
-          } else if (room.state === ConnectionState.Reconnecting) {
+          } else if (
+            room.state === ConnectionState.Reconnecting ||
+            room.state === ConnectionState.Connecting
+          ) {
             return;
           }
         }
 
-        if (unmountedRef.current || leavingRef.current) return;
-        await room.connect(targetUrl, targetToken, MOBILE_CONNECT_OPTIONS);
+        if (unmountedRef.current || leavingRef.current || attemptId !== connectAttemptIdRef.current) return;
+        await withTimeout(
+          room.connect(targetUrl, targetToken, MOBILE_CONNECT_OPTIONS),
+          25_000,
+          "room-connect",
+        );
 
-        if (unmountedRef.current || leavingRef.current) return;
+        if (unmountedRef.current || leavingRef.current || attemptId !== connectAttemptIdRef.current) return;
         outerAttemptRef.current = 0;
         setReconnectAttempt(0);
         setReconnectPhase("connected");
         setReconnectMessage(null);
         setActionError(null);
       } catch (err) {
-        if (unmountedRef.current || leavingRef.current) return;
+        if (unmountedRef.current || leavingRef.current || attemptId !== connectAttemptIdRef.current) return;
         outerAttemptRef.current += 1;
         if (manual) {
           setActionError(
@@ -3631,9 +3642,11 @@ export function MeetingRoom({
         }
         scheduleOuterReconnect();
       } finally {
-        connectInFlightRef.current = false;
-        if (manual && !unmountedRef.current) {
-          setReconnectBusy(false);
+        if (attemptId === connectAttemptIdRef.current) {
+          connectInFlightRef.current = false;
+          if (manual && !unmountedRef.current) {
+            setReconnectBusy(false);
+          }
         }
       }
     },
@@ -3840,6 +3853,8 @@ export function MeetingRoom({
 
     return () => {
       unmountedRef.current = true;
+      connectAttemptIdRef.current++;
+      connectInFlightRef.current = false;
       if (offlineSettleTimer !== null) {
         window.clearTimeout(offlineSettleTimer);
       }
@@ -4044,18 +4059,28 @@ export function MeetingRoom({
       })
       .catch(() => {});
 
-    api
-      .getMeetingTranscript(session.chatToken, session.meeting.id)
-      .then((res) => {
-        setTranscriptSegments(res.segments);
-        if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
-        setToolLogs(res.toolLogs);
-      })
-      .catch(() => {});
+    let active = true;
+    const reloadTranscript = () => {
+      api
+        .getMeetingTranscript(session.chatToken, session.meeting.id)
+        .then((res) => {
+          if (!active) return;
+          setTranscriptSegments(res.segments);
+          if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
+          setToolLogs(res.toolLogs);
+        })
+        .catch(() => {});
+    };
+
+    reloadTranscript();
 
     const socket = createResilientSocket({ token: session.chatToken });
+    const detachRecovery = attachSocketLifecycleRecovery(socket, () => {
+      if (active) reloadTranscript();
+    });
     socket.on("connect", () => {
       socket.emit("conversation:join", session.meeting.conversationId);
+      if (active) reloadTranscript();
     });
 
     socket.on("meeting:agent_status", (ev) => {
@@ -4114,6 +4139,8 @@ export function MeetingRoom({
     });
 
     return () => {
+      active = false;
+      detachRecovery();
       player.stop();
       audioPlayerRef.current = null;
       socket.disconnect();
@@ -4123,6 +4150,41 @@ export function MeetingRoom({
   useEffect(() => {
     audioPlayerRef.current?.setMuted(agentVoiceMuted);
   }, [agentVoiceMuted]);
+
+  useEffect(() => {
+    audioPlayerRef.current?.setSinkId(mediaConfig.audioOutputDeviceId || "");
+  }, [mediaConfig.audioOutputDeviceId]);
+
+  // Отслеживаем живое состояние локального микрофона (для приватности STT — НИКОГДА не слушать замьюченный микрофон)
+  const [localMicActive, setLocalMicActive] = useState(false);
+  const [localMicMediaTrack, setLocalMicMediaTrack] = useState<MediaStreamTrack | null>(null);
+
+  useEffect(() => {
+    const syncLocalMic = () => {
+      const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const track = pub?.track?.mediaStreamTrack ?? null;
+      const enabled =
+        Boolean(pub && track && !pub.isMuted && track.readyState === "live" && room.localParticipant.isMicrophoneEnabled);
+      setLocalMicActive(enabled);
+      setLocalMicMediaTrack(enabled ? track : null);
+    };
+
+    syncLocalMic();
+    room.on(RoomEvent.LocalTrackPublished, syncLocalMic);
+    room.on(RoomEvent.LocalTrackUnpublished, syncLocalMic);
+    room.on(RoomEvent.TrackMuted, syncLocalMic);
+    room.on(RoomEvent.TrackUnmuted, syncLocalMic);
+    room.on(RoomEvent.Connected, syncLocalMic);
+    room.on(RoomEvent.Reconnected, syncLocalMic);
+    return () => {
+      room.off(RoomEvent.LocalTrackPublished, syncLocalMic);
+      room.off(RoomEvent.LocalTrackUnpublished, syncLocalMic);
+      room.off(RoomEvent.TrackMuted, syncLocalMic);
+      room.off(RoomEvent.TrackUnmuted, syncLocalMic);
+      room.off(RoomEvent.Connected, syncLocalMic);
+      room.off(RoomEvent.Reconnected, syncLocalMic);
+    };
+  }, [room]);
 
   // Floor Control + Barge-in: сообщаем Плюшкину, когда люди говорят, и мгновенно уступаем слово
   useEffect(() => {
@@ -4162,15 +4224,20 @@ export function MeetingRoom({
   }, [room, session.chatToken, session.meeting.id]);
 
   // Клиентская локальная транскрибация микрофона текущего пользователя (разгрузка бэкенда)
+  // ВАЖНО: запускается ТОЛЬКО когда микрофон реально включён (localMicActive === true).
   useEffect(() => {
     const shouldRun =
       Boolean(activeAgent && activeAgent.mode === "active_voice") &&
       sttMode !== "off" &&
-      !directCallId;
+      !directCallId &&
+      localMicActive &&
+      Boolean(localMicMediaTrack);
 
     if (!shouldRun) {
       sttControllerRef.current?.stop();
       sttControllerRef.current = null;
+      setInterimCaption("");
+      setInterimWakeDetected(false);
       return;
     }
 
@@ -4203,9 +4270,7 @@ export function MeetingRoom({
     controller.setWhisperModel(clientAiSettings.clientWhisperModel);
     sttControllerRef.current = controller;
 
-    const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    const micTrack = micPub?.track?.mediaStreamTrack ?? null;
-    void controller.start(sttMode, micTrack);
+    void controller.start(sttMode, localMicMediaTrack);
 
     return () => {
       controller.stop();
@@ -4219,7 +4284,8 @@ export function MeetingRoom({
     clientAiSettings.clientWhisperModel,
     clientAiSettings.wakeWords,
     directCallId,
-    room,
+    localMicActive,
+    localMicMediaTrack,
     session.chatToken,
     session.meeting.id,
     sttMode,

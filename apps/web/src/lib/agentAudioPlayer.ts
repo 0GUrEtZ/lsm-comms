@@ -8,6 +8,8 @@ import type { AgentSpeechEventDTO } from "@lsm/shared";
  */
 export class AgentAudioPlayer {
   private muted = false;
+  private sinkId = "";
+  private playSeq = 0;
   private currentAudio: HTMLAudioElement | null = null;
   private currentBlobUrl: string | null = null;
   private isPlaying = false;
@@ -22,19 +24,32 @@ export class AgentAudioPlayer {
     if (muted) this.stop();
   }
 
+  public setSinkId(deviceId?: string | null): void {
+    this.sinkId = deviceId ?? "";
+    const audio = this.currentAudio as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (audio && typeof audio.setSinkId === "function" && this.sinkId) {
+      void audio.setSinkId(this.sinkId).catch(() => {});
+    }
+  }
+
   public getIsPlaying(): boolean {
     return this.isPlaying;
   }
 
   public stop(): void {
+    this.playSeq++;
     if (this.currentAudio) {
+      const audio = this.currentAudio;
+      this.currentAudio = null;
       try {
-        this.currentAudio.pause();
-        this.currentAudio.src = "";
+        audio.onended = null;
+        audio.onerror = null;
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
       } catch {
         // ignore
       }
-      this.currentAudio = null;
     }
     if (this.currentBlobUrl) {
       URL.revokeObjectURL(this.currentBlobUrl);
@@ -56,6 +71,7 @@ export class AgentAudioPlayer {
   public play(event: AgentSpeechEventDTO): void {
     if (this.muted) return;
     this.stop();
+    const seq = ++this.playSeq;
 
     // 1. Server-synthesized local TTS (Piper / OpenAI-compatible local TTS / OS TTS)
     if (event.audioBase64 && event.audioMimeType) {
@@ -69,12 +85,21 @@ export class AgentAudioPlayer {
         const url = URL.createObjectURL(blob);
         this.currentBlobUrl = url;
 
-        const audio = new Audio(url);
+        const audio = new Audio(url) as HTMLAudioElement & {
+          setSinkId?: (id: string) => Promise<void>;
+        };
+        if (this.sinkId && typeof audio.setSinkId === "function") {
+          void audio.setSinkId(this.sinkId).catch(() => {});
+        }
         this.currentAudio = audio;
         this.isPlaying = true;
         this.onSpeakingChange?.(true, event.speechId);
 
+        let fallbackTriggered = false;
+
         const cleanup = () => {
+          audio.onended = null;
+          audio.onerror = null;
           if (this.currentBlobUrl === url) {
             URL.revokeObjectURL(url);
             this.currentBlobUrl = null;
@@ -82,20 +107,24 @@ export class AgentAudioPlayer {
           if (this.currentAudio === audio) {
             this.currentAudio = null;
           }
-          this.isPlaying = false;
-          this.onSpeakingChange?.(false, null);
+          if (seq === this.playSeq && this.isPlaying) {
+            this.isPlaying = false;
+            this.onSpeakingChange?.(false, null);
+          }
+        };
+
+        const triggerFallback = () => {
+          if (fallbackTriggered) return;
+          fallbackTriggered = true;
+          cleanup();
+          if (this.muted || seq !== this.playSeq) return;
+          this.speakWithBrowserSynthesis(event.text, event.speechId, seq);
         };
 
         audio.onended = cleanup;
-        audio.onerror = () => {
-          cleanup();
-          this.speakWithBrowserSynthesis(event.text, event.speechId);
-        };
+        audio.onerror = triggerFallback;
 
-        void audio.play().catch(() => {
-          cleanup();
-          this.speakWithBrowserSynthesis(event.text, event.speechId);
-        });
+        void audio.play().catch(triggerFallback);
         return;
       } catch {
         // Fallback to browser synthesis
@@ -103,10 +132,11 @@ export class AgentAudioPlayer {
     }
 
     // 2. Local browser speechSynthesis fallback
-    this.speakWithBrowserSynthesis(event.text, event.speechId);
+    this.speakWithBrowserSynthesis(event.text, event.speechId, seq);
   }
 
-  private speakWithBrowserSynthesis(text: string, speechId: string): void {
+  private speakWithBrowserSynthesis(text: string, speechId: string, seq: number): void {
+    if (this.muted || seq !== this.playSeq) return;
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     const clean = text.trim();
     if (!clean) return;
@@ -125,22 +155,27 @@ export class AgentAudioPlayer {
       }
 
       utter.onstart = () => {
+        if (seq !== this.playSeq) return;
         this.isPlaying = true;
         this.onSpeakingChange?.(true, speechId);
       };
       utter.onend = () => {
+        if (seq !== this.playSeq) return;
         this.isPlaying = false;
         this.onSpeakingChange?.(false, null);
       };
       utter.onerror = () => {
+        if (seq !== this.playSeq) return;
         this.isPlaying = false;
         this.onSpeakingChange?.(false, null);
       };
 
       window.speechSynthesis.speak(utter);
     } catch {
-      this.isPlaying = false;
-      this.onSpeakingChange?.(false, null);
+      if (seq === this.playSeq) {
+        this.isPlaying = false;
+        this.onSpeakingChange?.(false, null);
+      }
     }
   }
 }

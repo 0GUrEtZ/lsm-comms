@@ -48,12 +48,22 @@ export class PlushkinPoolSupervisor {
   private meetingToWorker = new Map<string, string>();
   private pendingAcks = new Map<
     string,
-    { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    {
+      workerId: string;
+      resolve: () => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
   private events: AgentPoolEventDTO[] = [];
   private workerSeq = 0;
   private isShuttingDown = false;
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private reconcileInFlight: Promise<void> | null = null;
+  private reconcilePending = false;
+  private reconcilePendingForce = false;
+  private crashTimestamps: number[] = [];
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private manualDesiredOverride: number | null = null;
   private postProcessQueue: AgentWebhookPayload[] = [];
 
@@ -92,6 +102,15 @@ export class PlushkinPoolSupervisor {
     if (this.reconcileTimer) {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;
+    }
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    for (const [reqId, pending] of this.pendingAcks.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Pool supervisor shutting down"));
+      this.pendingAcks.delete(reqId);
     }
     for (const w of this.workers.values()) {
       try {
@@ -235,6 +254,15 @@ export class PlushkinPoolSupervisor {
       const wasDraining = managed.status === "draining";
       this.workers.delete(workerId);
 
+      // Immediately reject any pending session ACKs waiting on this worker
+      for (const [reqId, pending] of this.pendingAcks.entries()) {
+        if (pending.workerId === workerId) {
+          clearTimeout(pending.timer);
+          this.pendingAcks.delete(reqId);
+          pending.reject(new Error(`Worker ${workerId} exited (code=${code ?? "null"})`));
+        }
+      }
+
       // Clean sticky mappings for this worker
       for (const [sid, wid] of this.sessionToWorker.entries()) {
         if (wid === workerId) this.sessionToWorker.delete(sid);
@@ -244,14 +272,30 @@ export class PlushkinPoolSupervisor {
       }
 
       if (!this.isShuttingDown && !wasDraining) {
+        const now = Date.now();
+        this.crashTimestamps = this.crashTimestamps.filter((ts) => now - ts < 60_000);
+        this.crashTimestamps.push(now);
+        const crashCount = this.crashTimestamps.length;
+        const baseDelay =
+          crashCount >= 5 ? 10_000 : Math.min(8_000, 400 * 2 ** Math.max(0, crashCount - 1));
+        const jitter = Math.floor(Math.random() * 400);
+        const delayMs = baseDelay + jitter;
+
         const before = this.workers.size + 1;
         this.recordEvent(
           "worker_restart",
           before,
           this.workers.size,
-          `Воркер ${workerId} завершился неожиданно (code=${code ?? "null"}), выполняется восстановление`,
+          `Воркер ${workerId} завершился неожиданно (code=${code ?? "null"}), восстановление через ${Math.round(delayMs / 100) / 10}с (сбоев за мин: ${crashCount})`,
         );
-        void this.reconcilePool();
+
+        if (!this.restartTimer) {
+          this.restartTimer = setTimeout(() => {
+            this.restartTimer = null;
+            void this.reconcilePool();
+          }, delayMs);
+          this.restartTimer.unref?.();
+        }
       }
     });
 
@@ -344,18 +388,38 @@ export class PlushkinPoolSupervisor {
     this.sessionToWorker.set(payload.sessionId, target.workerId);
     this.meetingToWorker.set(payload.meetingId, target.workerId);
 
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingAcks.delete(reqId);
-        reject(new Error(`Timeout dispatching session to ${target!.workerId}`));
-      }, 10_000);
-      this.pendingAcks.set(reqId, { resolve, reject, timer });
-      target!.child.send({
-        type: "session_requested",
-        reqId,
-        payload,
-      } satisfies SupervisorToWorkerMsg);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingAcks.delete(reqId);
+          reject(new Error(`Timeout dispatching session to ${target!.workerId}`));
+        }, 10_000);
+        this.pendingAcks.set(reqId, { workerId: target!.workerId, resolve, reject, timer });
+        try {
+          target!.child.send({
+            type: "session_requested",
+            reqId,
+            payload,
+          } satisfies SupervisorToWorkerMsg);
+        } catch (sendErr) {
+          clearTimeout(timer);
+          this.pendingAcks.delete(reqId);
+          reject(sendErr instanceof Error ? sendErr : new Error(String(sendErr)));
+        }
+      });
+    } catch (err) {
+      target.activeSessions = Math.max(0, target.activeSessions - 1);
+      if (target.status === "busy" && target.activeSessions < this.policy.maxSessionsPerWorker) {
+        target.status = "ready";
+      }
+      if (this.sessionToWorker.get(payload.sessionId) === target.workerId) {
+        this.sessionToWorker.delete(payload.sessionId);
+      }
+      if (this.meetingToWorker.get(payload.meetingId) === target.workerId) {
+        this.meetingToWorker.delete(payload.meetingId);
+      }
+      throw err;
+    }
 
     // Proactive pre-warming in auto mode if utilization crossed scaleUpUtilizationPct
     void this.reconcilePool();
@@ -366,15 +430,21 @@ export class PlushkinPoolSupervisor {
   public dispatchEvent(payload: AgentWebhookPayload): void {
     if (payload.event === "recording.ready") {
       if (this.getTotalActivePostProcess() >= this.policy.maxConcurrentPostProcess) {
-        this.postProcessQueue.push(payload);
+        if (this.postProcessQueue.length < 100) this.postProcessQueue.push(payload);
         return;
       }
       const stickyId = this.meetingToWorker.get(payload.meetingId);
-      const target =
-        (stickyId ? this.workers.get(stickyId) : null) ?? this.pickLeastLoadedWorker();
+      const stickyCandidate = stickyId ? this.workers.get(stickyId) : null;
+      const validSticky =
+        stickyCandidate && stickyCandidate.status !== "draining" && stickyCandidate.child.connected
+          ? stickyCandidate
+          : null;
+      const target = validSticky ?? this.pickLeastLoadedWorker();
       if (target && target.child.connected) {
         target.activePostProcessJobs++;
         target.child.send({ type: "webhook_event", payload } satisfies SupervisorToWorkerMsg);
+      } else if (this.postProcessQueue.length < 100) {
+        this.postProcessQueue.push(payload);
       }
       return;
     }
@@ -419,6 +489,34 @@ export class PlushkinPoolSupervisor {
   }
 
   public async reconcilePool(forceConfigRefresh = false): Promise<void> {
+    if (this.isShuttingDown) return;
+    if (this.reconcileInFlight) {
+      this.reconcilePending = true;
+      if (forceConfigRefresh) this.reconcilePendingForce = true;
+      return this.reconcileInFlight;
+    }
+
+    const run = (async () => {
+      let force = forceConfigRefresh;
+      do {
+        this.reconcilePending = false;
+        this.reconcilePendingForce = false;
+        await this.reconcilePoolOnce(force);
+        force = this.reconcilePendingForce;
+      } while (this.reconcilePending && !this.isShuttingDown);
+    })();
+
+    this.reconcileInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.reconcileInFlight === run) {
+        this.reconcileInFlight = null;
+      }
+    }
+  }
+
+  private async reconcilePoolOnce(forceConfigRefresh = false): Promise<void> {
     if (this.isShuttingDown) return;
     await this.syncPolicyFromConfig(forceConfigRefresh);
 

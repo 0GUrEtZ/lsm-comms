@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { and, asc, desc, eq, ilike, inArray, isNotNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNotNull, lt, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   createScheduledMessageSchema,
@@ -217,7 +217,10 @@ export async function hydrateMessages(
 }
 
 export async function registerConversationRoutes(app: FastifyInstance): Promise<void> {
-  app.get<{ Params: { id: string }; Querystring: { pinnedOnly?: string; q?: string } }>(
+  app.get<{
+    Params: { id: string };
+    Querystring: { pinnedOnly?: string; q?: string; before?: string; limit?: string };
+  }>(
     "/api/v1/conversations/:id/messages",
     async (request, reply) => {
       const token = extractBearerToken(request.headers.authorization);
@@ -259,15 +262,28 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       if (q) {
         conditions.push(ilike(messages.content, `%${escapeLikePattern(q)}%`));
       }
+      if (request.query.before) {
+        const beforeDate = new Date(request.query.before);
+        if (!Number.isNaN(beforeDate.getTime())) {
+          conditions.push(lt(messages.createdAt, beforeDate));
+        }
+      }
 
-      let rows = (
-        await db
-          .select()
-          .from(messages)
-          .where(and(...conditions))
-          .orderBy(desc(messages.createdAt))
-          .limit(200)
-      ).reverse();
+      const requestedLimit = Number(request.query.limit);
+      const pageLimit =
+        Number.isFinite(requestedLimit) && requestedLimit > 0
+          ? Math.min(Math.floor(requestedLimit), 200)
+          : 200;
+
+      const rawRows = await db
+        .select()
+        .from(messages)
+        .where(and(...conditions))
+        .orderBy(desc(messages.createdAt))
+        .limit(pageLimit + 1);
+
+      const hasMore = rawRows.length > pageLimit;
+      let rows = (hasMore ? rawRows.slice(0, pageLimit) : rawRows).reverse();
 
       let hideAiSummary = false;
       if (access.conversation.type === "meeting") {
@@ -282,8 +298,9 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       }
 
       const hydrated = await hydrateMessages(rows, currentUserId, { hideAiSummary });
+      const nextCursor = hasMore && rows[0] ? rows[0].createdAt.toISOString() : null;
 
-      return reply.send({ messages: hydrated });
+      return reply.send({ messages: hydrated, hasMore, nextCursor });
     },
   );
 

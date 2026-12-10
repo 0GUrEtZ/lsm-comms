@@ -40,6 +40,7 @@ export interface ReactionSummaryDTO {
   count: number;
   reactedByMe: boolean;
   users: string[];
+  userIds?: string[];
 }
 
 export interface ReplyPreviewDTO {
@@ -74,7 +75,8 @@ export interface ConversationSummaryDTO {
   isBroadcast: boolean;
   isPublic: boolean;
   isExternalAllowed: boolean;
-  hasExternalParticipants: boolean;
+  hasExternalMember?: boolean;
+  hasExternalParticipants?: boolean;
   myRole: MemberRole;
   memberCount: number;
   unreadCount: number;
@@ -98,7 +100,7 @@ export interface ChatFolderDTO {
   position: number;
   includeTypes: Array<"dm" | "group" | "channel">;
   conversationIds: string[];
-  unreadCount: number;
+  unreadCount?: number;
   createdAt: string;
   updatedAt: string;
 }
