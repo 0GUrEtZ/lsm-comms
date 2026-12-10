@@ -1,0 +1,1379 @@
+import { z } from "zod";
+
+// --- Auth ---
+
+export const authProviderSchema = z.enum(["local", "oidc"]);
+export type AuthProvider = z.infer<typeof authProviderSchema>;
+
+export const userRoleSchema = z.enum(["admin", "employee", "guest", "ai_agent"]);
+export type UserRole = z.infer<typeof userRoleSchema>;
+
+export const registerSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(8).max(128),
+  displayName: z.string().trim().min(2).max(80),
+});
+export type RegisterInput = z.infer<typeof registerSchema>;
+
+export const loginSchema = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1).max(128),
+});
+export type LoginInput = z.infer<typeof loginSchema>;
+
+export interface PublicUser {
+  id: string;
+  email: string | null;
+  displayName: string;
+  avatarUrl: string | null;
+  role: UserRole;
+  authProvider: AuthProvider;
+  tags: string[];
+}
+
+export const updateUserTagsSchema = z.object({
+  tags: z.array(z.string().trim().min(1).max(32)).max(20),
+});
+export type UpdateUserTagsInput = z.infer<typeof updateUserTagsSchema>;
+
+export const adminResetPasswordSchema = z.object({
+  newPassword: z.string().min(8).max(128),
+});
+export type AdminResetPasswordInput = z.infer<typeof adminResetPasswordSchema>;
+
+// --- Meetings & Calls ---
+
+export const meetingAccessPolicySchema = z.enum([
+  "organizer_only",
+  "participants",
+  "all_employees",
+  "selected_users",
+]);
+export type MeetingAccessPolicy = z.infer<typeof meetingAccessPolicySchema>;
+
+export const meetingParticipantRoleSchema = z.enum(["organizer", "participant"]);
+export type MeetingParticipantRole = z.infer<typeof meetingParticipantRoleSchema>;
+
+export const meetingRsvpStatusSchema = z.enum(["pending", "accepted", "declined", "tentative"]);
+export type MeetingRsvpStatus = z.infer<typeof meetingRsvpStatusSchema>;
+
+export const recurrenceFrequencySchema = z.enum(["none", "daily", "weekdays", "weekly", "monthly"]);
+export type RecurrenceFrequency = z.infer<typeof recurrenceFrequencySchema>;
+
+export const recurrenceEndTypeSchema = z.enum(["never", "until", "count"]);
+export type RecurrenceEndType = z.infer<typeof recurrenceEndTypeSchema>;
+
+export const meetingRecurrenceSchema = z.object({
+  frequency: recurrenceFrequencySchema.default("none"),
+  interval: z.number().int().min(1).max(52).default(1),
+  byWeekday: z.array(z.number().int().min(1).max(7)).max(7).optional(),
+  endType: recurrenceEndTypeSchema.default("never"),
+  until: z.string().datetime().nullable().optional(),
+  count: z.number().int().min(1).max(365).nullable().optional(),
+});
+export type MeetingRecurrenceRule = z.infer<typeof meetingRecurrenceSchema>;
+
+export const recordingModeSchema = z.enum(["audio_video", "audio_only"]);
+export type RecordingMode = z.infer<typeof recordingModeSchema>;
+
+export const startRecordingSchema = z.object({
+  mode: recordingModeSchema.optional(),
+});
+export type StartRecordingInput = z.infer<typeof startRecordingSchema>;
+
+export const createMeetingSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(2000).nullable().optional(),
+  scheduledAt: z.string().datetime().nullable().optional(),
+  durationMinutes: z.number().int().min(5).max(1440).default(60),
+  timezone: z.string().trim().min(1).max(64).default("UTC"),
+  recurrence: meetingRecurrenceSchema.nullable().optional(),
+  participantIds: z.array(z.string().uuid()).max(200).default([]),
+  allowExternalGuests: z.boolean().default(true),
+  lobbyEnabled: z.boolean().default(false),
+  recordingMode: recordingModeSchema.default("audio_video"),
+  recordingAccess: meetingAccessPolicySchema.default("participants"),
+  recordingAccessUserIds: z.array(z.string().uuid()).max(200).default([]),
+  transcriptAccess: meetingAccessPolicySchema.default("participants"),
+  transcriptAccessUserIds: z.array(z.string().uuid()).max(200).default([]),
+  syncToExchange: z.boolean().optional(),
+});
+export type CreateMeetingInput = z.infer<typeof createMeetingSchema>;
+
+export const joinGuestSchema = z.object({
+  displayName: z.string().trim().min(1).max(80),
+});
+export type JoinGuestInput = z.infer<typeof joinGuestSchema>;
+
+export interface MeetingParticipantDTO {
+  userId: string;
+  displayName: string;
+  email: string | null;
+  avatarUrl: string | null;
+  role: MeetingParticipantRole;
+  rsvpStatus: MeetingRsvpStatus;
+  tags: string[];
+}
+
+export interface MeetingAccessUserDTO {
+  userId: string;
+  displayName: string;
+  email: string | null;
+}
+
+export interface MeetingSummary {
+  id: string;
+  conversationId: string;
+  title: string;
+  description: string | null;
+  inviteSlug: string;
+  livekitRoomName: string;
+  status: "ringing" | "active" | "ended";
+  scheduledAt: string | null;
+  durationMinutes: number;
+  timezone: string;
+  recurrence: MeetingRecurrenceRule | null;
+  allowExternalGuests: boolean;
+  lobbyEnabled: boolean;
+  recordingMode: RecordingMode;
+  recordingAccess: MeetingAccessPolicy;
+  recordingAccessUserIds: string[];
+  recordingAccessUsers: MeetingAccessUserDTO[];
+  transcriptAccess: MeetingAccessPolicy;
+  transcriptAccessUserIds: string[];
+  transcriptAccessUsers: MeetingAccessUserDTO[];
+  participants: MeetingParticipantDTO[];
+  organizerName: string | null;
+  createdById?: string | null;
+  createdAt: string;
+  isOrganizer: boolean;
+  isParticipant: boolean;
+  myRsvpStatus: MeetingRsvpStatus | null;
+  canAccessRecordings: boolean;
+  canAccessTranscript: boolean;
+  exchangeSynced?: boolean;
+  activeRecordingId: string | null;
+  activeRecordingMode?: RecordingMode | null;
+  activeAgentSession: {
+    sessionId: string;
+    agentId: string;
+    displayName: string;
+    mode: AgentMode;
+    status: AgentSessionStatus;
+  } | null;
+}
+
+export const exchangeNotifyModeSchema = z.enum(["auto", "all", "changed_only", "none"]);
+export type ExchangeNotifyMode = z.infer<typeof exchangeNotifyModeSchema>;
+
+export interface MeetingOccurrenceOverrideDTO {
+  id: string;
+  callSessionId: string;
+  originalStartAt: string;
+  occurrenceIndex: number;
+  isCancelled: boolean;
+  overrideStartAt: string | null;
+  overrideDurationMinutes: number | null;
+  overrideTitle: string | null;
+  overrideDescription: string | null;
+}
+
+export const updateMeetingOccurrenceSchema = z.object({
+  originalStartAt: z.string().datetime(),
+  occurrenceIndex: z.number().int().min(0).max(5000),
+  newStartAt: z.string().datetime().optional(),
+  durationMinutes: z.number().int().min(5).max(1440).optional(),
+  title: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(2000).nullable().optional(),
+  notifyAttendees: exchangeNotifyModeSchema.default("auto"),
+});
+export type UpdateMeetingOccurrenceInput = z.infer<typeof updateMeetingOccurrenceSchema>;
+
+export const cancelMeetingOccurrenceSchema = z.object({
+  originalStartAt: z.string().datetime(),
+  occurrenceIndex: z.number().int().min(0).max(5000),
+  notifyAttendees: exchangeNotifyModeSchema.default("auto"),
+});
+export type CancelMeetingOccurrenceInput = z.infer<typeof cancelMeetingOccurrenceSchema>;
+
+export interface CalendarEventDTO {
+  occurrenceId: string;
+  meetingId: string;
+  originalStartAt: string;
+  startAt: string;
+  endAt: string;
+  occurrenceIndex: number;
+  isRecurring: boolean;
+  isScheduled: boolean;
+  isModifiedOccurrence: boolean;
+  effectiveTitle: string;
+  effectiveDescription: string | null;
+  effectiveDurationMinutes: number;
+  meeting: MeetingSummary;
+}
+
+export const updateMeetingRsvpSchema = z.object({
+  status: meetingRsvpStatusSchema,
+});
+export type UpdateMeetingRsvpInput = z.infer<typeof updateMeetingRsvpSchema>;
+
+export interface JoinMeetingResponse {
+  meeting: MeetingSummary;
+  livekit: {
+    url: string;
+    roomName: string;
+    token: string;
+  };
+  chatToken: string;
+  participant: {
+    identity: string;
+    displayName: string;
+    isExternal: boolean;
+  };
+}
+
+export const lobbyStatusSchema = z.enum(["waiting", "admitted", "rejected"]);
+export type LobbyStatus = z.infer<typeof lobbyStatusSchema>;
+
+export interface LobbyRequestDTO {
+  id: string;
+  meetingId: string;
+  displayName: string;
+  status: LobbyStatus;
+  createdAt: string;
+}
+
+export interface LobbyWaitingResponse {
+  waiting: true;
+  requestId: string;
+  waitingToken: string;
+  meeting: {
+    id: string;
+    title: string;
+    inviteSlug: string;
+    lobbyEnabled: boolean;
+  };
+}
+
+export type JoinGuestResponse = JoinMeetingResponse | LobbyWaitingResponse;
+
+export interface RecordingDTO {
+  id: string;
+  callSessionId: string;
+  mode: RecordingMode;
+  status: "starting" | "active" | "completed" | "failed";
+  s3Key: string;
+  durationSec: number | null;
+  createdAt: string;
+  completedAt: string | null;
+  streamUrl: string;
+}
+
+export const updateMeetingSchema = z.object({
+  title: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(2000).nullable().optional(),
+  scheduledAt: z.string().datetime().nullable().optional(),
+  durationMinutes: z.number().int().min(5).max(1440).optional(),
+  timezone: z.string().trim().min(1).max(64).optional(),
+  recurrence: meetingRecurrenceSchema.nullable().optional(),
+  participantIds: z.array(z.string().uuid()).max(200).optional(),
+  allowExternalGuests: z.boolean().optional(),
+  lobbyEnabled: z.boolean().optional(),
+  recordingMode: recordingModeSchema.optional(),
+  recordingAccess: meetingAccessPolicySchema.optional(),
+  recordingAccessUserIds: z.array(z.string().uuid()).max(200).optional(),
+  transcriptAccess: meetingAccessPolicySchema.optional(),
+  transcriptAccessUserIds: z.array(z.string().uuid()).max(200).optional(),
+  notifyAttendees: exchangeNotifyModeSchema.optional(),
+});
+export type UpdateMeetingInput = z.infer<typeof updateMeetingSchema>;
+
+export const moderateMeetingSchema = z.object({
+  action: z.enum(["mute_participant", "mute_all", "kick_participant"]),
+  identity: z.string().min(1).optional(),
+});
+export type ModerateMeetingInput = z.infer<typeof moderateMeetingSchema>;
+
+// --- Persistent Chat ---
+
+export const attachmentKindSchema = z.enum(["image", "video", "audio", "file"]);
+export type AttachmentKind = z.infer<typeof attachmentKindSchema>;
+
+export interface AttachmentDTO {
+  id: string;
+  messageId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: AttachmentKind;
+  url: string;
+  durationSec?: number | null;
+  waveform?: number[] | null;
+}
+
+export interface ReactionSummaryDTO {
+  emoji: string;
+  count: number;
+  reactedByMe: boolean;
+  users: string[];
+  userIds?: string[];
+}
+
+export const toggleReactionSchema = z.object({
+  emoji: z.string().trim().min(1).max(16),
+});
+export type ToggleReactionInput = z.infer<typeof toggleReactionSchema>;
+
+export const pinScopeSchema = z.enum(["all", "self"]);
+export type PinScope = z.infer<typeof pinScopeSchema>;
+
+export const pinMessageSchema = z.object({
+  pinned: z.boolean().optional(),
+  scope: pinScopeSchema.default("all"),
+});
+export type PinMessageInput = z.infer<typeof pinMessageSchema>;
+
+export const messageTypeSchema = z.enum([
+  "text",
+  "file",
+  "media",
+  "voice",
+  "sticker",
+  "gif",
+  "call_log",
+  "system",
+  "ai_summary",
+]);
+export type MessageType = z.infer<typeof messageTypeSchema>;
+
+export const clientMessageTypeSchema = z.enum(["text", "sticker", "gif"]);
+export type ClientMessageType = z.infer<typeof clientMessageTypeSchema>;
+
+export const createScheduledMessageSchema = z.object({
+  content: z.string().trim().min(1).max(8000),
+  type: clientMessageTypeSchema.default("text"),
+  replyToId: z.string().uuid().optional(),
+  scheduledFor: z.string().datetime(),
+});
+export type CreateScheduledMessageInput = z.infer<typeof createScheduledMessageSchema>;
+
+export const updateScheduledMessageSchema = z
+  .object({
+    content: z.string().trim().min(1).max(8000).optional(),
+    scheduledFor: z.string().datetime().optional(),
+  })
+  .refine((data) => data.content !== undefined || data.scheduledFor !== undefined, {
+    message: "At least one of content or scheduledFor must be provided",
+  });
+export type UpdateScheduledMessageInput = z.infer<typeof updateScheduledMessageSchema>;
+
+export interface ScheduledMessageDTO {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  senderName: string;
+  type: MessageType;
+  content: string;
+  replyToId: string | null;
+  scheduledFor: string;
+  status: "pending" | "sent" | "cancelled";
+  createdAt: string;
+}
+
+export interface ReplyPreviewDTO {
+  id: string;
+  senderName: string;
+  content: string;
+  type: MessageType;
+}
+
+export const sendMessageSchema = z.object({
+  content: z.string().trim().min(1).max(8000),
+  type: clientMessageTypeSchema.default("text"),
+  replyToId: z.string().uuid().optional(),
+});
+export type SendMessageInput = z.infer<typeof sendMessageSchema>;
+
+export interface ChatMessageDTO {
+  id: string;
+  conversationId: string;
+  senderId: string | null;
+  senderName: string;
+  senderRole: UserRole;
+  type: MessageType;
+  content: string;
+  replyToId: string | null;
+  pinnedAt: string | null;
+  personalPinnedAt?: string | null;
+  createdAt: string;
+  attachments?: AttachmentDTO[];
+  reactions?: ReactionSummaryDTO[];
+  replyTo?: ReplyPreviewDTO | null;
+}
+
+// --- AI Agent Connector v1 ---
+
+export const agentCapabilitySchema = z.enum([
+  "voice_listen",
+  "voice_speak",
+  "chat_read",
+  "chat_write",
+  "recording_read",
+]);
+export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
+
+export const agentModeSchema = z.enum(["passive_notetaker", "active_voice"]);
+export type AgentMode = z.infer<typeof agentModeSchema>;
+
+export const agentSessionStatusSchema = z.enum([
+  "requested",
+  "joining",
+  "listening",
+  "thinking",
+  "speaking",
+  "summarizing",
+  "disconnected",
+  "error",
+]);
+export type AgentSessionStatus = z.infer<typeof agentSessionStatusSchema>;
+
+export const registerAgentSchema = z.object({
+  slug: z.string().trim().min(2).max(64).regex(/^[a-z0-9-]+$/),
+  displayName: z.string().trim().min(2).max(80),
+  avatarUrl: z.string().url().optional(),
+  webhookUrl: z.string().url(),
+  webhookSecret: z.string().min(16).max(256),
+  capabilities: z.array(agentCapabilitySchema).min(1),
+  defaultMode: agentModeSchema.default("passive_notetaker"),
+});
+export type RegisterAgentInput = z.infer<typeof registerAgentSchema>;
+
+export const inviteAgentSchema = z.object({
+  mode: agentModeSchema.optional(),
+});
+export type InviteAgentInput = z.infer<typeof inviteAgentSchema>;
+
+export const agentStatusUpdateSchema = z.object({
+  status: agentSessionStatusSchema,
+  detail: z.string().max(300).optional(),
+});
+export type AgentStatusUpdateInput = z.infer<typeof agentStatusUpdateSchema>;
+
+export interface AgentSessionRequestedWebhook {
+  event: "agent.session.requested";
+  timestamp: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  mode: AgentMode;
+  livekit: {
+    url: string;
+    roomName: string;
+    token: string;
+    identity: string;
+  };
+  api: {
+    baseUrl: string;
+    bearerToken: string;
+  };
+}
+
+export interface AgentSessionTerminatedWebhook {
+  event: "agent.session.terminated";
+  timestamp: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  reason: "host_removed" | "meeting_ended";
+}
+
+export interface AgentRecordingReadyWebhook {
+  event: "recording.ready";
+  timestamp: string;
+  meetingId: string;
+  conversationId: string;
+  recordingId: string;
+  mode: RecordingMode;
+  s3Key: string;
+  sizeBytes: number | null;
+  durationSec: number | null;
+  downloadUrl: string;
+  expiresAt: string;
+}
+
+export interface AgentCallEndedWebhook {
+  event: "call.ended";
+  timestamp: string;
+  meetingId: string;
+  conversationId: string;
+  title: string;
+  reason: "host_ended" | "room_finished" | "call_ended";
+  startedAt: string;
+  endedAt: string;
+  durationSec: number;
+  recordingCount: number;
+}
+
+export type AgentWebhookPayload =
+  | AgentSessionRequestedWebhook
+  | AgentSessionTerminatedWebhook
+  | AgentCallEndedWebhook
+  | AgentRecordingReadyWebhook;
+
+// --- Realtime Socket.IO Events ---
+
+export interface ServerToClientEvents {
+  "message:new": (message: ChatMessageDTO) => void;
+  "message:reaction": (payload: {
+    conversationId: string;
+    messageId: string;
+    reactions: ReactionSummaryDTO[];
+  }) => void;
+  "message:pinned": (payload: {
+    conversationId: string;
+    messageId: string;
+    pinnedAt: string | null;
+    scope?: PinScope;
+  }) => void;
+  "scheduled:updated": (payload: { conversationId: string }) => void;
+  "meeting:recording": (payload: {
+    meetingId: string;
+    recordingId: string | null;
+    mode?: RecordingMode | null;
+    status: string;
+  }) => void;
+  "meeting:agent_status": (payload: {
+    meetingId: string;
+    sessionId: string;
+    agentId: string;
+    displayName: string;
+    mode: AgentMode;
+    status: AgentSessionStatus;
+  }) => void;
+  "meeting:lobby_request": (payload: LobbyRequestDTO) => void;
+  "meeting:lobby_resolved": (payload: {
+    meetingId: string;
+    requestId: string;
+    status: "admitted" | "rejected";
+  }) => void;
+  "lobby:admitted": (payload: JoinMeetingResponse) => void;
+  "lobby:rejected": (payload: { requestId: string; reason: string }) => void;
+  // Задел для Phase 2 (прямые звонки с дозвоном)
+  "call:incoming": (payload: {
+    callId: string;
+    conversationId: string;
+    conversationTitle: string;
+    callerName: string;
+    callerId: string;
+    withVideo: boolean;
+  }) => void;
+  "call:accepted": (payload: {
+    callId: string;
+    conversationId: string;
+    acceptedByName: string;
+  }) => void;
+  "call:answered_elsewhere": (payload: { callId: string }) => void;
+  "call:ended": (payload: { callId: string; reason: string }) => void;
+  "conversation:updated": (payload: { conversationId: string }) => void;
+  "conversation:message_notify": (payload: {
+    conversationId: string;
+    conversationTitle: string;
+    conversationType: ConversationType;
+    messageId: string;
+    senderId: string | null;
+    senderName: string;
+    preview: string;
+    createdAt: string;
+  }) => void;
+  "folders:updated": (payload: Record<string, never>) => void;
+  "meeting:updated": (payload: { meetingId: string }) => void;
+  "meeting:deleted": (payload: { meetingId: string }) => void;
+  "exchange:updated": (payload: { scope: "calendar" | "mail" | "account" }) => void;
+}
+
+export interface ClientToServerEvents {
+  "conversation:join": (conversationId: string) => void;
+  "conversation:leave": (conversationId: string) => void;
+  "meeting:join_host": (meetingId: string) => void;
+  "meeting:leave_host": (meetingId: string) => void;
+  "lobby:watch": (payload: { requestId: string; waitingToken: string }) => void;
+}
+
+// --- Phase 2A: Corporate Messenger, Media Library & Direct Calls ---
+
+export const conversationTypeSchema = z.enum(["dm", "group", "channel", "meeting"]);
+export type ConversationType = z.infer<typeof conversationTypeSchema>;
+
+export const memberRoleSchema = z.enum(["owner", "admin", "member", "readonly"]);
+export type MemberRole = z.infer<typeof memberRoleSchema>;
+
+export const mediaLibraryKindSchema = z.enum(["sticker", "gif"]);
+export type MediaLibraryKind = z.infer<typeof mediaLibraryKindSchema>;
+
+export interface ConversationMemberDTO {
+  userId: string;
+  displayName: string;
+  email: string | null;
+  avatarUrl: string | null;
+  role: MemberRole;
+  userRole: UserRole;
+  isExternal: boolean;
+  joinedAt: string;
+}
+
+export interface ConversationSummaryDTO {
+  id: string;
+  type: ConversationType;
+  title: string;
+  description: string | null;
+  isBroadcast: boolean;
+  isPublic: boolean;
+  isExternalAllowed: boolean;
+  hasExternalMember: boolean;
+  myRole: MemberRole | null;
+  memberCount: number;
+  isPinned: boolean;
+  pinOrder: number | null;
+  unreadCount: number;
+  peerUser: PublicUser | null;
+  lastMessage: {
+    id: string;
+    senderName: string;
+    content: string;
+    type: MessageType;
+    createdAt: string;
+  } | null;
+  createdAt: string;
+}
+
+export interface ExternalInviteDTO {
+  id: string;
+  token: string;
+  invitePath: string;
+  label: string | null;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface MediaLibraryItemDTO {
+  id: string;
+  kind: MediaLibraryKind;
+  packName: string;
+  title: string;
+  url: string;
+  mimeType: string;
+  isBuiltIn: boolean;
+}
+
+export interface DirectCallDTO {
+  callId: string;
+  conversationId: string;
+  conversationTitle: string;
+  callerId: string;
+  callerName: string;
+  withVideo: boolean;
+  status: "ringing" | "active" | "ended";
+  createdAt: string;
+}
+
+export const createDmSchema = z.object({
+  targetUserId: z.string().uuid(),
+});
+export type CreateDmInput = z.infer<typeof createDmSchema>;
+
+export const createExternalInviteSchema = z.object({
+  label: z.string().trim().max(80).optional(),
+});
+export type CreateExternalInviteInput = z.infer<typeof createExternalInviteSchema>;
+
+export const acceptExternalInviteSchema = z.object({
+  displayName: z.string().trim().min(2).max(80),
+  email: z.string().trim().email(),
+  password: z.string().min(8).max(128),
+});
+export type AcceptExternalInviteInput = z.infer<typeof acceptExternalInviteSchema>;
+
+export const createGroupSchema = z.object({
+  title: z.string().trim().min(1).max(100),
+  description: z.string().trim().max(300).optional(),
+  memberIds: z.array(z.string().uuid()).default([]),
+  isExternalAllowed: z.boolean().default(false),
+});
+export type CreateGroupInput = z.infer<typeof createGroupSchema>;
+
+export const createChannelSchema = z.object({
+  title: z.string().trim().min(1).max(100),
+  description: z.string().trim().max(300).optional(),
+  isBroadcast: z.boolean().default(true),
+  isPublic: z.boolean().default(true),
+  memberIds: z.array(z.string().uuid()).default([]),
+});
+export type CreateChannelInput = z.infer<typeof createChannelSchema>;
+
+export const addMembersSchema = z.object({
+  userIds: z.array(z.string().uuid()).min(1),
+});
+export type AddMembersInput = z.infer<typeof addMembersSchema>;
+
+export const updateMemberRoleSchema = z.object({
+  role: memberRoleSchema,
+});
+export type UpdateMemberRoleInput = z.infer<typeof updateMemberRoleSchema>;
+
+export const startDirectCallSchema = z.object({
+  withVideo: z.boolean().default(true),
+});
+export type StartDirectCallInput = z.infer<typeof startDirectCallSchema>;
+
+// --- Chat Folders (Unified Chats & Channels) ---
+
+export const chatFolderConversationTypeSchema = z.enum(["dm", "group", "channel"]);
+export type ChatFolderConversationType = z.infer<typeof chatFolderConversationTypeSchema>;
+
+export const chatFolderIconSchema = z.enum([
+  "folder",
+  "briefcase",
+  "megaphone",
+  "users",
+  "star",
+  "bookmark",
+  "code",
+  "flame",
+]);
+export type ChatFolderIcon = z.infer<typeof chatFolderIconSchema>;
+
+export interface ChatFolderDTO {
+  id: string;
+  name: string;
+  icon: ChatFolderIcon;
+  position: number;
+  includeTypes: ChatFolderConversationType[];
+  conversationIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const createChatFolderSchema = z.object({
+  name: z.string().trim().min(1).max(40),
+  icon: chatFolderIconSchema.default("folder"),
+  includeTypes: z.array(chatFolderConversationTypeSchema).max(3).default([]),
+  conversationIds: z.array(z.string().uuid()).max(500).default([]),
+});
+export type CreateChatFolderInput = z.infer<typeof createChatFolderSchema>;
+
+export const updateChatFolderSchema = z.object({
+  name: z.string().trim().min(1).max(40).optional(),
+  icon: chatFolderIconSchema.optional(),
+  position: z.number().int().min(0).max(1000).optional(),
+  includeTypes: z.array(chatFolderConversationTypeSchema).max(3).optional(),
+  conversationIds: z.array(z.string().uuid()).max(500).optional(),
+});
+export type UpdateChatFolderInput = z.infer<typeof updateChatFolderSchema>;
+
+export const setConversationFoldersSchema = z.object({
+  folderIds: z.array(z.string().uuid()).max(50),
+});
+export type SetConversationFoldersInput = z.infer<typeof setConversationFoldersSchema>;
+
+export const pinConversationSchema = z.object({
+  pinned: z.boolean(),
+});
+export type PinConversationInput = z.infer<typeof pinConversationSchema>;
+
+export const reorderPinnedConversationsSchema = z.object({
+  conversationIds: z.array(z.string().uuid()).max(100),
+});
+export type ReorderPinnedConversationsInput = z.infer<typeof reorderPinnedConversationsSchema>;
+
+// --- Phase 2D: Outlook / On-Premise Exchange (EWS) & iCalendar Integration ---
+
+export function normalizeExchangeServerUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const url = new URL(withScheme);
+  const pathLower = url.pathname.toLowerCase();
+  if (
+    !url.pathname ||
+    url.pathname === "/" ||
+    pathLower === "/ews" ||
+    pathLower === "/ews/"
+  ) {
+    url.pathname = "/EWS/Exchange.asmx";
+  }
+  return url.toString();
+}
+
+export const exchangeAuthTypeSchema = z.enum(["auto", "ntlm", "basic"]);
+export type ExchangeAuthType = z.infer<typeof exchangeAuthTypeSchema>;
+
+export const exchangeAccountStatusSchema = z.enum(["connected", "error", "disconnected"]);
+export type ExchangeAccountStatus = z.infer<typeof exchangeAccountStatusSchema>;
+
+export const SYSTEM_MAIL_FOLDERS = [
+  "inbox",
+  "sentitems",
+  "drafts",
+  "archive",
+  "junkemail",
+  "deleteditems",
+] as const;
+export const exchangeSystemMailFolderSchema = z.enum(SYSTEM_MAIL_FOLDERS);
+export type ExchangeSystemMailFolder = z.infer<typeof exchangeSystemMailFolderSchema>;
+
+export const exchangeMailFolderSchema = z.string().trim().min(1).max(160);
+export type ExchangeMailFolder = z.infer<typeof exchangeMailFolderSchema>;
+
+export const exchangeMailImportanceSchema = z.enum(["low", "normal", "high"]);
+export type ExchangeMailImportance = z.infer<typeof exchangeMailImportanceSchema>;
+
+export const exchangeMailSettingsSchema = z.object({
+  groupByConversation: z.boolean().default(true),
+  defaultReplyAction: z.enum(["reply", "reply_all"]).default("reply"),
+  includeQuoteOnReply: z.boolean().default(true),
+  collapseQuotedText: z.boolean().default(true),
+  defaultComposeFormat: z.enum(["html", "text"]).default("html"),
+  autoLoadExternalImages: z.boolean().default(false),
+  readerTheme: z.enum(["light", "dark"]).default("light"),
+  markReadOnOpen: z.boolean().default(true),
+  signatureEnabled: z.boolean().default(false),
+  signatureText: z.string().max(2000).default(""),
+});
+export type ExchangeMailSettingsDTO = z.infer<typeof exchangeMailSettingsSchema>;
+
+export const DEFAULT_EXCHANGE_MAIL_SETTINGS: ExchangeMailSettingsDTO = {
+  groupByConversation: true,
+  defaultReplyAction: "reply",
+  includeQuoteOnReply: true,
+  collapseQuotedText: true,
+  defaultComposeFormat: "html",
+  autoLoadExternalImages: false,
+  readerTheme: "light",
+  markReadOnOpen: true,
+  signatureEnabled: false,
+  signatureText: "",
+};
+
+export function normalizeMailSubject(subject: string): string {
+  let s = subject.trim();
+  // Strip repeated Re:, Fwd:, FW:, Ответ:, Пересл:, HA:, AW: prefixes
+  const prefixRe = /^(?:(?:re|fwd|fw|aw|sv|ответ|пересл|на)\s*(?:\[\d+\])?\s*:\s*)+/i;
+  while (prefixRe.test(s)) {
+    s = s.replace(prefixRe, "").trim();
+  }
+  return s.toLowerCase().replace(/\s+/g, " ") || "(без темы)";
+}
+
+export function computeMailThreadKey(conversationId: string | null | undefined, subject: string): string {
+  if (conversationId && conversationId.trim()) {
+    return `conv:${conversationId.trim()}`;
+  }
+  return `subj:${normalizeMailSubject(subject)}`;
+}
+
+export const createExchangeMailFolderSchema = z.object({
+  name: z.string().trim().min(1, "Введите название папки").max(80),
+});
+export type CreateExchangeMailFolderInput = z.infer<typeof createExchangeMailFolderSchema>;
+
+export const updateExchangeMailFolderSchema = z.object({
+  name: z.string().trim().min(1, "Введите название папки").max(80),
+});
+export type UpdateExchangeMailFolderInput = z.infer<typeof updateExchangeMailFolderSchema>;
+
+export const moveExchangeMailSchema = z.object({
+  targetFolder: exchangeMailFolderSchema,
+});
+export type MoveExchangeMailInput = z.infer<typeof moveExchangeMailSchema>;
+
+export const connectExchangeSchema = z.object({
+  ewsUrl: z
+    .string()
+    .trim()
+    .min(3, "Укажите адрес сервера Exchange (например, mail.company.local)")
+    .max(300)
+    .transform((val, ctx) => {
+      try {
+        const normalized = normalizeExchangeServerUrl(val);
+        const parsed = new URL(normalized);
+        if (!parsed.hostname || !parsed.hostname.includes(".")) {
+          // Разрешаем localhost / IP для локального тестирования
+          if (parsed.hostname !== "localhost" && !/^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: "Укажите корректное доменное имя сервера (например, mail.company.local)",
+            });
+            return z.NEVER;
+          }
+        }
+        return normalized;
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Некорректный адрес сервера Exchange",
+        });
+        return z.NEVER;
+      }
+    }),
+  email: z.string().trim().email(),
+  username: z.string().trim().min(1).max(200),
+  password: z.string().min(1).max(256).optional(),
+  authType: exchangeAuthTypeSchema.default("auto"),
+  allowSelfSignedTls: z.boolean().default(true),
+  syncCalendarEnabled: z.boolean().default(true),
+  pushMeetingsEnabled: z.boolean().default(true),
+  syncMailEnabled: z.boolean().default(true),
+});
+export type ConnectExchangeInput = z.infer<typeof connectExchangeSchema>;
+
+export const sendExchangeMailSchema = z.object({
+  to: z.array(z.string().trim().email()).min(1).max(50),
+  cc: z.array(z.string().trim().email()).max(50).default([]),
+  bcc: z.array(z.string().trim().email()).max(50).default([]),
+  subject: z.string().trim().min(1).max(300),
+  body: z.string().min(1).max(250_000),
+  isHtml: z.boolean().default(false),
+  importance: exchangeMailImportanceSchema.default("normal"),
+  replyToMessageId: z.string().uuid().optional(),
+  replyMode: z.enum(["new", "reply", "reply_all", "forward"]).default("new"),
+  saveAsDraft: z.boolean().optional(),
+});
+export type SendExchangeMailInput = z.infer<typeof sendExchangeMailSchema>;
+
+export const markExchangeMailReadSchema = z.object({
+  isRead: z.boolean(),
+});
+export type MarkExchangeMailReadInput = z.infer<typeof markExchangeMailReadSchema>;
+
+export interface ExchangeAccountDTO {
+  id: string;
+  ewsUrl: string;
+  email: string;
+  username: string;
+  authType: ExchangeAuthType;
+  allowSelfSignedTls: boolean;
+  syncCalendarEnabled: boolean;
+  pushMeetingsEnabled: boolean;
+  syncMailEnabled: boolean;
+  mailSettings: ExchangeMailSettingsDTO;
+  status: ExchangeAccountStatus;
+  lastError: string | null;
+  lastCalendarSyncAt: string | null;
+  lastMailSyncAt: string | null;
+  updatedAt: string;
+}
+
+export interface ExchangeCalendarAttendeeDTO {
+  name: string;
+  email: string;
+  responseType?: string;
+}
+
+export interface ExchangeExternalEventDTO {
+  id: string;
+  ewsItemId: string;
+  subject: string;
+  bodyPreview: string | null;
+  location: string | null;
+  organizerName: string | null;
+  organizerEmail: string | null;
+  startAt: string;
+  endAt: string;
+  isAllDay: boolean;
+  isRecurring: boolean;
+  isCancelled: boolean;
+  myResponseType: string | null;
+  attendees: ExchangeCalendarAttendeeDTO[];
+}
+
+export interface ExchangeEmailAddressDTO {
+  name: string;
+  email: string;
+}
+
+export interface ExchangeMailAttachmentDTO {
+  attachmentId: string;
+  name: string;
+  contentType: string;
+  size: number;
+  isInline: boolean;
+  contentId?: string | null;
+}
+
+export interface ExchangeMailFolderDTO {
+  id: string;
+  ewsFolderId: string | null;
+  name: string;
+  kind: "system" | "custom";
+  systemType: ExchangeSystemMailFolder | null;
+  unreadCount: number;
+  totalCount: number;
+}
+
+export interface ExchangeMailMessageDTO {
+  id: string;
+  folder: ExchangeMailFolder;
+  ewsItemId: string;
+  conversationId: string | null;
+  threadKey: string;
+  internetMessageId: string | null;
+  inReplyTo: string | null;
+  subject: string;
+  fromName: string | null;
+  fromEmail: string | null;
+  toRecipients: ExchangeEmailAddressDTO[];
+  ccRecipients: ExchangeEmailAddressDTO[];
+  bccRecipients: ExchangeEmailAddressDTO[];
+  bodyPreview: string | null;
+  bodyText: string | null;
+  bodyHtml: string | null;
+  importance: ExchangeMailImportance;
+  isRead: boolean;
+  hasAttachments: boolean;
+  attachments: ExchangeMailAttachmentDTO[];
+  receivedAt: string;
+}
+
+export interface CalendarFeedInfoDTO {
+  token: string;
+  httpsUrl: string;
+  webcalUrl: string;
+  rotatedAt: string;
+}
+
+// --- Scheduling Assistant (Outlook Free/Busy + LSM Calendar Availability) ---
+
+export const availabilityBusyTypeSchema = z.enum([
+  "free",
+  "tentative",
+  "busy",
+  "oof",
+  "working_elsewhere",
+  "no_data",
+]);
+export type AvailabilityBusyType = z.infer<typeof availabilityBusyTypeSchema>;
+
+export const availabilitySourceSchema = z.enum(["lsm", "exchange_ews", "exchange_cache"]);
+export type AvailabilitySource = z.infer<typeof availabilitySourceSchema>;
+
+export interface AvailabilityBlockDTO {
+  startAt: string;
+  endAt: string;
+  busyType: AvailabilityBusyType;
+  source: AvailabilitySource;
+  subject: string | null;
+  location: string | null;
+  isPrivate: boolean;
+  meetingId: string | null;
+}
+
+export interface WorkingHoursDTO {
+  daysOfWeek: number[]; // ISO weekdays: 1 = Monday .. 7 = Sunday
+  startMinutes: number; // minutes from midnight (0..1440), e.g. 540 = 09:00
+  endMinutes: number; // minutes from midnight (0..1440), e.g. 1080 = 18:00
+  timezone: string;
+}
+
+export interface AttendeeAvailabilityDTO {
+  key: string;
+  userId: string | null;
+  email: string | null;
+  displayName: string;
+  isOrganizer: boolean;
+  isExternalMailbox: boolean;
+  sourceFlags: {
+    lsm: boolean;
+    exchangeEws: boolean;
+    exchangeCache: boolean;
+  };
+  ewsError: string | null;
+  workingHours: WorkingHoursDTO;
+  blocks: AvailabilityBlockDTO[];
+  selectedSlotStatus: AvailabilityBusyType;
+}
+
+export interface SuggestedTimeSlotDTO {
+  startAt: string;
+  endAt: string;
+  availableCount: number;
+  totalCount: number;
+  conflictAttendees: Array<{
+    key: string;
+    displayName: string;
+    busyType: AvailabilityBusyType;
+  }>;
+  allFree: boolean;
+  withinWorkingHours: boolean;
+  score: number;
+}
+
+export const calendarAvailabilityQuerySchema = z.object({
+  from: z.string().datetime(),
+  to: z.string().datetime(),
+  userIds: z.array(z.string().uuid()).max(50).default([]),
+  emails: z.array(z.string().trim().email()).max(30).default([]),
+  includeOrganizer: z.boolean().default(true),
+  durationMinutes: z.number().int().min(5).max(1440).default(60),
+  slotStepMinutes: z.union([z.literal(15), z.literal(30), z.literal(60)]).default(30),
+  timezone: z.string().trim().min(1).max(64).default("UTC"),
+  proposedStartAt: z.string().datetime().nullable().optional(),
+  excludeMeetingId: z.string().uuid().nullable().optional(),
+  excludeOccurrenceStartAt: z.string().datetime().nullable().optional(),
+  forceRefresh: z.boolean().default(false),
+});
+export type CalendarAvailabilityQueryInput = z.infer<typeof calendarAvailabilityQuerySchema>;
+
+export interface CalendarAvailabilityResponseDTO {
+  from: string;
+  to: string;
+  timezone: string;
+  exchangeConnected: boolean;
+  ewsUsed: boolean;
+  ewsWarning: string | null;
+  fetchedAt: string;
+  attendees: AttendeeAvailabilityDTO[];
+  suggestedSlots: SuggestedTimeSlotDTO[];
+  proposedSummary: {
+    startAt: string;
+    endAt: string;
+    allFree: boolean;
+    freeCount: number;
+    conflictCount: number;
+    tentativeCount: number;
+    noDataCount: number;
+    totalCount: number;
+  } | null;
+}
+
+// --- Web Push Notifications (PWA / VAPID) ---
+
+export const upsertPushSubscriptionSchema = z.object({
+  endpoint: z.string().url().max(2048),
+  keys: z.object({
+    p256dh: z.string().min(16).max(512),
+    auth: z.string().min(8).max(256),
+  }),
+  deviceLabel: z.string().trim().min(1).max(120).optional(),
+  notifyMessages: z.boolean().optional(),
+  notifyCalls: z.boolean().optional(),
+  notifyMail: z.boolean().optional(),
+  privacyHideContent: z.boolean().optional(),
+});
+export type UpsertPushSubscriptionInput = z.infer<typeof upsertPushSubscriptionSchema>;
+
+export const updatePushPreferencesSchema = z.object({
+  deviceLabel: z.string().trim().min(1).max(120).optional(),
+  notifyMessages: z.boolean().optional(),
+  notifyCalls: z.boolean().optional(),
+  notifyMail: z.boolean().optional(),
+  privacyHideContent: z.boolean().optional(),
+});
+export type UpdatePushPreferencesInput = z.infer<typeof updatePushPreferencesSchema>;
+
+export const deletePushSubscriptionSchema = z.object({
+  endpoint: z.string().url().max(2048).optional(),
+  id: z.string().uuid().optional(),
+});
+
+export interface PushSubscriptionDTO {
+  id: string;
+  endpoint: string;
+  deviceLabel: string;
+  userAgent: string | null;
+  notifyMessages: boolean;
+  notifyCalls: boolean;
+  notifyMail: boolean;
+  privacyHideContent: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastSuccessAt: string | null;
+  lastErrorAt: string | null;
+}
+
+export interface PushPublicConfigDTO {
+  enabled: boolean;
+  publicKey: string | null;
+}
+
+export type PushNotificationKind =
+  | "incoming_call"
+  | "call_ended"
+  | "call_missed"
+  | "message"
+  | "mail"
+  | "test";
+
+export interface PushNotificationPayloadDTO {
+  type: PushNotificationKind;
+  title: string;
+  body: string;
+  tag: string;
+  url: string;
+  renotify?: boolean;
+  requireInteraction?: boolean;
+  callId?: string;
+  conversationId?: string;
+  callerName?: string;
+  withVideo?: boolean;
+  timestamp: string;
+}
+
+// --- Admin Panel, Quotas, Audit Logs & Webhook Deliveries ---
+
+export const webhookDeliveryStatusSchema = z.enum(["pending", "delivered", "failed"]);
+export type WebhookDeliveryStatus = z.infer<typeof webhookDeliveryStatusSchema>;
+
+export const adminUpdateUserSchema = z.object({
+  role: z.enum(["admin", "employee", "guest"]).optional(),
+  isBlocked: z.boolean().optional(),
+  blockedReason: z.string().trim().max(240).nullable().optional(),
+  storageQuotaMb: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(32)).max(20).optional(),
+});
+export type AdminUpdateUserInput = z.infer<typeof adminUpdateUserSchema>;
+
+export const updateSystemSettingsSchema = z.object({
+  maxAttachmentMb: z.number().int().min(1).max(500).optional(),
+  defaultUserStorageQuotaMb: z.number().int().min(10).max(1_000_000).optional(),
+  globalStorageQuotaGb: z.number().int().min(1).max(100_000).optional(),
+  allowAudioVideoRecording: z.boolean().optional(),
+  maxRecordingDurationMinutes: z.number().int().min(5).max(1440).optional(),
+});
+export type UpdateSystemSettingsInput = z.infer<typeof updateSystemSettingsSchema>;
+
+export const adminUpdateAgentSchema = z.object({
+  displayName: z.string().trim().min(2).max(80).optional(),
+  webhookUrl: z.string().url().optional(),
+  webhookSecret: z.string().min(16).max(256).optional(),
+  capabilities: z.array(agentCapabilitySchema).min(1).optional(),
+  defaultMode: agentModeSchema.optional(),
+  enabled: z.boolean().optional(),
+});
+export type AdminUpdateAgentInput = z.infer<typeof adminUpdateAgentSchema>;
+
+export interface SystemSettingsDTO {
+  maxAttachmentMb: number;
+  defaultUserStorageQuotaMb: number;
+  globalStorageQuotaGb: number;
+  allowAudioVideoRecording: boolean;
+  maxRecordingDurationMinutes: number;
+  updatedAt: string;
+}
+
+export interface AdminUserDTO extends PublicUser {
+  isBlocked: boolean;
+  blockedAt: string | null;
+  blockedReason: string | null;
+  storageQuotaMb: number | null;
+  effectiveQuotaMb: number;
+  attachmentsBytes: number;
+  recordingsBytes: number;
+  totalStorageBytes: number;
+  createdAt: string;
+}
+
+export interface AdminOverviewDTO {
+  users: {
+    total: number;
+    admins: number;
+    employees: number;
+    guests: number;
+    blocked: number;
+  };
+  meetings: {
+    total: number;
+    active: number;
+    recordingsTotal: number;
+    recordingsCompleted: number;
+  };
+  storage: {
+    attachmentsBytes: number;
+    recordingsBytes: number;
+    totalBytes: number;
+    globalQuotaBytes: number;
+  };
+  webhooks: {
+    total: number;
+    delivered: number;
+    pending: number;
+    failed: number;
+  };
+  settings: SystemSettingsDTO;
+}
+
+export interface AuditLogDTO {
+  id: string;
+  actorId: string | null;
+  actorName: string;
+  actorRole: string;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  summary: string;
+  metadata: Record<string, unknown>;
+  ipAddress: string | null;
+  createdAt: string;
+}
+
+export interface AdminAgentDTO {
+  id: string;
+  slug: string;
+  displayName: string;
+  avatarUrl: string | null;
+  webhookUrl: string;
+  capabilities: AgentCapability[];
+  defaultMode: AgentMode;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface WebhookDeliveryDTO {
+  id: string;
+  agentId: string;
+  agentName: string;
+  callSessionId: string | null;
+  event: string;
+  pathSuffix: string;
+  status: WebhookDeliveryStatus;
+  attempts: number;
+  maxAttempts: number;
+  lastStatusCode: number | null;
+  lastError: string | null;
+  nextRetryAt: string | null;
+  deliveredAt: string | null;
+  createdAt: string;
+}
+
+// --- Native / Desktop Device Token Registration (Phase 3 Pilot) ---
+
+export const devicePlatformSchema = z.enum([
+  "android_fcm",
+  "ios_apns",
+  "ios_voip",
+  "desktop_electron",
+]);
+export type DevicePlatform = z.infer<typeof devicePlatformSchema>;
+
+export const registerDeviceTokenSchema = z.object({
+  platform: devicePlatformSchema,
+  token: z.string().trim().min(8).max(512),
+  deviceLabel: z.string().trim().min(1).max(120).optional(),
+  appVersion: z.string().trim().min(1).max(40).optional(),
+});
+export type RegisterDeviceTokenInput = z.infer<typeof registerDeviceTokenSchema>;
+
+export const deleteDeviceTokenSchema = z.object({
+  token: z.string().trim().min(8).max(512).optional(),
+  id: z.string().uuid().optional(),
+});
+export type DeleteDeviceTokenInput = z.infer<typeof deleteDeviceTokenSchema>;
+
+export interface DeviceTokenDTO {
+  id: string;
+  platform: DevicePlatform;
+  token: string;
+  deviceLabel: string;
+  appVersion: string | null;
+  createdAt: string;
+  updatedAt: string;
+}

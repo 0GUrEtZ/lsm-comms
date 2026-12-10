@@ -1,0 +1,41 @@
+{
+  "name": "lsm-comms",
+  "private": true,
+  "version": "0.1.0",
+  "description": "LSM.Comms — FOSS corporate VCS, messenger, calling, and AI connector platform",
+  "packageManager": "pnpm@11.20.0",
+  "scripts": {
+    "infra:up": "node scripts/infra-up.mjs",
+    "infra:up:recording": "node scripts/infra-up.mjs --profile recording",
+    "infra:down": "docker compose --profile '*' down",
+    "db:push": "pnpm --filter @lsm/api db:push",
+    "user:reset-password": "pnpm --filter @lsm/api user:reset-password",
+    "dev": "pnpm -r --parallel --filter '@lsm/api' --filter '@lsm/web' --filter '@lsm/mock-ai-agent' dev",
+    "dev:api": "pnpm --filter @lsm/api dev",
+    "dev:web": "pnpm --filter @lsm/web dev",
+    "dev:mock-agent": "pnpm --filter @lsm/mock-ai-agent dev",
+    "typecheck": "pnpm -r typecheck",
+    "build": "pnpm --filter @lsm/shared build && pnpm -r --filter '!@lsm/shared' build",
+    "icons:generate": "node scripts/generate-client-icons.mjs",
+    "build:desktop:mac": "npm --prefix apps/desktop run pack:mac",
+    "build:desktop:win": "npm --prefix apps/desktop run pack:win",
+    "build:mobile:android": "npm --prefix apps/mobile run build:android",
+    "test:e2e:desktop": "node scripts/e2e-desktop-verify.mjs",
+    "test:audit": "node scripts/api-security-audit.mjs",
+    "test:e2e": "node scripts/e2e-verify.mjs",
+    "test:e2e:messenger": "node scripts/e2e-messenger-calls.mjs",
+    "test:e2e:ux": "node scripts/e2e-ux-contacts-clown.mjs",
+    "test:e2e:calendar": "node scripts/e2e-calendar-meetings.mjs",
+    "test:e2e:exchange": "node scripts/e2e-exchange-outlook.mjs",
+    "test:e2e:scheduling": "node scripts/e2e-scheduling-assistant.mjs",
+    "test:e2e:reschedule": "node scripts/e2e-reschedule-antispam.mjs",
+    "test:e2e:chat": "node scripts/e2e-chat-ux-pins-attachments.mjs",
+    "test:e2e:folders": "node scripts/e2e-chat-folders.mjs",
+    "test:e2e:pwa": "node scripts/e2e-mobile-pwa-push.mjs",
+    "test:e2e:admin": "node scripts/e2e-admin-webhooks.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.2",
+    "typescript": "^5.8.2"
+  }
+}

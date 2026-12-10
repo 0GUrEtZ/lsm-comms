@@ -1,0 +1,7 @@
+api_key: REPLACE_WITH_LIVEKIT_API_KEY
+api_secret: REPLACE_WITH_LIVEKIT_API_SECRET_32CHARS
+ws_url: ws://livekit:7880
+redis:
+  address: redis:6379
+insecure: true
+log_level: info

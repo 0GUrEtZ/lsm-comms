@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Сервер LSM.Comms</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0e1621;
+        color: #f1f5f9;
+        display: flex;
+        min-height: 100vh;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+      }
+      .card {
+        width: 100%;
+        max-width: 440px;
+        background: #17212b;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 16px;
+        padding: 24px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+      .logo {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #0ea5e9, #2563eb);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        font-size: 16px;
+        color: #fff;
+      }
+      h1 {
+        font-size: 17px;
+        margin: 0;
+      }
+      .sub {
+        font-size: 12px;
+        color: #94a3b8;
+        margin-top: 2px;
+      }
+      .alert {
+        display: none;
+        background: rgba(244, 63, 94, 0.14);
+        border: 1px solid rgba(244, 63, 94, 0.35);
+        color: #fecdd3;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 12px;
+        margin-bottom: 14px;
+      }
+      .alert.ok {
+        background: rgba(16, 185, 129, 0.14);
+        border-color: rgba(16, 185, 129, 0.35);
+        color: #a7f3d0;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        color: #cbd5e1;
+        margin-bottom: 6px;
+      }
+      input[type="url"] {
+        width: 100%;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #242f3d;
+        color: #fff;
+        font-size: 13px;
+        outline: none;
+      }
+      input[type="url"]:focus {
+        border-color: #38bdf8;
+      }
+      .presets {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+        margin-bottom: 16px;
+      }
+      .chip {
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(255, 255, 255, 0.04);
+        color: #cbd5e1;
+        border-radius: 999px;
+        padding: 4px 10px;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .chip:hover {
+        background: rgba(56, 189, 248, 0.16);
+        border-color: rgba(56, 189, 248, 0.4);
+        color: #fff;
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+        margin-top: 12px;
+      }
+      button.primary {
+        background: #3390ec;
+        color: #fff;
+        border: none;
+        border-radius: 10px;
+        padding: 9px 16px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary:hover {
+        background: #2b82da;
+      }
+      button.secondary {
+        background: #242f3d;
+        color: #e2e8f0;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 10px;
+        padding: 9px 14px;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button.secondary:hover {
+        background: #2e3b4c;
+      }
+      .meta {
+        margin-top: 14px;
+        padding-top: 10px;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+        font-size: 11px;
+        color: #64748b;
+        display: flex;
+        justify-content: space-between;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="header">
+        <div class="logo">LC</div>
+        <div>
+          <h1>Подключение к LSM.Comms</h1>
+          <div class="sub">Выберите сервер платформы (по умолчанию — пилот)</div>
+        </div>
+      </div>
+
+      <div id="statusBox" class="alert"></div>
+
+      <form id="serverForm">
+        <label for="serverUrlInput">URL сервера</label>
+        <input
+          id="serverUrlInput"
+          type="url"
+          placeholder="https://comms.countryclub.dev"
+          required
+        />
+
+        <div class="presets">
+          <button type="button" class="chip" data-url="https://comms.countryclub.dev">
+            Пилот (comms.countryclub.dev)
+          </button>
+          <button type="button" class="chip" data-url="http://localhost:5173">
+            Локальный dev (localhost:5173)
+          </button>
+        </div>
+
+        <div class="actions">
+          <button type="button" id="closeBtn" class="secondary" style="display: none">
+            Закрыть
+          </button>
+          <button type="button" id="testBtn" class="secondary">Проверить</button>
+          <button type="button" id="retryBtn" class="secondary" style="display: none">
+            Повторить
+          </button>
+          <button type="submit" class="primary">Сохранить и открыть</button>
+        </div>
+      </form>
+
+      <div class="meta">
+        <span id="versionInfo">LSM.Comms Desktop</span>
+        <span id="platformInfo"></span>
+      </div>
+    </div>
+
+    <script>
+      const statusBox = document.getElementById("statusBox");
+      const input = document.getElementById("serverUrlInput");
+      const closeBtn = document.getElementById("closeBtn");
+      const testBtn = document.getElementById("testBtn");
+      const retryBtn = document.getElementById("retryBtn");
+      const form = document.getElementById("serverForm");
+      const versionInfo = document.getElementById("versionInfo");
+      const platformInfo = document.getElementById("platformInfo");
+
+      function showStatus(text, isOk = false) {
+        statusBox.textContent = text;
+        statusBox.className = isOk ? "alert ok" : "alert";
+        statusBox.style.display = "block";
+      }
+
+      async function init() {
+        const state = await window.lsmConnect.getState();
+        input.value = state.serverUrl || state.defaultServerUrl;
+        versionInfo.textContent = `LSM.Comms Desktop v${state.version}`;
+        platformInfo.textContent = state.platform;
+
+        if (state.mode === "settings") {
+          closeBtn.style.display = "inline-block";
+        } else {
+          retryBtn.style.display = "inline-block";
+          if (state.errorMessage) {
+            showStatus(`Не удалось подключиться к серверу: ${state.errorMessage}`);
+          }
+        }
+      }
+
+      document.querySelectorAll(".chip").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          input.value = btn.getAttribute("data-url") || "";
+        });
+      });
+
+      testBtn.addEventListener("click", async () => {
+        showStatus("Проверка соединения...", true);
+        const res = await window.lsmConnect.testServer(input.value);
+        if (res.ok) {
+          input.value = res.normalizedUrl || input.value;
+          showStatus("Сервер доступен и готов к работе.", true);
+        } else {
+          showStatus(`Ошибка: ${res.error || "Сервер недоступен"}`);
+        }
+      });
+
+      retryBtn.addEventListener("click", () => {
+        window.lsmConnect.retryConnect();
+      });
+
+      closeBtn.addEventListener("click", () => {
+        window.lsmConnect.closeWindow();
+      });
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const res = await window.lsmConnect.saveAndConnect(input.value);
+        if (!res.ok) {
+          showStatus(res.error || "Не удалось сохранить URL");
+        }
+      });
+
+      void init();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "lsm-admin",
+      "credentials": [
+        {
+          "accessKey": "lsms3access",
+          "secretKey": "lsms3secret_dev_change_me"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

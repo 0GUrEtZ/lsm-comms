@@ -1,0 +1,749 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  app,
+  BrowserWindow,
+  desktopCapturer,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  session,
+  shell,
+  Tray,
+  type DesktopCapturerSource,
+  type MenuItemConstructorOptions,
+} from "electron";
+import {
+  DEFAULT_SERVER_URL,
+  loadConfig,
+  normalizeServerUrl,
+  saveConfig,
+  type DesktopConfig,
+} from "./config";
+
+declare const __APP_VERSION__: string;
+
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.1.0";
+
+if (process.env.LSM_TEST_USER_DATA_DIR) {
+  app.setPath("userData", process.env.LSM_TEST_USER_DATA_DIR);
+}
+
+app.setName("LSM.Comms");
+if (process.platform === "win32") {
+  app.setAppUserModelId("dev.countryclub.lsmcomms.desktop");
+}
+if (!process.env.LSM_TEST_USER_DATA_DIR) {
+  app.setAsDefaultProtocolClient("lsmcomms");
+}
+
+let config: DesktopConfig;
+let mainWindow: BrowserWindow | null = null;
+let settingsWindow: BrowserWindow | null = null;
+let pickerWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+let lastLoadError: string | null = null;
+let currentUnreadCount = 0;
+
+interface PendingScreenPick {
+  sources: DesktopCapturerSource[];
+  permissionError: string | null;
+  resolve: (result: { video?: DesktopCapturerSource; audio?: "loopback" }) => void;
+}
+let pendingScreenPick: PendingScreenPick | null = null;
+
+function resolveBuildAsset(fileName: string): string | null {
+  const candidates = [
+    path.join(__dirname, "..", "build", fileName),
+    path.join(process.resourcesPath || "", "build", fileName),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function getActiveOrigin(): string {
+  try {
+    return new URL(config.serverUrl).origin;
+  } catch {
+    return DEFAULT_SERVER_URL;
+  }
+}
+
+function isAllowedOrigin(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "file:") return true;
+    return parsed.origin === getActiveOrigin();
+  } catch {
+    return false;
+  }
+}
+
+function mapDeepLinkToServerPath(deepLinkUrl: string): string | null {
+  try {
+    const parsed = new URL(deepLinkUrl);
+    if (parsed.protocol !== "lsmcomms:") return null;
+    const hostPart = parsed.hostname ? `/${parsed.hostname}` : "";
+    const pathPart = parsed.pathname === "/" ? "" : parsed.pathname;
+    const targetPath = `${hostPart}${pathPart}${parsed.search}${parsed.hash}` || "/";
+    return `${getActiveOrigin()}${targetPath.startsWith("/") ? targetPath : `/${targetPath}`}`;
+  } catch {
+    return null;
+  }
+}
+
+function loadMainServerUrl(targetUrl?: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  lastLoadError = null;
+  const dest = targetUrl || config.serverUrl;
+  void mainWindow.loadURL(dest);
+}
+
+function showConnectErrorPage(errorDesc: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  lastLoadError = errorDesc;
+  const htmlPath = path.join(__dirname, "ui", "connect.html");
+  void mainWindow.loadFile(htmlPath, { query: { mode: "error" } });
+}
+
+function openServerSettingsWindow(): void {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.show();
+    settingsWindow.focus();
+    return;
+  }
+
+  settingsWindow = new BrowserWindow({
+    width: 500,
+    height: 460,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+    modal: Boolean(mainWindow && !mainWindow.isDestroyed()),
+    backgroundColor: "#0e1621",
+    title: "Подключение к серверу — LSM.Comms",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "connect-preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  const htmlPath = path.join(__dirname, "ui", "connect.html");
+  void settingsWindow.loadFile(htmlPath, { query: { mode: "settings" } });
+  settingsWindow.on("closed", () => {
+    settingsWindow = null;
+  });
+}
+
+function resolvePendingPick(result: { video?: DesktopCapturerSource; audio?: "loopback" }): void {
+  if (!pendingScreenPick) return;
+  const { resolve } = pendingScreenPick;
+  pendingScreenPick = null;
+  resolve(result);
+}
+
+async function openScreenPickerDialog(): Promise<{
+  video?: DesktopCapturerSource;
+  audio?: "loopback";
+}> {
+  if (pickerWindow && !pickerWindow.isDestroyed()) {
+    pickerWindow.close();
+  }
+  resolvePendingPick({});
+
+  let sources: DesktopCapturerSource[] = [];
+  let permissionError: string | null = null;
+
+  try {
+    sources = await desktopCapturer.getSources({
+      types: ["screen", "window"],
+      thumbnailSize: { width: 360, height: 210 },
+      fetchWindowIcons: true,
+    });
+  } catch (err) {
+    try {
+      sources = await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: 360, height: 210 },
+      });
+    } catch (screenErr) {
+      permissionError =
+        screenErr instanceof Error
+          ? screenErr.message
+          : err instanceof Error
+            ? err.message
+            : "Не удалось получить список экранов";
+    }
+  }
+
+  return new Promise((resolve) => {
+    pendingScreenPick = { sources, permissionError, resolve };
+
+    pickerWindow = new BrowserWindow({
+      width: 760,
+      height: 560,
+      minWidth: 620,
+      minHeight: 440,
+      parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+      modal: Boolean(mainWindow && !mainWindow.isDestroyed()),
+      backgroundColor: "#0e1621",
+      title: "Выбор экрана или окна для показа",
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload: path.join(__dirname, "picker-preload.cjs"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+
+    const htmlPath = path.join(__dirname, "ui", "screen-picker.html");
+    void pickerWindow.loadFile(htmlPath);
+
+    pickerWindow.on("closed", () => {
+      pickerWindow = null;
+      resolvePendingPick({});
+    });
+  });
+}
+
+function updateUnreadBadge(count: number): void {
+  currentUnreadCount = Math.max(0, Math.floor(count));
+  if (process.platform === "darwin") {
+    app.dock?.setBadge(currentUnreadCount > 0 ? String(currentUnreadCount) : "");
+  }
+  try {
+    app.setBadgeCount(currentUnreadCount);
+  } catch {
+    // Ignore on platforms where setBadgeCount is unsupported
+  }
+  if (tray && !tray.isDestroyed()) {
+    tray.setToolTip(
+      currentUnreadCount > 0
+        ? `LSM.Comms — непрочитанных: ${currentUnreadCount}`
+        : `LSM.Comms (${config.serverUrl})`,
+    );
+  }
+}
+
+function focusMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function setupTray(): void {
+  const iconFile =
+    process.platform === "darwin"
+      ? resolveBuildAsset("tray-mac.png") || resolveBuildAsset("tray.png")
+      : resolveBuildAsset("tray.png") || resolveBuildAsset("icon.png");
+
+  const image = iconFile
+    ? nativeImage.createFromPath(iconFile)
+    : nativeImage.createEmpty();
+
+  tray = new Tray(image);
+  tray.setToolTip(`LSM.Comms (${config.serverUrl})`);
+
+  const contextMenu = Menu.buildFromTemplate([
+    {
+      label: "Открыть LSM.Comms",
+      click: () => focusMainWindow(),
+    },
+    {
+      label: "Сменить сервер…",
+      click: () => {
+        focusMainWindow();
+        openServerSettingsWindow();
+      },
+    },
+    {
+      label: "Перезагрузить страницу",
+      click: () => {
+        focusMainWindow();
+        loadMainServerUrl();
+      },
+    },
+    { type: "separator" },
+    {
+      label: "Выйти",
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+
+  tray.setContextMenu(contextMenu);
+  tray.on("click", () => focusMainWindow());
+  tray.on("double-click", () => focusMainWindow());
+}
+
+function setupApplicationMenu(): void {
+  const isMac = process.platform === "darwin";
+  const template: MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: "about" as const, label: "О LSM.Comms" },
+              { type: "separator" as const },
+              {
+                label: "Настройки сервера…",
+                accelerator: "CmdOrCtrl+,",
+                click: () => openServerSettingsWindow(),
+              },
+              { type: "separator" as const },
+              { role: "hide" as const, label: "Скрыть" },
+              { role: "hideOthers" as const, label: "Скрыть остальные" },
+              { role: "unhide" as const, label: "Показать все" },
+              { type: "separator" as const },
+              {
+                label: "Выйти из LSM.Comms",
+                accelerator: "CmdOrCtrl+Q",
+                click: () => {
+                  isQuitting = true;
+                  app.quit();
+                },
+              },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: "Файл",
+      submenu: [
+        {
+          label: "Настройки сервера…",
+          accelerator: "CmdOrCtrl+,",
+          click: () => openServerSettingsWindow(),
+        },
+        { type: "separator" },
+        isMac
+          ? { role: "close", label: "Скрыть окно" }
+          : {
+              label: "Выход",
+              accelerator: "Alt+F4",
+              click: () => {
+                isQuitting = true;
+                app.quit();
+              },
+            },
+      ],
+    },
+    {
+      label: "Правка",
+      submenu: [
+        { role: "undo", label: "Отменить" },
+        { role: "redo", label: "Повторить" },
+        { type: "separator" },
+        { role: "cut", label: "Вырезать" },
+        { role: "copy", label: "Копировать" },
+        { role: "paste", label: "Вставить" },
+        { role: "selectAll", label: "Выделить всё" },
+      ],
+    },
+    {
+      label: "Вид",
+      submenu: [
+        {
+          label: "Перезагрузить",
+          accelerator: "CmdOrCtrl+R",
+          click: () => loadMainServerUrl(),
+        },
+        { role: "toggleDevTools", label: "Инструменты разработчика" },
+        { type: "separator" },
+        { role: "resetZoom", label: "Сбросить масштаб" },
+        { role: "zoomIn", label: "Увеличить" },
+        { role: "zoomOut", label: "Уменьшить" },
+        { type: "separator" },
+        { role: "togglefullscreen", label: "Полноэкранный режим" },
+      ],
+    },
+    {
+      label: "Окно",
+      submenu: [
+        { role: "minimize", label: "Свернуть" },
+        { role: "zoom", label: "Масштаб" },
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function setupPermissionsAndMedia(): void {
+  const allowedPermissions = new Set([
+    "media",
+    "display-capture",
+    "notifications",
+    "audioCapture",
+    "clipboard-read",
+    "clipboard-sanitized-write",
+    "fullscreen",
+    "pointerLock",
+  ]);
+
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+    const reqOrigin = details.requestingUrl || _webContents.getURL();
+    if (allowedPermissions.has(permission) && isAllowedOrigin(reqOrigin)) {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+    if (!allowedPermissions.has(permission)) return false;
+    return isAllowedOrigin(requestingOrigin || _webContents?.getURL());
+  });
+
+  session.defaultSession.setDisplayMediaRequestHandler(
+    async (_request, callback) => {
+      try {
+        const picked = await openScreenPickerDialog();
+        if (!picked.video) {
+          callback({});
+          return;
+        }
+        callback({
+          video: picked.video,
+          ...(picked.audio ? { audio: picked.audio } : {}),
+        });
+      } catch {
+        callback({});
+      }
+    },
+    { useSystemPicker: false },
+  );
+}
+
+function createMainWindow(): void {
+  const iconPath = resolveBuildAsset("icon.png");
+
+  mainWindow = new BrowserWindow({
+    width: config.windowBounds.width,
+    height: config.windowBounds.height,
+    ...(config.windowBounds.x !== undefined ? { x: config.windowBounds.x } : {}),
+    ...(config.windowBounds.y !== undefined ? { y: config.windowBounds.y } : {}),
+    minWidth: 960,
+    minHeight: 620,
+    backgroundColor: "#0e1621",
+    title: "LSM.Comms",
+    ...(iconPath ? { icon: iconPath } : {}),
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedOrigin(url)) {
+      return { action: "allow" };
+    }
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
+
+  mainWindow.webContents.on(
+    "did-fail-load",
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame) return;
+      // Ignore ERR_ABORTED (-3) caused by intentional navigation
+      if (errorCode === -3) return;
+      if (validatedURL.startsWith("file://")) return;
+      showConnectErrorPage(`${errorDescription} (код ${errorCode})`);
+    },
+  );
+
+  const persistBounds = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const b = mainWindow.getBounds();
+    config = {
+      ...config,
+      windowBounds: {
+        width: b.width,
+        height: b.height,
+        x: b.x,
+        y: b.y,
+      },
+    };
+    saveConfig(config);
+  };
+
+  mainWindow.on("resize", persistBounds);
+  mainWindow.on("move", persistBounds);
+
+  mainWindow.on("close", (event) => {
+    if (!isQuitting && config.minimizeToTray && !process.env.LSM_TEST_USER_DATA_DIR) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+
+  const deepLinkArg = process.argv.find((arg) => arg.startsWith("lsmcomms://"));
+  const initialUrl = deepLinkArg ? mapDeepLinkToServerPath(deepLinkArg) : null;
+  loadMainServerUrl(initialUrl || config.serverUrl);
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle("desktop:get-info", () => ({
+    version: APP_VERSION,
+    platform: process.platform,
+    serverUrl: config.serverUrl,
+  }));
+
+  ipcMain.on("desktop:set-unread-count", (_event, count: unknown) => {
+    if (typeof count === "number") {
+      updateUnreadBadge(count);
+    }
+  });
+
+  ipcMain.on("desktop:notify-incoming-call", (_event, payload: unknown) => {
+    if (!payload || typeof payload !== "object") return;
+    const p = payload as { callerName?: unknown; withVideo?: unknown };
+    const callerName = typeof p.callerName === "string" ? p.callerName : "Коллега";
+    const withVideo = Boolean(p.withVideo);
+
+    focusMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.flashFrame(true);
+    }
+    if (process.platform === "darwin") {
+      app.dock?.bounce("critical");
+    }
+    if (Notification.isSupported()) {
+      const notif = new Notification({
+        title: `Входящий ${withVideo ? "видеозвонок" : "аудиозвонок"}`,
+        body: `${callerName} приглашает вас в звонок LSM.Comms`,
+        urgency: "critical",
+      });
+      notif.on("click", () => focusMainWindow());
+      notif.show();
+    }
+  });
+
+  ipcMain.on("desktop:notify-message", (_event, payload: unknown) => {
+    if (!payload || typeof payload !== "object") return;
+    const p = payload as { title?: unknown; body?: unknown; conversationId?: unknown };
+    const title = typeof p.title === "string" ? p.title : "Новое сообщение";
+    const body = typeof p.body === "string" ? p.body : "";
+    const conversationId = typeof p.conversationId === "string" ? p.conversationId : "";
+
+    const windowHiddenOrUnfocused =
+      !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused();
+
+    if (!windowHiddenOrUnfocused || !Notification.isSupported()) return;
+
+    const notif = new Notification({
+      title,
+      body,
+    });
+    notif.on("click", () => {
+      focusMainWindow();
+      if (conversationId && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("desktop:open-conversation", conversationId);
+      }
+    });
+    notif.show();
+  });
+
+  ipcMain.on("desktop:open-server-settings", () => {
+    openServerSettingsWindow();
+  });
+
+  ipcMain.handle("desktop:get-connect-state", (event) => {
+    let mode: "error" | "settings" = "settings";
+    try {
+      const u = new URL(event.sender.getURL());
+      if (u.searchParams.get("mode") === "error") {
+        mode = "error";
+      }
+    } catch {
+      // default settings
+    }
+    return {
+      serverUrl: config.serverUrl,
+      defaultServerUrl: DEFAULT_SERVER_URL,
+      version: APP_VERSION,
+      platform: process.platform,
+      errorMessage: lastLoadError,
+      mode,
+    };
+  });
+
+  ipcMain.handle("desktop:test-server-url", async (_event, rawUrl: unknown) => {
+    if (typeof rawUrl !== "string") {
+      return { ok: false, error: "Некорректный URL" };
+    }
+    try {
+      const normalizedUrl = normalizeServerUrl(rawUrl);
+      const res = await fetch(`${normalizedUrl}/api/v1/auth/providers`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) {
+        return { ok: false, error: `Сервер ответил HTTP ${res.status}` };
+      }
+      return { ok: true, normalizedUrl };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Сервер недоступен",
+      };
+    }
+  });
+
+  ipcMain.handle("desktop:set-server-url", (_event, rawUrl: unknown) => {
+    if (typeof rawUrl !== "string") {
+      return { ok: false, error: "Некорректный URL" };
+    }
+    try {
+      const normalized = normalizeServerUrl(rawUrl);
+      config = { ...config, serverUrl: normalized };
+      saveConfig(config);
+      if (settingsWindow && !settingsWindow.isDestroyed()) {
+        settingsWindow.close();
+      }
+      loadMainServerUrl(normalized);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "Ошибка сохранения URL" };
+    }
+  });
+
+  ipcMain.handle("desktop:retry-connect", () => {
+    loadMainServerUrl();
+  });
+
+  ipcMain.handle("desktop:close-connect-window", () => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.close();
+    }
+  });
+
+  ipcMain.handle("desktop:get-screen-sources", () => {
+    if (!pendingScreenPick) {
+      return { sources: [], permissionError: null, platform: process.platform };
+    }
+    return {
+      sources: pendingScreenPick.sources.map((src) => ({
+        id: src.id,
+        name: src.name,
+        kind: src.id.startsWith("screen:") ? ("screen" as const) : ("window" as const),
+        thumbnailDataUrl: src.thumbnail.toDataURL(),
+        appIconDataUrl: src.appIcon && !src.appIcon.isEmpty() ? src.appIcon.toDataURL() : null,
+      })),
+      permissionError: pendingScreenPick.permissionError,
+      platform: process.platform,
+    };
+  });
+
+  ipcMain.handle("desktop:open-screen-privacy", () => {
+    if (process.platform === "darwin") {
+      void shell.openExternal(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+      );
+    }
+  });
+
+  ipcMain.handle(
+    "desktop:select-screen-source",
+    (_event, payload: { sourceId?: unknown; withSystemAudio?: unknown }) => {
+      if (!pendingScreenPick) return;
+      const sourceId = typeof payload?.sourceId === "string" ? payload.sourceId : "";
+      const withSystemAudio = Boolean(payload?.withSystemAudio);
+      const selected = pendingScreenPick.sources.find((s) => s.id === sourceId);
+      resolvePendingPick(
+        selected
+          ? { video: selected, ...(withSystemAudio ? { audio: "loopback" } : {}) }
+          : {},
+      );
+      if (pickerWindow && !pickerWindow.isDestroyed()) {
+        pickerWindow.close();
+      }
+    },
+  );
+
+  ipcMain.handle("desktop:cancel-screen-source", () => {
+    resolvePendingPick({});
+    if (pickerWindow && !pickerWindow.isDestroyed()) {
+      pickerWindow.close();
+    }
+  });
+}
+
+const hasSingleLock = process.env.LSM_TEST_USER_DATA_DIR
+  ? true
+  : app.requestSingleInstanceLock();
+
+if (!hasSingleLock) {
+  app.quit();
+} else {
+  app.on("second-instance", (_event, argv) => {
+    focusMainWindow();
+    const deepLinkArg = argv.find((a) => a.startsWith("lsmcomms://"));
+    if (deepLinkArg) {
+      const target = mapDeepLinkToServerPath(deepLinkArg);
+      if (target) loadMainServerUrl(target);
+    }
+  });
+
+  app.on("open-url", (event, url) => {
+    event.preventDefault();
+    focusMainWindow();
+    const target = mapDeepLinkToServerPath(url);
+    if (target) loadMainServerUrl(target);
+  });
+
+  app.on("before-quit", () => {
+    isQuitting = true;
+  });
+
+  app.on("activate", () => {
+    focusMainWindow();
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin" && (!config?.minimizeToTray || isQuitting)) {
+      app.quit();
+    }
+  });
+
+  void app.whenReady().then(() => {
+    config = loadConfig();
+    setupApplicationMenu();
+    setupPermissionsAndMedia();
+    registerIpcHandlers();
+    if (!process.env.LSM_TEST_USER_DATA_DIR) {
+      setupTray();
+    }
+    createMainWindow();
+  });
+}

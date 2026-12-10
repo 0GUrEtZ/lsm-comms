@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll LSM.Comms main branch every 60s without GitHub Actions
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Persistent=true
+Unit=lsm-comms-autodeploy.service
+
+[Install]
+WantedBy=timers.target

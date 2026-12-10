@@ -1,0 +1,14 @@
+# Добавьте эти два блока в Caddyfile на сервере (заменив домены на свои):
+
+comms.example.com {
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:8080 {
+    flush_interval -1
+  }
+}
+
+rtc.example.com {
+  reverse_proxy 127.0.0.1:7880 {
+    flush_interval -1
+  }
+}

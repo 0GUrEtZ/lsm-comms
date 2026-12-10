@@ -1,0 +1,568 @@
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import {
+  AlertTriangle,
+  Camera,
+  Check,
+  Loader2,
+  Mic,
+  MicOff,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+  Volume2,
+  X,
+} from "lucide-react";
+import {
+  pickBrowserAudioOutput,
+  playSpeakerTestTone,
+  readImageFileAsDataUrl,
+  saveMediaConfig,
+  useAudioLevel,
+  useMediaDevicesList,
+  VIRTUAL_BACKGROUNDS,
+  type BackgroundEffectConfig,
+  type PreJoinMediaConfig,
+} from "../lib/mediaStudio";
+
+export interface MediaEffectsModalProps {
+  open: boolean;
+  onClose: () => void;
+  config: PreJoinMediaConfig;
+  onChangeConfig: (next: PreJoinMediaConfig) => void;
+  micStreamTrack?: MediaStreamTrack | null;
+  micEnabled: boolean;
+  effectWarning?: string | null;
+  effectBusy?: boolean;
+  showLobbyControl?: boolean;
+  lobbyEnabled?: boolean;
+  lobbyBusy?: boolean;
+  onToggleLobby?: () => void;
+}
+
+export function MediaEffectsModal({
+  open,
+  onClose,
+  config,
+  onChangeConfig,
+  micStreamTrack,
+  micEnabled,
+  effectWarning,
+  effectBusy = false,
+  showLobbyControl = false,
+  lobbyEnabled = false,
+  lobbyBusy = false,
+  onToggleLobby,
+}: MediaEffectsModalProps) {
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [speakerTesting, setSpeakerTesting] = useState(false);
+  const [speakerError, setSpeakerError] = useState<string | null>(null);
+  const [customOutputLabel, setCustomOutputLabel] = useState<string | null>(null);
+  const [customBgPreview, setCustomBgPreview] = useState<string | null>(() =>
+    config.backgroundEffect.mode === "image" &&
+    config.backgroundEffect.presetId === "custom" &&
+    config.backgroundEffect.imageUrl
+      ? config.backgroundEffect.imageUrl
+      : null,
+  );
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const {
+    audioInputs,
+    videoInputs,
+    audioOutputs,
+    supportsSelectAudioOutput,
+    refresh: refreshDevices,
+  } = useMediaDevicesList();
+
+  const audioLevel = useAudioLevel(open ? micStreamTrack : null, open && micEnabled);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshDevices();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onClose, refreshDevices]);
+
+  if (!open) return null;
+
+  const commitConfig = (next: PreJoinMediaConfig) => {
+    saveMediaConfig(next);
+    onChangeConfig(next);
+  };
+
+  const updateBackgroundEffect = (nextEffect: BackgroundEffectConfig) => {
+    setUploadError(null);
+    commitConfig({
+      ...config,
+      backgroundEffect: nextEffect,
+    });
+  };
+
+  const handleUploadBackground = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setUploadError("Выберите файл изображения (PNG, JPG, WebP).");
+      return;
+    }
+    try {
+      setUploadError(null);
+      const dataUrl = await readImageFileAsDataUrl(file);
+      setCustomBgPreview(dataUrl);
+      updateBackgroundEffect({
+        mode: "image",
+        blurRadius: config.backgroundEffect.blurRadius,
+        imageUrl: dataUrl,
+        presetId: "custom",
+      });
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : "Не удалось загрузить пользовательский фон.",
+      );
+    }
+  };
+
+  const handleTestSpeaker = async () => {
+    if (speakerTesting) return;
+    setSpeakerTesting(true);
+    setSpeakerError(null);
+    try {
+      await playSpeakerTestTone(config.audioOutputDeviceId || undefined);
+    } catch {
+      setSpeakerError("Не удалось воспроизвести тестовый звук.");
+    } finally {
+      setSpeakerTesting(false);
+    }
+  };
+
+  const handlePickBrowserAudioOutput = async () => {
+    const picked = await pickBrowserAudioOutput();
+    if (!picked) return;
+    setCustomOutputLabel(picked.label);
+    commitConfig({ ...config, audioOutputDeviceId: picked.deviceId });
+    void refreshDevices();
+  };
+
+  const activeEffect = config.backgroundEffect;
+  const combinedWarning = uploadError || effectWarning || null;
+
+  return (
+    <div
+      data-testid="media-effects-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 text-zinc-100 shadow-2xl">
+        {/* Header */}
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zinc-800 bg-zinc-900/95 px-5 py-4 backdrop-blur">
+          <div className="flex items-center gap-2.5">
+            <SlidersHorizontal className="h-4 w-4 text-indigo-400" />
+            <h2 className="text-base font-semibold text-zinc-100">
+              {showLobbyControl ? "Настройки встречи и устройств" : "Эффекты фона и устройства"}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрыть"
+            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition cursor-pointer"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-5">
+          {/* Meeting access & waiting room section (host only) */}
+          {showLobbyControl && onToggleLobby && (
+            <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+              <div className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+                <Shield className="h-4 w-4 text-amber-400" />
+                Безопасность встречи
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-medium text-zinc-100">
+                    Комната ожидания (лобби)
+                  </div>
+                  <div className="text-xs text-zinc-400">
+                    Внешние гости ожидают ручного подтверждения от организатора перед входом
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={lobbyEnabled}
+                  data-testid="toggle-lobby-btn"
+                  disabled={lobbyBusy}
+                  onClick={onToggleLobby}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-50 cursor-pointer ${
+                    lobbyEnabled ? "bg-amber-500 justify-end" : "bg-zinc-700 justify-start"
+                  }`}
+                >
+                  <span className="h-5 w-5 rounded-full bg-white shadow" />
+                </button>
+              </div>
+            </div>
+          )}
+          {/* Background effects section */}
+          <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+                <Sparkles className="h-4 w-4 text-indigo-400" />
+                Фон и размытие
+              </div>
+              {effectBusy && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-indigo-300">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Применяется...
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="modal-bg-mode-none"
+                onClick={() =>
+                  updateBackgroundEffect({
+                    mode: "none",
+                    blurRadius: activeEffect.blurRadius,
+                    imageUrl: null,
+                    presetId: null,
+                  })
+                }
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  activeEffect.mode === "none"
+                    ? "border-indigo-500 bg-indigo-600 text-white"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                Без эффекта
+              </button>
+              <button
+                type="button"
+                data-testid="modal-bg-mode-blur"
+                onClick={() =>
+                  updateBackgroundEffect({
+                    mode: "blur",
+                    blurRadius: 10,
+                    imageUrl: null,
+                    presetId: null,
+                  })
+                }
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  activeEffect.mode === "blur" && activeEffect.blurRadius <= 14
+                    ? "border-indigo-500 bg-indigo-600 text-white"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                Размытие
+              </button>
+              <button
+                type="button"
+                data-testid="modal-bg-mode-blur-strong"
+                onClick={() =>
+                  updateBackgroundEffect({
+                    mode: "blur",
+                    blurRadius: 20,
+                    imageUrl: null,
+                    presetId: null,
+                  })
+                }
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  activeEffect.mode === "blur" && activeEffect.blurRadius > 14
+                    ? "border-indigo-500 bg-indigo-600 text-white"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                Сильное
+              </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  activeEffect.mode === "image" && activeEffect.presetId === "custom"
+                    ? "border-indigo-500 bg-indigo-600 text-white"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                }`}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Своё фото
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                data-testid="modal-bg-upload-input"
+                onChange={handleUploadBackground}
+                className="hidden"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {VIRTUAL_BACKGROUNDS.map((bg) => {
+                const selected =
+                  activeEffect.mode === "image" &&
+                  (activeEffect.presetId === bg.id || activeEffect.imageUrl === bg.url);
+                return (
+                  <button
+                    key={bg.id}
+                    type="button"
+                    data-testid={`modal-bg-preset-${bg.id}`}
+                    onClick={() =>
+                      updateBackgroundEffect({
+                        mode: "image",
+                        blurRadius: activeEffect.blurRadius,
+                        imageUrl: bg.url,
+                        presetId: bg.id,
+                      })
+                    }
+                    className={`group relative overflow-hidden rounded-lg border text-left transition cursor-pointer ${
+                      selected
+                        ? "border-indigo-500 ring-2 ring-indigo-500/40"
+                        : "border-zinc-800 hover:border-zinc-600"
+                    }`}
+                  >
+                    <img
+                      src={bg.url}
+                      alt={bg.label}
+                      className="aspect-video w-full object-cover"
+                    />
+                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent px-2 py-1">
+                      <span className="block truncate text-[11px] font-medium text-zinc-100">
+                        {bg.label}
+                      </span>
+                    </div>
+                    {selected && (
+                      <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600 text-white shadow">
+                        <Check className="h-3 w-3" />
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {customBgPreview && (
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateBackgroundEffect({
+                      mode: "image",
+                      blurRadius: activeEffect.blurRadius,
+                      imageUrl: customBgPreview,
+                      presetId: "custom",
+                    })
+                  }
+                  className={`relative h-10 w-16 overflow-hidden rounded-md border transition cursor-pointer ${
+                    activeEffect.mode === "image" && activeEffect.presetId === "custom"
+                      ? "border-indigo-500 ring-2 ring-indigo-500/40"
+                      : "border-zinc-700"
+                  }`}
+                >
+                  <img
+                    src={customBgPreview}
+                    alt="Пользовательский фон"
+                    className="h-full w-full object-cover"
+                  />
+                </button>
+                <span className="text-xs text-zinc-400">Пользовательский фон</span>
+              </div>
+            )}
+
+            {combinedWarning && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+                <span>{combinedWarning}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Live Microphone Level Meter */}
+          <div
+            data-testid="modal-mic-meter"
+            className="flex items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-950/60 px-4 py-3"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              {micEnabled ? (
+                <Mic
+                  className={`h-4 w-4 shrink-0 ${
+                    audioLevel.isSpeaking ? "text-emerald-400" : "text-zinc-400"
+                  }`}
+                />
+              ) : (
+                <MicOff className="h-4 w-4 shrink-0 text-zinc-500" />
+              )}
+              <span className={`text-xs ${micEnabled ? "text-zinc-300" : "text-zinc-500"}`}>
+                {micEnabled
+                  ? micStreamTrack
+                    ? "Уровень микрофона в реальном времени"
+                    : "Микрофон включён"
+                  : "Микрофон выключен"}
+              </span>
+            </div>
+
+            <div className="flex items-end gap-1 h-6 shrink-0" aria-hidden="true">
+              {audioLevel.bars.map((val, idx) => {
+                const pct = Math.max(14, Math.min(100, Math.round(val * 100)));
+                const active = micEnabled && Boolean(micStreamTrack) && val > 0.08;
+                return (
+                  <span
+                    key={idx}
+                    style={{ height: `${active ? pct : 14}%` }}
+                    className={`w-1.5 rounded-full transition-all duration-75 ${
+                      active
+                        ? val > 0.65
+                          ? "bg-amber-400"
+                          : "bg-emerald-400"
+                        : "bg-zinc-700"
+                    }`}
+                  />
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Device selectors */}
+          <div className="space-y-3.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+            <div className="space-y-1">
+              <label
+                htmlFor="modal-camera-select"
+                className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                Камера
+              </label>
+              <select
+                id="modal-camera-select"
+                data-testid="modal-camera-select"
+                value={config.videoInputDeviceId}
+                onChange={(e) =>
+                  commitConfig({ ...config, videoInputDeviceId: e.target.value })
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">По умолчанию</option>
+                {videoInputs.map((dev, idx) => (
+                  <option key={dev.deviceId || `cam-${idx}`} value={dev.deviceId}>
+                    {dev.label || `Камера ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="modal-mic-select"
+                className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                Микрофон
+              </label>
+              <select
+                id="modal-mic-select"
+                data-testid="modal-mic-select"
+                value={config.audioInputDeviceId}
+                onChange={(e) =>
+                  commitConfig({ ...config, audioInputDeviceId: e.target.value })
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">По умолчанию</option>
+                {audioInputs.map((dev, idx) => (
+                  <option key={dev.deviceId || `mic-${idx}`} value={dev.deviceId}>
+                    {dev.label || `Микрофон ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="modal-speaker-select"
+                className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+              >
+                <Volume2 className="h-3.5 w-3.5" />
+                Динамики
+              </label>
+
+              {audioOutputs.length > 0 ? (
+                <select
+                  id="modal-speaker-select"
+                  data-testid="modal-speaker-select"
+                  value={config.audioOutputDeviceId}
+                  onChange={(e) =>
+                    commitConfig({ ...config, audioOutputDeviceId: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="">Системный выход по умолчанию</option>
+                  {audioOutputs.map((dev, idx) => (
+                    <option key={dev.deviceId || `spk-${idx}`} value={dev.deviceId}>
+                      {dev.label || `Динамики ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              ) : !supportsSelectAudioOutput ? (
+                <p className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
+                  Динамики: системный выход по умолчанию
+                </p>
+              ) : null}
+
+              {supportsSelectAudioOutput && (
+                <button
+                  type="button"
+                  onClick={() => void handlePickBrowserAudioOutput()}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                >
+                  {customOutputLabel ? `Выход (браузер): ${customOutputLabel}` : "Выбрать устройство вывода..."}
+                </button>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <button
+                  type="button"
+                  data-testid="modal-test-speaker"
+                  onClick={() => void handleTestSpeaker()}
+                  disabled={speakerTesting}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-60 transition cursor-pointer"
+                >
+                  <Volume2 className="h-3.5 w-3.5 text-indigo-400" />
+                  {speakerTesting ? "Воспроизведение..." : "Проверить звук"}
+                </button>
+                {speakerError && (
+                  <span className="text-xs text-amber-300">{speakerError}</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-500 transition cursor-pointer"
+            >
+              Готово
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,49 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+infra/livekit/livekit.prod.yaml
+infra/livekit/egress.prod.yaml
+infra/seaweedfs/s3.prod.config.json
+*.pem
+*.key
+
+# Build & Dependencies
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+.next/
+__pycache__/
+*.pyc
+.venv/
+venv/
+target/
+apps/desktop/release/
+apps/mobile/android/
+apps/mobile/ios/
+apps/mobile/.expo/
+
+# Local runtime data
+data/
+recordings/
+tmp-e2e*/
+*.log
+
+# Server override & deploy state
+docker-compose.override.yml
+.deployed-revision
+
+# Native desktop & mobile build outputs
+apps/desktop/release/
+apps/desktop/dist-electron/
+apps/mobile/.expo/
+apps/mobile/android/app/build/
+apps/mobile/android/.gradle/
+apps/mobile/ios/build/

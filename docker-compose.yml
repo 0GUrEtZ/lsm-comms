@@ -1,0 +1,110 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lsm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lsm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lsm_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-lsm_comms}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lsm} -d ${POSTGRES_DB:-lsm_comms}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: lsm-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: lsm-seaweedfs
+    restart: unless-stopped
+    command: >
+      server
+      -dir=/data
+      -ip=seaweedfs
+      -filer
+      -s3
+      -s3.port=8333
+      -s3.config=/etc/seaweedfs/s3.config.json
+    ports:
+      - "127.0.0.1:8333:8333" # S3 API
+      - "127.0.0.1:8888:8888" # Filer Web UI (loopback only)
+      - "127.0.0.1:9333:9333" # Master Web UI (loopback only)
+    volumes:
+      - seaweedfs_data:/data
+      - ./infra/seaweedfs/s3.config.json:/etc/seaweedfs/s3.config.json:ro
+
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:latest
+    container_name: lsm-seaweedfs-init
+    depends_on:
+      - seaweedfs
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          out=$$(echo "s3.bucket.create -name ${S3_BUCKET:-lsm-comms}" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>&1)
+          echo "$$out"
+          echo "$$out" | grep -Eq "created bucket|already exists" && exit 0
+          sleep 2
+        done
+        echo "Failed to initialize SeaweedFS bucket" >&2
+        exit 1
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: lsm-livekit
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml --node-ip ${LIVEKIT_NODE_IP:-127.0.0.1}
+    depends_on:
+      redis:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+    volumes:
+      - ./infra/livekit/livekit.yaml:/etc/livekit.yaml:ro
+
+  livekit-egress:
+    image: livekit/egress:latest
+    container_name: lsm-livekit-egress
+    restart: unless-stopped
+    profiles:
+      - recording
+    depends_on:
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      EGRESS_CONFIG_FILE: /etc/egress.yaml
+    volumes:
+      - ./infra/livekit/egress.yaml:/etc/egress.yaml:ro
+
+volumes:
+  postgres_data:
+  redis_data:
+  seaweedfs_data:

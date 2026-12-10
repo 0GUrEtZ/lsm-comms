@@ -1,0 +1,8 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "!apps/desktop"
+  - "!apps/mobile"
+
+allowBuilds:
+  esbuild: true

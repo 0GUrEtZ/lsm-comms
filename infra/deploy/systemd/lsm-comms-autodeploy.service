@@ -1,0 +1,25 @@
+[Unit]
+Description=LSM.Comms Auto-Deploy Poller (main -> api/web rollout)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=<deploy-user>
+Group=<deploy-user>
+SupplementaryGroups=docker
+WorkingDirectory=/var/lib/lsm-comms-autodeploy
+Environment=HOME=/var/lib/lsm-comms-autodeploy
+Environment=DOCKER_CONFIG=/var/lib/lsm-comms-autodeploy/docker
+ExecStart=/var/lib/lsm-comms-autodeploy/bin/autodeploy.sh --config /var/lib/lsm-comms-autodeploy/config.env
+TimeoutStartSec=20min
+TimeoutStopSec=60
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/lsm-comms /var/lib/lsm-comms-autodeploy
+
+[Install]
+WantedBy=multi-user.target

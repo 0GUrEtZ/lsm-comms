@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+node_modules
+**/node_modules
+**/dist
+tmp
+tmp-*
+.DS_Store
+*.log
+apps/desktop
+apps/mobile

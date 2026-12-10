@@ -1,0 +1,319 @@
+import type {
+  CalendarEventDTO,
+  ChatFolderDTO,
+  ChatMessageDTO,
+  ConversationSummaryDTO,
+  DirectCallDTO,
+  JoinMeetingResponse,
+  MeetingSummary,
+  PublicUser,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function request<T>(
+  baseUrl: string,
+  path: string,
+  options: RequestInit = {},
+  token?: string | null,
+): Promise<T> {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const headers: Record<string, string> = {
+    ...(options.body && !(options.body instanceof FormData)
+      ? { "content-type": "application/json" }
+      : {}),
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  };
+
+  const res = await fetch(`${normalizedBase}${path}`, {
+    ...options,
+    headers: {
+      ...headers,
+      ...(options.headers as Record<string, string> | undefined),
+    },
+  });
+
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new ApiError(
+      typeof data.error === "string" ? data.error : `HTTP ${res.status}`,
+      res.status,
+    );
+  }
+  return data as T;
+}
+
+export function buildAuthAssetUrl(baseUrl: string, assetPath: string, token: string): string {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const full = assetPath.startsWith("http") ? assetPath : `${normalizedBase}${assetPath}`;
+  const sep = full.includes("?") ? "&" : "?";
+  return `${full}${sep}token=${encodeURIComponent(token)}`;
+}
+
+/**
+ * When testing on Android Emulator against a local API (10.0.2.2), LiveKit public URL
+ * from server env may still return ws://localhost:7880; rewrite localhost -> 10.0.2.2
+ * if serverUrl uses 10.0.2.2 so native WebRTC connects cleanly.
+ */
+export function resolveLivekitUrlForDevice(serverUrl: string, rawLivekitUrl: string): string {
+  try {
+    const apiHost = new URL(serverUrl).hostname;
+    const lk = new URL(rawLivekitUrl);
+    if (
+      (lk.hostname === "localhost" || lk.hostname === "127.0.0.1") &&
+      apiHost !== "localhost" &&
+      apiHost !== "127.0.0.1"
+    ) {
+      lk.hostname = apiHost;
+      return lk.toString().replace(/\/$/, "");
+    }
+  } catch {
+    // Keep original URL
+  }
+  return rawLivekitUrl;
+}
+
+export const mobileApi = {
+  getAuthProviders: (baseUrl: string) =>
+    request<{ local: boolean; oidc: boolean }>(baseUrl, "/api/v1/auth/providers"),
+
+  login: (baseUrl: string, body: { email: string; password: string }) =>
+    request<{ token: string; user: PublicUser }>(baseUrl, "/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  register: (baseUrl: string, body: { email: string; password: string; displayName: string }) =>
+    request<{ token: string; user: PublicUser }>(baseUrl, "/api/v1/auth/register", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  me: (baseUrl: string, token: string) =>
+    request<{ user: PublicUser }>(baseUrl, "/api/v1/auth/me", {}, token),
+
+  listUsers: (baseUrl: string, token: string, q?: string) => {
+    const qs = q?.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+    return request<{ users: PublicUser[]; availableTags?: string[] }>(
+      baseUrl,
+      `/api/v1/users${qs}`,
+      {},
+      token,
+    );
+  },
+
+  listConversations: (baseUrl: string, token: string) =>
+    request<{ conversations: ConversationSummaryDTO[] }>(
+      baseUrl,
+      "/api/v1/conversations",
+      {},
+      token,
+    ),
+
+  createDm: (baseUrl: string, token: string, targetUserId: string) =>
+    request<{ conversation: ConversationSummaryDTO }>(
+      baseUrl,
+      "/api/v1/conversations/dm",
+      { method: "POST", body: JSON.stringify({ targetUserId }) },
+      token,
+    ),
+
+  createGroup: (
+    baseUrl: string,
+    token: string,
+    body: { title: string; memberIds: string[] },
+  ) =>
+    request<{ conversation: ConversationSummaryDTO }>(
+      baseUrl,
+      "/api/v1/conversations/groups",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  markConversationRead: (baseUrl: string, token: string, conversationId: string) =>
+    request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/read`,
+      { method: "POST" },
+      token,
+    ),
+
+  listChatFolders: (baseUrl: string, token: string) =>
+    request<{ folders: ChatFolderDTO[]; totalChatsUnread: number }>(
+      baseUrl,
+      "/api/v1/chat-folders",
+      {},
+      token,
+    ),
+
+  listMessages: (baseUrl: string, token: string, conversationId: string, pinnedOnly = false) => {
+    const qs = pinnedOnly ? "?pinnedOnly=true" : "";
+    return request<{ messages: ChatMessageDTO[] }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages${qs}`,
+      {},
+      token,
+    );
+  },
+
+  sendMessage: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    body: { content: string; replyToId?: string },
+  ) =>
+    request<{ message: ChatMessageDTO }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages`,
+      { method: "POST", body: JSON.stringify({ ...body, type: "text" }) },
+      token,
+    ),
+
+  uploadAttachment: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    file: { uri: string; name: string; type: string },
+    caption?: string,
+  ) => {
+    const form = new FormData();
+    form.append("file", file as unknown as Blob);
+    if (caption?.trim()) {
+      form.append("caption", caption.trim());
+    }
+    return request<{ message: ChatMessageDTO }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/attachments`,
+      { method: "POST", body: form },
+      token,
+    );
+  },
+
+  toggleReaction: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    messageId: string,
+    emoji: string,
+  ) =>
+    request<{ messageId: string; reactions: ChatMessageDTO["reactions"] }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages/${messageId}/reactions`,
+      { method: "POST", body: JSON.stringify({ emoji }) },
+      token,
+    ),
+
+  pinMessage: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    messageId: string,
+    pinned: boolean,
+  ) =>
+    request<{ messageId: string; pinnedAt: string | null }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages/${messageId}/pin`,
+      { method: "POST", body: JSON.stringify({ pinned, scope: "all" }) },
+      token,
+    ),
+
+  listMeetings: (baseUrl: string, token: string) =>
+    request<{ meetings: MeetingSummary[] }>(baseUrl, "/api/v1/meetings", {}, token),
+
+  createMeeting: (baseUrl: string, token: string, title: string) =>
+    request<{ meeting: MeetingSummary }>(
+      baseUrl,
+      "/api/v1/meetings",
+      { method: "POST", body: JSON.stringify({ title }) },
+      token,
+    ),
+
+  joinMeeting: (baseUrl: string, token: string, meetingId: string) =>
+    request<JoinMeetingResponse>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/join`,
+      { method: "POST" },
+      token,
+    ),
+
+  endMeeting: (baseUrl: string, token: string, meetingId: string) =>
+    request<{ ok: boolean }>(baseUrl, `/api/v1/meetings/${meetingId}/end`, { method: "POST" }, token),
+
+  listCalendarEvents: (baseUrl: string, token: string, fromIso: string, toIso: string) =>
+    request<{ events: CalendarEventDTO[] }>(
+      baseUrl,
+      `/api/v1/calendar/events?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&includeInstant=true`,
+      {},
+      token,
+    ),
+
+  startDirectCall: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    withVideo: boolean,
+  ) =>
+    request<{ call: DirectCallDTO; session: JoinMeetingResponse }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/call`,
+      { method: "POST", body: JSON.stringify({ withVideo }) },
+      token,
+    ),
+
+  acceptDirectCall: (baseUrl: string, token: string, callId: string) =>
+    request<{ session: JoinMeetingResponse }>(
+      baseUrl,
+      `/api/v1/calls/${callId}/accept`,
+      { method: "POST" },
+      token,
+    ),
+
+  declineDirectCall: (baseUrl: string, token: string, callId: string) =>
+    request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/calls/${callId}/decline`,
+      { method: "POST" },
+      token,
+    ),
+
+  endDirectCall: (baseUrl: string, token: string, callId: string) =>
+    request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/calls/${callId}/end`,
+      { method: "POST" },
+      token,
+    ),
+
+  registerDeviceToken: async (
+    baseUrl: string,
+    token: string,
+    payload: {
+      platform: "android_fcm" | "ios_apns" | "ios_voip";
+      token: string;
+      deviceLabel?: string;
+      appVersion?: string;
+    },
+  ): Promise<boolean> => {
+    try {
+      await request<{ device: unknown }>(
+        baseUrl,
+        "/api/v1/devices/token",
+        { method: "POST", body: JSON.stringify(payload) },
+        token,
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        return false;
+      }
+      throw err;
+    }
+  },
+};

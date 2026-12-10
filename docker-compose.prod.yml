@@ -1,0 +1,161 @@
+# Production / Pilot Docker Compose стек LSM.Comms
+# Адаптирован под ограниченные по RAM серверы (11-16 GiB RAM, в т.ч. без swap).
+# Перед запуском подготовьте:
+#   1. .env (с production секретами, отличными от dev-дефолтов)
+#   2. infra/livekit/livekit.prod.yaml (из livekit.prod.yaml.example)
+#   3. infra/seaweedfs/s3.prod.config.json (с теми же S3_ACCESS_KEY / S3_SECRET_KEY)
+#   4. При включении записи: infra/livekit/egress.prod.yaml
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lsm-prod-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lsm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-lsm_comms}
+    volumes:
+      - lsm_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lsm} -d ${POSTGRES_DB:-lsm_comms}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+
+  redis:
+    image: redis:7-alpine
+    container_name: lsm-prod-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - lsm_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 256m
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: lsm-prod-seaweedfs
+    restart: unless-stopped
+    command: >
+      server
+      -dir=/data
+      -ip=seaweedfs
+      -filer
+      -s3
+      -s3.port=8333
+      -s3.config=/etc/seaweedfs/s3.config.json
+    volumes:
+      - lsm_seaweedfs_data:/data
+      - ./infra/seaweedfs/s3.prod.config.json:/etc/seaweedfs/s3.config.json:ro
+    mem_limit: 768m
+
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:latest
+    container_name: lsm-prod-seaweedfs-init
+    depends_on:
+      - seaweedfs
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+          out=$$(echo "s3.bucket.create -name ${S3_BUCKET:-lsm-comms}" | weed shell -master=seaweedfs:9333 -filer=seaweedfs:8888 2>&1)
+          echo "$$out"
+          echo "$$out" | grep -Eq "created bucket|already exists" && exit 0
+          sleep 2
+        done
+        exit 0
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: lsm-prod-livekit
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:7880:7880" # Проксируется наружу через Caddy (wss://rtc.*)
+      - "7881:7881/tcp"       # WebRTC over TCP fallback
+      - "7882:7882/udp"       # WebRTC UDP mux
+      - "3478:3478/udp"       # STUN / TURN UDP
+    volumes:
+      - ./infra/livekit/livekit.prod.yaml:/etc/livekit.yaml:ro
+    mem_limit: 1024m
+
+  livekit-egress:
+    image: livekit/egress:latest
+    container_name: lsm-prod-egress
+    restart: unless-stopped
+    profiles:
+      - recording
+    depends_on:
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      EGRESS_CONFIG_FILE: /etc/egress.yaml
+    volumes:
+      - ./infra/livekit/egress.prod.yaml:/etc/egress.yaml:ro
+    cpus: 2.5
+    mem_limit: 2560m
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: lsm-prod-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_started
+      livekit:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lsm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-lsm_comms}
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://seaweedfs:8333
+      S3_PUBLIC_ENDPOINT: http://seaweedfs:8333
+      LIVEKIT_HOST: http://livekit:7880
+      APP_REVISION: ${APP_REVISION:-}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 768m
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    container_name: lsm-prod-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LSM_WEB_BIND_PORT:-8080}:80" # Проксируется наружу через Caddy (https://comms.*)
+    mem_limit: 128m
+
+volumes:
+  lsm_postgres_data:
+  lsm_redis_data:
+  lsm_seaweedfs_data:

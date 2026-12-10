@@ -1,0 +1,33 @@
+port: 7880
+
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  use_external_ip: true
+
+redis:
+  address: redis:6379
+
+# Замените на сгенерированные ключи перед запуском (совпадают с LIVEKIT_API_KEY / LIVEKIT_API_SECRET в .env)
+keys:
+  REPLACE_WITH_LIVEKIT_API_KEY: REPLACE_WITH_LIVEKIT_API_SECRET_32CHARS
+
+# Внутренний webhook в контейнер API (egress_ended + room_finished)
+webhook:
+  api_key: REPLACE_WITH_LIVEKIT_API_KEY
+  urls:
+    - http://api:4000/api/v1/webhooks/livekit
+
+# Встроенный TURN-сервер LiveKit (порт 5349/TCP для TLS, если 443 уже занят Caddy/Nginx)
+turn:
+  enabled: true
+  domain: rtc.example.com
+  udp_port: 3478
+  # Раскомментируйте tls_port + cert_file + key_file для TURN over TLS на 5349/TCP:
+  # tls_port: 5349
+  # cert_file: /etc/livekit-certs/fullchain.pem
+  # key_file: /etc/livekit-certs/privkey.pem
+  external_tls: false
+
+logging:
+  level: info

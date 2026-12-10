@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Выбор экрана или окна</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0e1621;
+        color: #f1f5f9;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+      }
+      header {
+        padding: 16px 20px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        background: #17212b;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 16px;
+      }
+      .sub {
+        font-size: 12px;
+        color: #94a3b8;
+        margin-top: 2px;
+      }
+      .tabs {
+        display: flex;
+        gap: 6px;
+      }
+      .tab {
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: #242f3d;
+        color: #cbd5e1;
+        border-radius: 8px;
+        padding: 6px 12px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .tab.active {
+        background: #3390ec;
+        border-color: #3390ec;
+        color: #fff;
+        font-weight: 600;
+      }
+      main {
+        flex: 1;
+        overflow-y: auto;
+        padding: 16px 20px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+        gap: 12px;
+      }
+      .item {
+        border: 2px solid rgba(255, 255, 255, 0.08);
+        background: #17212b;
+        border-radius: 12px;
+        padding: 8px;
+        cursor: pointer;
+        text-align: left;
+        color: #f1f5f9;
+        transition: border-color 0.15s, transform 0.1s;
+      }
+      .item:hover {
+        border-color: rgba(51, 144, 236, 0.6);
+      }
+      .item.selected {
+        border-color: #3390ec;
+        background: #1c2a3a;
+      }
+      .thumb {
+        width: 100%;
+        aspect-ratio: 16 / 10;
+        object-fit: cover;
+        border-radius: 8px;
+        background: #0b111a;
+      }
+      .meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .app-icon {
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+        flex-shrink: 0;
+      }
+      .name {
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      footer {
+        padding: 12px 20px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        background: #17212b;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .audio-toggle {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        color: #cbd5e1;
+        cursor: pointer;
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+      }
+      button.secondary {
+        background: #242f3d;
+        color: #e2e8f0;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 10px;
+        padding: 8px 14px;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #3390ec;
+        color: #fff;
+        border: none;
+        border-radius: 10px;
+        padding: 8px 16px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Демонстрация экрана</h1>
+        <div class="sub">Выберите экран или окно для трансляции во встречу</div>
+      </div>
+      <div class="tabs">
+        <button type="button" class="tab active" data-kind="all">Все</button>
+        <button type="button" class="tab" data-kind="screen">Экраны</button>
+        <button type="button" class="tab" data-kind="window">Окна</button>
+      </div>
+    </header>
+
+    <main>
+      <div id="grid" class="grid"></div>
+    </main>
+
+    <footer>
+      <label class="audio-toggle">
+        <input id="audioCheckbox" type="checkbox" checked />
+        <span>Передавать системный звук</span>
+      </label>
+
+      <div class="actions">
+        <button type="button" id="cancelBtn" class="secondary">Отмена</button>
+        <button type="button" id="shareBtn" class="primary" disabled>Начать показ</button>
+      </div>
+    </footer>
+
+    <script>
+      let allSources = [];
+      let filterKind = "all";
+      let selectedId = null;
+
+      const grid = document.getElementById("grid");
+      const shareBtn = document.getElementById("shareBtn");
+      const cancelBtn = document.getElementById("cancelBtn");
+      const audioCheckbox = document.getElementById("audioCheckbox");
+
+      function render() {
+        const filtered =
+          filterKind === "all" ? allSources : allSources.filter((s) => s.kind === filterKind);
+
+        grid.innerHTML = "";
+        if (filtered.length === 0) {
+          const box = document.createElement("div");
+          box.style.gridColumn = "1 / -1";
+          box.style.background = "#17212b";
+          box.style.border = "1px solid rgba(255,255,255,0.08)";
+          box.style.borderRadius = "14px";
+          box.style.padding = "24px";
+          box.style.textAlign = "center";
+          box.innerHTML =
+            '<div style="font-size:15px;font-weight:600;margin-bottom:8px;">Нет доступных источников экрана</div>' +
+            '<div style="font-size:12px;color:#94a3b8;line-height:1.5;margin-bottom:14px;">' +
+            (window.__pickerError
+              ? `Система ограничила захват экрана (${window.__pickerError}). `
+              : "") +
+            "Разрешите LSM.Comms доступ к записи экрана в Системных настройках и повторите попытку.</div>";
+          if (window.__pickerPlatform === "darwin") {
+            const sysBtn = document.createElement("button");
+            sysBtn.type = "button";
+            sysBtn.className = "primary";
+            sysBtn.textContent = "Открыть настройки macOS";
+            sysBtn.onclick = () => window.lsmScreenPicker.openSystemSettings();
+            box.appendChild(sysBtn);
+          }
+          grid.appendChild(box);
+          return;
+        }
+        for (const src of filtered) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "item" + (src.id === selectedId ? " selected" : "");
+          btn.onclick = () => {
+            selectedId = src.id;
+            shareBtn.disabled = false;
+            render();
+          };
+          btn.ondblclick = () => {
+            selectedId = src.id;
+            void window.lsmScreenPicker.selectSource(selectedId, audioCheckbox.checked);
+          };
+
+          const img = document.createElement("img");
+          img.className = "thumb";
+          img.src = src.thumbnailDataUrl;
+          btn.appendChild(img);
+
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          if (src.appIconDataUrl) {
+            const icon = document.createElement("img");
+            icon.className = "app-icon";
+            icon.src = src.appIconDataUrl;
+            meta.appendChild(icon);
+          }
+          const name = document.createElement("span");
+          name.className = "name";
+          name.textContent = src.name;
+          meta.appendChild(name);
+
+          btn.appendChild(meta);
+          grid.appendChild(btn);
+        }
+      }
+
+      document.querySelectorAll(".tab").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          filterKind = tab.getAttribute("data-kind") || "all";
+          document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+          tab.classList.add("active");
+          render();
+        });
+      });
+
+      shareBtn.addEventListener("click", () => {
+        if (!selectedId) return;
+        void window.lsmScreenPicker.selectSource(selectedId, audioCheckbox.checked);
+      });
+
+      cancelBtn.addEventListener("click", () => {
+        void window.lsmScreenPicker.cancel();
+      });
+
+      async function init() {
+        const data = await window.lsmScreenPicker.getSources();
+        allSources = Array.isArray(data) ? data : data.sources || [];
+        window.__pickerError = Array.isArray(data) ? null : data.permissionError || null;
+        window.__pickerPlatform = Array.isArray(data) ? "" : data.platform || "";
+        if (allSources.length > 0) {
+          selectedId = allSources[0].id;
+          shareBtn.disabled = false;
+        }
+        render();
+      }
+
+      void init();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,2852 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { and, asc, desc, eq, gt, inArray, lt, ne } from "drizzle-orm";
+import { z } from "zod";
+import {
+  calendarAvailabilityQuerySchema,
+  cancelMeetingOccurrenceSchema,
+  createMeetingSchema,
+  exchangeNotifyModeSchema,
+  expandMeetingOccurrences,
+  formatRecurrenceSummary,
+  inviteAgentSchema,
+  joinGuestSchema,
+  moderateMeetingSchema,
+  normalizeTimezone,
+  startRecordingSchema,
+  updateMeetingOccurrenceSchema,
+  updateMeetingRsvpSchema,
+  updateMeetingSchema,
+  type CalendarEventDTO,
+  type ChatMessageDTO,
+  type ExchangeExternalEventDTO,
+  type ExchangeNotifyMode,
+  type JoinMeetingResponse,
+  type LobbyRequestDTO,
+  type LobbyWaitingResponse,
+  type MeetingAccessPolicy,
+  type MeetingAccessUserDTO,
+  type MeetingOccurrenceOverrideDTO,
+  type MeetingParticipantDTO,
+  type MeetingRecurrenceRule,
+  type MeetingSummary,
+  type RecordingDTO,
+  type RecordingMode,
+} from "@lsm/shared";
+import { db } from "../db/index.js";
+import {
+  aiAgents,
+  aiAgentSessions,
+  callSessions,
+  conversationMembers,
+  conversations,
+  exchangeExternalEvents,
+  exchangeMeetingLinks,
+  lobbyRequests,
+  meetingOccurrenceOverrides,
+  meetingParticipants,
+  messages,
+  recordings,
+  users,
+} from "../db/schema.js";
+import { env } from "../env.js";
+import { getSocketServer } from "../realtime/socket.js";
+import {
+  dispatchCallEndedWebhooks,
+  dispatchRecordingReadyWebhooks,
+  enqueueAndDispatchAgentWebhook,
+} from "../services/ai-connector.js";
+import { recordAuditLog } from "../services/audit.js";
+import { getCalendarAvailability } from "../services/availability.js";
+import { checkRecordingQuota } from "../services/quotas.js";
+import {
+  deleteMeetingFromExchangeForAllLinks,
+  pushMeetingToExchangeForUser,
+  pushOccurrenceCancelToExchange,
+  pushOccurrenceUpdateToExchange,
+  resolveAntiSpamUpdateMode,
+} from "../services/exchange-sync.js";
+import {
+  extractBearerToken,
+  signConnectorToken,
+  signGuestToken,
+  verifyAuthToken,
+  type AnyAuthToken,
+  type UserTokenPayload,
+} from "../services/auth.js";
+import {
+  createLivekitParticipantToken,
+  muteAllLivekitAudio,
+  muteLivekitParticipantAudio,
+  removeLivekitParticipant,
+  startMeetingRecording,
+  stopMeetingRecording,
+} from "../services/livekit.js";
+import { headObjectSizeFromS3, streamS3ToFastifyReply } from "../services/s3.js";
+import { requireUser } from "./auth.js";
+
+function generateInviteSlug(): string {
+  const raw = randomBytes(5).toString("hex");
+  return `${raw.slice(0, 3)}-${raw.slice(3, 7)}-${raw.slice(7, 10)}`;
+}
+
+function hashWaitingToken(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+function verifyWaitingTokenHash(raw: string, expectedHash: string): boolean {
+  const actual = Buffer.from(hashWaitingToken(raw), "utf8");
+  const expected = Buffer.from(expectedHash, "utf8");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function sanitizeRecurrence(
+  rule: MeetingRecurrenceRule | null | undefined,
+): MeetingRecurrenceRule | null {
+  if (!rule || rule.frequency === "none") {
+    return null;
+  }
+  const byWeekday =
+    rule.frequency === "weekly" && rule.byWeekday && rule.byWeekday.length > 0
+      ? Array.from(new Set(rule.byWeekday.filter((d) => d >= 1 && d <= 7))).sort((a, b) => a - b)
+      : undefined;
+
+  return {
+    frequency: rule.frequency,
+    interval: Math.max(1, Math.min(52, rule.interval || 1)),
+    ...(byWeekday ? { byWeekday } : {}),
+    endType: rule.endType ?? "never",
+    until: rule.endType === "until" ? (rule.until ?? null) : null,
+    count: rule.endType === "count" ? (rule.count ?? null) : null,
+  };
+}
+
+async function resolveValidEmployeeIds(rawIds: string[] | undefined): Promise<string[]> {
+  if (!rawIds || rawIds.length === 0) return [];
+  const unique = Array.from(new Set(rawIds));
+  const rows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(inArray(users.id, unique), inArray(users.role, ["admin", "employee"])));
+  const validSet = new Set(rows.map((r) => r.id));
+  return unique.filter((id) => validSet.has(id));
+}
+
+function evaluateArtifactAccess(params: {
+  viewer: UserTokenPayload | null | undefined;
+  meeting: typeof callSessions.$inferSelect;
+  policy: MeetingAccessPolicy;
+  selectedUserIds: string[];
+  participantUserIds: Set<string>;
+  conversationMemberIds: Set<string>;
+}): boolean {
+  const { viewer, meeting, policy, selectedUserIds, participantUserIds, conversationMemberIds } =
+    params;
+  if (!viewer) return false;
+  if (viewer.role === "guest") return false;
+  if (viewer.role === "admin") return true;
+  if (meeting.createdById && meeting.createdById === viewer.sub) return true;
+
+  switch (policy) {
+    case "organizer_only":
+      return false;
+    case "all_employees":
+      return true;
+    case "participants":
+      return participantUserIds.has(viewer.sub) || conversationMemberIds.has(viewer.sub);
+    case "selected_users":
+      return selectedUserIds.includes(viewer.sub);
+  }
+}
+
+export async function canUserAccessMeetingArtifact(
+  viewer: UserTokenPayload,
+  meeting: typeof callSessions.$inferSelect,
+  kind: "recording" | "transcript",
+): Promise<boolean> {
+  if (viewer.role === "guest") return false;
+  if (viewer.role === "admin") return true;
+  if (meeting.createdById && meeting.createdById === viewer.sub) return true;
+
+  const policy = kind === "recording" ? meeting.recordingAccess : meeting.transcriptAccess;
+  const selectedUserIds =
+    kind === "recording"
+      ? Array.isArray(meeting.recordingAccessUserIds)
+        ? meeting.recordingAccessUserIds
+        : []
+      : Array.isArray(meeting.transcriptAccessUserIds)
+        ? meeting.transcriptAccessUserIds
+        : [];
+
+  if (policy === "organizer_only") return false;
+  if (policy === "all_employees") return true;
+  if (policy === "selected_users") return selectedUserIds.includes(viewer.sub);
+
+  const [participantRows, memberRows] = await Promise.all([
+    db
+      .select({ userId: meetingParticipants.userId })
+      .from(meetingParticipants)
+      .where(eq(meetingParticipants.callSessionId, meeting.id)),
+    db
+      .select({ userId: conversationMembers.userId })
+      .from(conversationMembers)
+      .where(eq(conversationMembers.conversationId, meeting.conversationId)),
+  ]);
+
+  return evaluateArtifactAccess({
+    viewer,
+    meeting,
+    policy,
+    selectedUserIds,
+    participantUserIds: new Set(participantRows.map((r) => r.userId)),
+    conversationMemberIds: new Set(memberRows.map((r) => r.userId)),
+  });
+}
+
+export async function canAuthAccessMeetingTranscriptByConversation(
+  auth: AnyAuthToken,
+  conversationId: string,
+): Promise<boolean> {
+  if (auth.kind === "connector") return true;
+  if (auth.kind === "guest") return false;
+  if (auth.role === "guest") return false;
+
+  const [meeting] = await db
+    .select()
+    .from(callSessions)
+    .where(and(eq(callSessions.conversationId, conversationId), eq(callSessions.kind, "meeting")))
+    .limit(1);
+
+  if (!meeting) return true;
+  return canUserAccessMeetingArtifact(auth, meeting, "transcript");
+}
+
+function emitMeetingEventToUsers(
+  userIds: Iterable<string>,
+  event: "meeting:updated" | "meeting:deleted",
+  meetingId: string,
+): void {
+  const io = getSocketServer();
+  if (!io) return;
+  const seen = new Set<string>();
+  for (const uid of userIds) {
+    if (!uid || seen.has(uid)) continue;
+    seen.add(uid);
+    io.to(`user:${uid}`).emit(event, { meetingId });
+  }
+}
+
+async function issueGuestJoinSession(
+  meeting: typeof callSessions.$inferSelect,
+  rawDisplayName: string,
+  existingIdentity?: string,
+): Promise<JoinMeetingResponse> {
+  const guestIdentity = existingIdentity || `guest:${randomBytes(6).toString("hex")}`;
+  const trimmed = rawDisplayName.trim();
+  const displayName = trimmed.endsWith(" (Гость)") ? trimmed : `${trimmed} (Гость)`;
+
+  const lkToken = await createLivekitParticipantToken({
+    roomName: meeting.livekitRoomName,
+    identity: guestIdentity,
+    name: displayName,
+    isExternal: true,
+  });
+
+  const guestChatToken = await signGuestToken({
+    identity: guestIdentity,
+    displayName,
+    meetingId: meeting.id,
+    conversationId: meeting.conversationId,
+  });
+
+  const summary = await buildMeetingSummary(meeting, null);
+
+  return {
+    meeting: summary,
+    livekit: {
+      url: env.LIVEKIT_PUBLIC_URL,
+      roomName: meeting.livekitRoomName,
+      token: lkToken,
+    },
+    chatToken: guestChatToken,
+    participant: {
+      identity: guestIdentity,
+      displayName,
+      isExternal: true,
+    },
+  };
+}
+
+async function buildMeetingSummary(
+  row: typeof callSessions.$inferSelect,
+  viewer?: UserTokenPayload | null,
+): Promise<MeetingSummary> {
+  const recAccessIds = Array.isArray(row.recordingAccessUserIds)
+    ? row.recordingAccessUserIds
+    : [];
+  const transAccessIds = Array.isArray(row.transcriptAccessUserIds)
+    ? row.transcriptAccessUserIds
+    : [];
+  const accessLookupIds = Array.from(
+    new Set([
+      ...recAccessIds,
+      ...transAccessIds,
+      ...(row.createdById ? [row.createdById] : []),
+    ]),
+  );
+
+  const [activeRecRows, activeAgentRows, participantRows, memberRows, lookupUsers, exchangeLinks] =
+    await Promise.all([
+      db
+        .select()
+        .from(recordings)
+        .where(
+          and(
+            eq(recordings.callSessionId, row.id),
+            inArray(recordings.status, ["starting", "active"]),
+          ),
+        )
+        .orderBy(desc(recordings.createdAt))
+        .limit(1),
+      db
+        .select({
+          sessionId: aiAgentSessions.id,
+          agentId: aiAgentSessions.agentId,
+          mode: aiAgentSessions.mode,
+          status: aiAgentSessions.status,
+          displayName: aiAgents.displayName,
+        })
+        .from(aiAgentSessions)
+        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+        .where(
+          and(
+            eq(aiAgentSessions.callSessionId, row.id),
+            inArray(aiAgentSessions.status, [
+              "requested",
+              "joining",
+              "listening",
+              "thinking",
+              "speaking",
+              "summarizing",
+            ]),
+          ),
+        )
+        .orderBy(desc(aiAgentSessions.createdAt))
+        .limit(1),
+      db
+        .select({
+          userId: meetingParticipants.userId,
+          role: meetingParticipants.role,
+          rsvpStatus: meetingParticipants.rsvpStatus,
+          displayName: users.displayName,
+          email: users.email,
+          avatarUrl: users.avatarUrl,
+          tags: users.tags,
+        })
+        .from(meetingParticipants)
+        .innerJoin(users, eq(meetingParticipants.userId, users.id))
+        .where(eq(meetingParticipants.callSessionId, row.id))
+        .orderBy(asc(meetingParticipants.addedAt)),
+      db
+        .select({ userId: conversationMembers.userId })
+        .from(conversationMembers)
+        .where(eq(conversationMembers.conversationId, row.conversationId)),
+      accessLookupIds.length > 0
+        ? db
+            .select({
+              id: users.id,
+              displayName: users.displayName,
+              email: users.email,
+            })
+            .from(users)
+            .where(inArray(users.id, accessLookupIds))
+        : Promise.resolve([]),
+      viewer
+        ? db
+            .select({ id: exchangeMeetingLinks.id, syncStatus: exchangeMeetingLinks.syncStatus })
+            .from(exchangeMeetingLinks)
+            .where(
+              and(
+                eq(exchangeMeetingLinks.callSessionId, row.id),
+                eq(exchangeMeetingLinks.userId, viewer.sub),
+              ),
+            )
+            .limit(1)
+        : Promise.resolve([]),
+    ]);
+
+  const activeRec = activeRecRows[0];
+  const activeAgent = activeAgentRows[0];
+  const userById = new Map(lookupUsers.map((u) => [u.id, u]));
+
+  const participants: MeetingParticipantDTO[] = participantRows.map((p) => ({
+    userId: p.userId,
+    displayName: p.displayName,
+    email: p.email,
+    avatarUrl: p.avatarUrl,
+    role: p.role,
+    rsvpStatus: p.rsvpStatus,
+    tags: Array.isArray(p.tags) ? p.tags : [],
+  }));
+
+  const participantUserIds = new Set(participants.map((p) => p.userId));
+  const conversationMemberIds = new Set(memberRows.map((m) => m.userId));
+
+  const recordingAccessUsers: MeetingAccessUserDTO[] = recAccessIds
+    .map((uid) => userById.get(uid))
+    .filter((u): u is { id: string; displayName: string; email: string | null } => Boolean(u))
+    .map((u) => ({ userId: u.id, displayName: u.displayName, email: u.email }));
+
+  const transcriptAccessUsers: MeetingAccessUserDTO[] = transAccessIds
+    .map((uid) => userById.get(uid))
+    .filter((u): u is { id: string; displayName: string; email: string | null } => Boolean(u))
+    .map((u) => ({ userId: u.id, displayName: u.displayName, email: u.email }));
+
+  const organizerFromParticipants = participants.find((p) => p.role === "organizer");
+  const organizerName =
+    organizerFromParticipants?.displayName ??
+    (row.createdById ? (userById.get(row.createdById)?.displayName ?? null) : null);
+
+  const isOrganizer = Boolean(
+    viewer && (viewer.role === "admin" || (row.createdById && row.createdById === viewer.sub)),
+  );
+  const myParticipantRow = viewer ? participants.find((p) => p.userId === viewer.sub) : undefined;
+  const isParticipant = Boolean(
+    viewer &&
+      ((row.createdById && row.createdById === viewer.sub) ||
+        participantUserIds.has(viewer.sub)),
+  );
+
+  const canAccessRecordings = evaluateArtifactAccess({
+    viewer,
+    meeting: row,
+    policy: row.recordingAccess,
+    selectedUserIds: recAccessIds,
+    participantUserIds,
+    conversationMemberIds,
+  });
+
+  const canAccessTranscript = evaluateArtifactAccess({
+    viewer,
+    meeting: row,
+    policy: row.transcriptAccess,
+    selectedUserIds: transAccessIds,
+    participantUserIds,
+    conversationMemberIds,
+  });
+
+  return {
+    id: row.id,
+    conversationId: row.conversationId,
+    title: row.title,
+    description: row.description ?? null,
+    inviteSlug: row.inviteSlug,
+    livekitRoomName: row.livekitRoomName,
+    status: row.status,
+    scheduledAt: row.scheduledAt ? row.scheduledAt.toISOString() : null,
+    durationMinutes: row.durationMinutes,
+    timezone: row.timezone,
+    recurrence: row.recurrence ?? null,
+    allowExternalGuests: row.allowExternalGuests,
+    lobbyEnabled: row.lobbyEnabled,
+    recordingMode: row.recordingMode,
+    recordingAccess: row.recordingAccess,
+    recordingAccessUserIds: recAccessIds,
+    recordingAccessUsers,
+    transcriptAccess: row.transcriptAccess,
+    transcriptAccessUserIds: transAccessIds,
+    transcriptAccessUsers,
+    participants,
+    organizerName,
+    createdById: row.createdById,
+    createdAt: row.createdAt.toISOString(),
+    isOrganizer,
+    isParticipant,
+    myRsvpStatus: myParticipantRow?.rsvpStatus ?? null,
+    canAccessRecordings,
+    canAccessTranscript,
+    exchangeSynced: exchangeLinks[0]?.syncStatus === "synced",
+    activeRecordingId: activeRec?.id ?? null,
+    activeRecordingMode: activeRec?.mode ?? null,
+    activeAgentSession: activeAgent ?? null,
+  };
+}
+
+export async function postSystemMessage(
+  conversationId: string,
+  content: string,
+): Promise<ChatMessageDTO> {
+  const [inserted] = await db
+    .insert(messages)
+    .values({
+      conversationId,
+      senderId: null,
+      senderName: "LSM.Comms",
+      senderRole: "admin",
+      type: "system",
+      content,
+    })
+    .returning();
+
+  const dto: ChatMessageDTO = {
+    id: inserted!.id,
+    conversationId: inserted!.conversationId,
+    senderId: inserted!.senderId,
+    senderName: inserted!.senderName,
+    senderRole: inserted!.senderRole,
+    type: inserted!.type,
+    content: inserted!.content,
+    replyToId: inserted!.replyToId,
+    pinnedAt: inserted!.pinnedAt?.toISOString() ?? null,
+    createdAt: inserted!.createdAt.toISOString(),
+  };
+
+  getSocketServer()?.to(`conversation:${conversationId}`).emit("message:new", dto);
+  return dto;
+}
+
+const uuidParamSchema = z.string().uuid();
+
+function isValidUuid(value: string): boolean {
+  return uuidParamSchema.safeParse(value).success;
+}
+
+async function requireEmployee(
+  request: Parameters<typeof requireUser>[0],
+  reply: FastifyReply,
+): Promise<UserTokenPayload | null> {
+  const auth = await requireUser(request, reply);
+  if (!auth) return null;
+  if (auth.role === "guest") {
+    await reply.code(403).send({ error: "Внешним пользователям этот раздел недоступен" });
+    return null;
+  }
+  return auth;
+}
+
+function isMeetingHostOrAdmin(
+  auth: UserTokenPayload,
+  meeting: { createdById: string | null },
+): boolean {
+  return auth.role === "admin" || (Boolean(meeting.createdById) && meeting.createdById === auth.sub);
+}
+
+export async function registerMeetingRoutes(app: FastifyInstance): Promise<void> {
+  app.get<{ Querystring: { scope?: string; scheduledOnly?: string } }>(
+    "/api/v1/meetings",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+
+      const rows = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.kind, "meeting"))
+        .orderBy(desc(callSessions.createdAt))
+        .limit(200);
+
+      let summaries = await Promise.all(rows.map((r) => buildMeetingSummary(r, auth)));
+
+      const scope = request.query.scope;
+      if (scope === "mine") {
+        summaries = summaries.filter((m) => m.isOrganizer || m.isParticipant);
+      } else if (scope === "organized") {
+        summaries = summaries.filter((m) => m.isOrganizer);
+      }
+      if (request.query.scheduledOnly === "true") {
+        summaries = summaries.filter((m) => m.scheduledAt !== null);
+      }
+
+      return reply.send({ meetings: summaries });
+    },
+  );
+
+  // Календарь встреч (с развертыванием правил повторения на интервал [from, to])
+  app.get<{
+    Querystring: {
+      from?: string;
+      to?: string;
+      scope?: string;
+      includeInstant?: string;
+    };
+  }>("/api/v1/calendar/events", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+
+    const now = new Date();
+    const defaultFrom = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) - 7 * 86_400_000);
+    const defaultTo = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) + 14 * 86_400_000);
+
+    const parsedFrom = request.query.from ? new Date(request.query.from) : defaultFrom;
+    const parsedTo = request.query.to ? new Date(request.query.to) : defaultTo;
+
+    if (!Number.isFinite(parsedFrom.getTime()) || !Number.isFinite(parsedTo.getTime())) {
+      return reply.code(400).send({ error: "Некорректный диапазон дат from/to" });
+    }
+    if (parsedTo.getTime() <= parsedFrom.getTime()) {
+      return reply.code(400).send({ error: "Дата окончания должна быть позже даты начала" });
+    }
+
+    const maxSpanMs = 400 * 86_400_000;
+    const clampedTo =
+      parsedTo.getTime() - parsedFrom.getTime() > maxSpanMs
+        ? new Date(parsedFrom.getTime() + maxSpanMs)
+        : parsedTo;
+
+    const rows = await db
+      .select()
+      .from(callSessions)
+      .where(eq(callSessions.kind, "meeting"))
+      .orderBy(desc(callSessions.createdAt))
+      .limit(300);
+
+    let summaries = await Promise.all(rows.map((r) => buildMeetingSummary(r, auth)));
+
+    const scope = request.query.scope ?? "all";
+    if (scope === "mine") {
+      summaries = summaries.filter((m) => m.isOrganizer || m.isParticipant);
+    } else if (scope === "organized") {
+      summaries = summaries.filter((m) => m.isOrganizer);
+    }
+
+    const includeInstant = request.query.includeInstant !== "false";
+    const meetingIds = summaries.map((m) => m.id);
+    const overrideRows =
+      meetingIds.length > 0
+        ? await db
+            .select()
+            .from(meetingOccurrenceOverrides)
+            .where(inArray(meetingOccurrenceOverrides.callSessionId, meetingIds))
+        : [];
+
+    const overridesByMeeting = new Map<string, MeetingOccurrenceOverrideDTO[]>();
+    for (const row of overrideRows) {
+      const list = overridesByMeeting.get(row.callSessionId) ?? [];
+      list.push({
+        id: row.id,
+        callSessionId: row.callSessionId,
+        originalStartAt: row.originalStartAt.toISOString(),
+        occurrenceIndex: row.occurrenceIndex,
+        isCancelled: row.isCancelled,
+        overrideStartAt: row.overrideStartAt ? row.overrideStartAt.toISOString() : null,
+        overrideDurationMinutes: row.overrideDurationMinutes ?? null,
+        overrideTitle: row.overrideTitle ?? null,
+        overrideDescription: row.overrideDescription ?? null,
+      });
+      overridesByMeeting.set(row.callSessionId, list);
+    }
+
+    const events: CalendarEventDTO[] = [];
+
+    for (const meeting of summaries) {
+      const occurrences = expandMeetingOccurrences({
+        meetingId: meeting.id,
+        scheduledAt: meeting.scheduledAt,
+        createdAt: meeting.createdAt,
+        durationMinutes: meeting.durationMinutes,
+        timezone: meeting.timezone,
+        recurrence: meeting.recurrence,
+        overrides: overridesByMeeting.get(meeting.id),
+        rangeStart: parsedFrom,
+        rangeEnd: clampedTo,
+        includeUnscheduled: includeInstant,
+      });
+
+      for (const occ of occurrences) {
+        events.push({
+          occurrenceId: occ.occurrenceId,
+          meetingId: occ.meetingId,
+          originalStartAt: occ.originalStartAt,
+          startAt: occ.startAt,
+          endAt: occ.endAt,
+          occurrenceIndex: occ.occurrenceIndex,
+          isRecurring: occ.isRecurring,
+          isScheduled: occ.isScheduled,
+          isModifiedOccurrence: occ.isModifiedOccurrence,
+          effectiveTitle: occ.overrideTitle ?? meeting.title,
+          effectiveDescription:
+            occ.overrideDescription !== null ? occ.overrideDescription : meeting.description,
+          effectiveDurationMinutes: occ.overrideDurationMinutes ?? meeting.durationMinutes,
+          meeting,
+        });
+      }
+    }
+
+    events.sort((a, b) => Date.parse(a.startAt) - Date.parse(b.startAt));
+
+    const extRows = await db
+      .select()
+      .from(exchangeExternalEvents)
+      .where(
+        and(
+          eq(exchangeExternalEvents.userId, auth.sub),
+          lt(exchangeExternalEvents.startAt, clampedTo),
+          gt(exchangeExternalEvents.endAt, parsedFrom),
+        ),
+      )
+      .orderBy(asc(exchangeExternalEvents.startAt));
+
+    const externalEvents: ExchangeExternalEventDTO[] = extRows.map((ev) => ({
+      id: ev.id,
+      ewsItemId: ev.ewsItemId,
+      subject: ev.subject,
+      bodyPreview: ev.bodyPreview,
+      location: ev.location,
+      organizerName: ev.organizerName,
+      organizerEmail: ev.organizerEmail,
+      startAt: ev.startAt.toISOString(),
+      endAt: ev.endAt.toISOString(),
+      isAllDay: ev.isAllDay,
+      isRecurring: ev.isRecurring,
+      isCancelled: ev.isCancelled,
+      myResponseType: ev.myResponseType,
+      attendees: Array.isArray(ev.attendees) ? ev.attendees : [],
+    }));
+
+    return reply.send({
+      from: parsedFrom.toISOString(),
+      to: clampedTo.toISOString(),
+      events,
+      externalEvents,
+      meetings: summaries,
+    });
+  });
+
+  // Помощник по планированию (Scheduling Assistant — Free/Busy LSM.Comms + Exchange EWS)
+  app.post("/api/v1/calendar/availability", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+
+    const parsed = calendarAvailabilityQuerySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "Некорректные параметры запроса занятости",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    try {
+      const result = await getCalendarAvailability(auth, parsed.data);
+      return reply.send(result);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Не удалось получить расписание участников",
+      });
+    }
+  });
+
+  app.get<{ Params: { id: string } }>("/api/v1/meetings/:id", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const summary = await buildMeetingSummary(meeting, auth);
+    return reply.send({ meeting: summary });
+  });
+
+  app.post("/api/v1/meetings", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+
+    const parsed = createMeetingSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+    }
+
+    const data = parsed.data;
+    const description = data.description?.trim() ? data.description.trim() : null;
+    const scheduledAt = data.scheduledAt ? new Date(data.scheduledAt) : null;
+    if (scheduledAt && !Number.isFinite(scheduledAt.getTime())) {
+      return reply.code(400).send({ error: "Некорректная дата и время встречи" });
+    }
+
+    const timezone = normalizeTimezone(data.timezone);
+    const recurrence = scheduledAt ? sanitizeRecurrence(data.recurrence) : null;
+    const allowExternalGuests = data.allowExternalGuests;
+    const lobbyEnabled = allowExternalGuests ? data.lobbyEnabled : false;
+
+    const [validParticipantIds, validRecAccessIds, validTransAccessIds] = await Promise.all([
+      resolveValidEmployeeIds(data.participantIds),
+      resolveValidEmployeeIds(data.recordingAccessUserIds),
+      resolveValidEmployeeIds(data.transcriptAccessUserIds),
+    ]);
+
+    const invitedIds = validParticipantIds.filter((uid) => uid !== auth.sub);
+    const recordingAccessUserIds =
+      data.recordingAccess === "selected_users" ? validRecAccessIds : [];
+    const transcriptAccessUserIds =
+      data.transcriptAccess === "selected_users" ? validTransAccessIds : [];
+
+    const [conv] = await db
+      .insert(conversations)
+      .values({
+        type: "meeting",
+        title: data.title,
+        description,
+        isExternalAllowed: allowExternalGuests,
+        createdById: auth.sub,
+      })
+      .returning();
+
+    const memberValues = [
+      { conversationId: conv!.id, userId: auth.sub, role: "owner" as const },
+      ...invitedIds.map((uid) => ({
+        conversationId: conv!.id,
+        userId: uid,
+        role: "member" as const,
+      })),
+    ];
+    await db.insert(conversationMembers).values(memberValues).onConflictDoNothing();
+
+    const inviteSlug = generateInviteSlug();
+    const livekitRoomName = `lsm-${inviteSlug}`;
+
+    const [meeting] = await db
+      .insert(callSessions)
+      .values({
+        conversationId: conv!.id,
+        kind: "meeting",
+        title: data.title,
+        description,
+        inviteSlug,
+        livekitRoomName,
+        status: "active",
+        scheduledAt,
+        durationMinutes: data.durationMinutes,
+        timezone,
+        recurrence,
+        allowExternalGuests,
+        lobbyEnabled,
+        recordingMode: data.recordingMode,
+        recordingAccess: data.recordingAccess,
+        recordingAccessUserIds,
+        transcriptAccess: data.transcriptAccess,
+        transcriptAccessUserIds,
+        createdById: auth.sub,
+      })
+      .returning();
+
+    const participantValues = [
+      {
+        callSessionId: meeting!.id,
+        userId: auth.sub,
+        role: "organizer" as const,
+        rsvpStatus: "accepted" as const,
+      },
+      ...invitedIds.map((uid) => ({
+        callSessionId: meeting!.id,
+        userId: uid,
+        role: "participant" as const,
+        rsvpStatus: "pending" as const,
+      })),
+    ];
+    await db.insert(meetingParticipants).values(participantValues).onConflictDoNothing();
+
+    const scheduleNote = scheduledAt
+      ? ` Запланирована на ${scheduledAt.toLocaleString("ru-RU", {
+          day: "2-digit",
+          month: "2-digit",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          timeZone: timezone,
+        })} (${data.durationMinutes} мин${recurrence ? `, ${formatRecurrenceSummary(recurrence, scheduledAt.toISOString())}` : ""}).`
+      : "";
+
+    await postSystemMessage(
+      conv!.id,
+      `Встреча «${data.title}» создана пользователем ${auth.displayName}.${scheduleNote} Чат сохраняется после завершения звонка.`,
+    );
+
+    emitMeetingEventToUsers([auth.sub, ...invitedIds], "meeting:updated", meeting!.id);
+
+    if (scheduledAt && data.syncToExchange !== false) {
+      await pushMeetingToExchangeForUser(auth.sub, meeting!.id, {
+        force: data.syncToExchange === true,
+      }).catch(() => {});
+    }
+
+    const summary = await buildMeetingSummary(meeting!, auth);
+    return reply.code(201).send({ meeting: summary });
+  });
+
+  // Обновление настроек и расписания встречи (организатор или администратор)
+  app.patch<{ Params: { id: string } }>("/api/v1/meetings/:id", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const parsed = updateMeetingSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+    if (!isMeetingHostOrAdmin(auth, meeting)) {
+      return reply
+        .code(403)
+        .send({ error: "Действие доступно только организатору встречи или администратору" });
+    }
+
+    const data = parsed.data;
+    const updates: Partial<typeof callSessions.$inferInsert> = {};
+    const convUpdates: Partial<typeof conversations.$inferInsert> = {};
+
+    if (data.title !== undefined) {
+      updates.title = data.title;
+      convUpdates.title = data.title;
+    }
+    if (data.description !== undefined) {
+      const cleaned = data.description?.trim() ? data.description.trim() : null;
+      updates.description = cleaned;
+      convUpdates.description = cleaned;
+    }
+    if (data.scheduledAt !== undefined) {
+      if (data.scheduledAt === null) {
+        updates.scheduledAt = null;
+        updates.recurrence = null;
+      } else {
+        const dt = new Date(data.scheduledAt);
+        if (!Number.isFinite(dt.getTime())) {
+          return reply.code(400).send({ error: "Некорректная дата и время встречи" });
+        }
+        updates.scheduledAt = dt;
+      }
+    }
+    if (data.durationMinutes !== undefined) {
+      updates.durationMinutes = data.durationMinutes;
+    }
+    if (data.timezone !== undefined) {
+      updates.timezone = normalizeTimezone(data.timezone);
+    }
+    if (data.recurrence !== undefined) {
+      const effectiveScheduledAt =
+        data.scheduledAt !== undefined ? updates.scheduledAt : meeting.scheduledAt;
+      updates.recurrence = effectiveScheduledAt ? sanitizeRecurrence(data.recurrence) : null;
+    }
+    if (data.allowExternalGuests !== undefined) {
+      updates.allowExternalGuests = data.allowExternalGuests;
+      convUpdates.isExternalAllowed = data.allowExternalGuests;
+      if (!data.allowExternalGuests) {
+        updates.lobbyEnabled = false;
+      }
+    }
+    if (data.lobbyEnabled !== undefined) {
+      const effectiveExternal =
+        data.allowExternalGuests !== undefined
+          ? data.allowExternalGuests
+          : meeting.allowExternalGuests;
+      updates.lobbyEnabled = effectiveExternal ? data.lobbyEnabled : false;
+    }
+    if (data.recordingMode !== undefined) {
+      updates.recordingMode = data.recordingMode;
+    }
+    if (data.recordingAccess !== undefined) {
+      updates.recordingAccess = data.recordingAccess;
+      if (data.recordingAccess !== "selected_users") {
+        updates.recordingAccessUserIds = [];
+      }
+    }
+    if (data.recordingAccessUserIds !== undefined) {
+      const effectiveRecPolicy = data.recordingAccess ?? meeting.recordingAccess;
+      updates.recordingAccessUserIds =
+        effectiveRecPolicy === "selected_users"
+          ? await resolveValidEmployeeIds(data.recordingAccessUserIds)
+          : [];
+    }
+    if (data.transcriptAccess !== undefined) {
+      updates.transcriptAccess = data.transcriptAccess;
+      if (data.transcriptAccess !== "selected_users") {
+        updates.transcriptAccessUserIds = [];
+      }
+    }
+    if (data.transcriptAccessUserIds !== undefined) {
+      const effectiveTransPolicy = data.transcriptAccess ?? meeting.transcriptAccess;
+      updates.transcriptAccessUserIds =
+        effectiveTransPolicy === "selected_users"
+          ? await resolveValidEmployeeIds(data.transcriptAccessUserIds)
+          : [];
+    }
+
+    let updatedMeeting = meeting;
+    if (Object.keys(updates).length > 0) {
+      const [row] = await db
+        .update(callSessions)
+        .set(updates)
+        .where(eq(callSessions.id, meeting.id))
+        .returning();
+      if (row) {
+        updatedMeeting = row;
+      }
+    }
+
+    if (Object.keys(convUpdates).length > 0) {
+      await db
+        .update(conversations)
+        .set(convUpdates)
+        .where(eq(conversations.id, meeting.conversationId));
+    }
+
+    const existingParticipants = await db
+      .select()
+      .from(meetingParticipants)
+      .where(eq(meetingParticipants.callSessionId, meeting.id));
+
+    const affectedUserIds = new Set<string>(existingParticipants.map((p) => p.userId));
+    if (meeting.createdById) affectedUserIds.add(meeting.createdById);
+    affectedUserIds.add(auth.sub);
+
+    let participantsChanged = false;
+    let finalParticipantIds = new Set<string>(existingParticipants.map((p) => p.userId));
+
+    if (data.participantIds !== undefined) {
+      const validIds = await resolveValidEmployeeIds(data.participantIds);
+      const organizerId = meeting.createdById;
+      const desiredNonOrganizers = new Set(validIds.filter((uid) => uid !== organizerId));
+      const existingByUserId = new Map(existingParticipants.map((p) => [p.userId, p]));
+
+      const toRemove = existingParticipants
+        .filter((p) => p.role !== "organizer" && !desiredNonOrganizers.has(p.userId))
+        .map((p) => p.userId);
+
+      if (toRemove.length > 0) {
+        participantsChanged = true;
+        await db
+          .delete(meetingParticipants)
+          .where(
+            and(
+              eq(meetingParticipants.callSessionId, meeting.id),
+              inArray(meetingParticipants.userId, toRemove),
+            ),
+          );
+        await db
+          .delete(conversationMembers)
+          .where(
+            and(
+              eq(conversationMembers.conversationId, meeting.conversationId),
+              inArray(conversationMembers.userId, toRemove),
+            ),
+          );
+        const io = getSocketServer();
+        for (const uid of toRemove) {
+          io?.in(`user:${uid}`).socketsLeave(`conversation:${meeting.conversationId}`);
+          finalParticipantIds.delete(uid);
+        }
+      }
+
+      const toAdd = Array.from(desiredNonOrganizers).filter((uid) => !existingByUserId.has(uid));
+      if (toAdd.length > 0) {
+        participantsChanged = true;
+        await db
+          .insert(meetingParticipants)
+          .values(
+            toAdd.map((uid) => ({
+              callSessionId: meeting.id,
+              userId: uid,
+              role: "participant" as const,
+              rsvpStatus: "pending" as const,
+            })),
+          )
+          .onConflictDoNothing();
+
+        await db
+          .insert(conversationMembers)
+          .values(
+            toAdd.map((uid) => ({
+              conversationId: meeting.conversationId,
+              userId: uid,
+              role: "member" as const,
+            })),
+          )
+          .onConflictDoNothing();
+
+        for (const uid of toAdd) {
+          affectedUserIds.add(uid);
+          finalParticipantIds.add(uid);
+        }
+      }
+    }
+
+    const oldScheduledMs = meeting.scheduledAt ? meeting.scheduledAt.getTime() : null;
+    const newScheduledMs = updatedMeeting.scheduledAt ? updatedMeeting.scheduledAt.getTime() : null;
+    const recurrenceChanged =
+      JSON.stringify(meeting.recurrence ?? null) !==
+      JSON.stringify(updatedMeeting.recurrence ?? null);
+    const scheduleChanged =
+      oldScheduledMs !== newScheduledMs ||
+      meeting.durationMinutes !== updatedMeeting.durationMinutes ||
+      meeting.timezone !== updatedMeeting.timezone ||
+      recurrenceChanged;
+    const contentChanged =
+      meeting.title !== updatedMeeting.title ||
+      (meeting.description ?? null) !== (updatedMeeting.description ?? null);
+
+    // Если серия перестала быть повторяющейся или изменено базовое расписание серии —
+    // очищаем устаревшие точечные переопределения экземпляров.
+    if (
+      !updatedMeeting.recurrence ||
+      recurrenceChanged ||
+      (meeting.recurrence && oldScheduledMs !== newScheduledMs)
+    ) {
+      await db
+        .delete(meetingOccurrenceOverrides)
+        .where(eq(meetingOccurrenceOverrides.callSessionId, meeting.id));
+    }
+
+    if (scheduleChanged) {
+      const tz = normalizeTimezone(updatedMeeting.timezone);
+      const whenLabel = updatedMeeting.scheduledAt
+        ? `${updatedMeeting.scheduledAt.toLocaleString("ru-RU", {
+            day: "2-digit",
+            month: "2-digit",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            timeZone: tz,
+          })} (${updatedMeeting.durationMinutes} мин${
+            updatedMeeting.recurrence
+              ? `, ${formatRecurrenceSummary(
+                  updatedMeeting.recurrence,
+                  updatedMeeting.scheduledAt.toISOString(),
+                )}`
+              : ""
+          })`
+        : "без привязки к дате";
+      await postSystemMessage(
+        meeting.conversationId,
+        `Расписание встречи изменено пользователем ${auth.displayName}: ${whenLabel}.`,
+      );
+    }
+
+    emitMeetingEventToUsers(affectedUserIds, "meeting:updated", meeting.id);
+
+    // Анти-спам политика синхронизации с Exchange:
+    // - только внутренние права/лобби -> пропускаем вызов EWS (0 писем)
+    // - только список участников -> SendToChangedAndSaveCopy (письма только новым/удалённым)
+    // - перенос/изменение темы -> SendToAllAndSaveCopy или SendToNone по выбору организатора
+    let exchangeSync: {
+      synced: boolean;
+      skipped?: boolean;
+      sendMode?: string;
+      error?: string;
+    } = { synced: false, skipped: true };
+
+    const syncUserId = meeting.createdById ?? auth.sub;
+    const [existingExchangeLink] = await db
+      .select({ id: exchangeMeetingLinks.id })
+      .from(exchangeMeetingLinks)
+      .where(
+        and(
+          eq(exchangeMeetingLinks.callSessionId, meeting.id),
+          eq(exchangeMeetingLinks.userId, syncUserId),
+        ),
+      )
+      .limit(1);
+
+    if (existingExchangeLink) {
+      const hasAttendees = Array.from(finalParticipantIds).some((uid) => uid !== syncUserId);
+      const resolvedSendMode = resolveAntiSpamUpdateMode({
+        notifyMode: data.notifyAttendees ?? "auto",
+        scheduleChanged,
+        contentChanged,
+        participantsChanged,
+        hasAttendees,
+      });
+
+      if (resolvedSendMode === "SKIP") {
+        exchangeSync = { synced: true, skipped: true, sendMode: "SKIP" };
+      } else {
+        const res = await pushMeetingToExchangeForUser(syncUserId, meeting.id, {
+          force: true,
+          sendMode: resolvedSendMode,
+        }).catch((err) => ({
+          synced: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        exchangeSync = res;
+      }
+    }
+
+    const summary = await buildMeetingSummary(updatedMeeting, auth);
+    return reply.send({ meeting: summary, exchangeSync });
+  });
+
+  // Перенос или точечное изменение ОДНОГО экземпляра повторяющейся встречи
+  app.patch<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/occurrences",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const parsed = updateMeetingOccurrenceSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply
+          .code(403)
+          .send({ error: "Переносить экземпляры серии может только организатор или администратор" });
+      }
+      if (!meeting.scheduledAt || !meeting.recurrence || meeting.recurrence.frequency === "none") {
+        return reply
+          .code(400)
+          .send({ error: "Встреча не является повторяющейся серией. Используйте общий перенос встречи." });
+      }
+
+      const data = parsed.data;
+      const origDate = new Date(data.originalStartAt);
+      if (!Number.isFinite(origDate.getTime())) {
+        return reply.code(400).send({ error: "Некорректная исходная дата экземпляра" });
+      }
+
+      const newStartDate = data.newStartAt ? new Date(data.newStartAt) : null;
+      if (newStartDate && !Number.isFinite(newStartDate.getTime())) {
+        return reply.code(400).send({ error: "Некорректная новая дата и время встречи" });
+      }
+
+      const [existingOverride] = await db
+        .select()
+        .from(meetingOccurrenceOverrides)
+        .where(
+          and(
+            eq(meetingOccurrenceOverrides.callSessionId, meeting.id),
+            eq(meetingOccurrenceOverrides.originalStartAt, origDate),
+          ),
+        )
+        .limit(1);
+
+      const effectiveStart = newStartDate ?? existingOverride?.overrideStartAt ?? origDate;
+      const effectiveDuration =
+        data.durationMinutes ?? existingOverride?.overrideDurationMinutes ?? meeting.durationMinutes;
+      const effectiveTitle =
+        data.title !== undefined
+          ? data.title
+          : (existingOverride?.overrideTitle ?? null);
+      const effectiveDescription =
+        data.description !== undefined
+          ? data.description?.trim()
+            ? data.description.trim()
+            : null
+          : (existingOverride?.overrideDescription ?? null);
+
+      const overrideRowValues = {
+        callSessionId: meeting.id,
+        originalStartAt: origDate,
+        occurrenceIndex: data.occurrenceIndex,
+        isCancelled: false,
+        overrideStartAt: effectiveStart,
+        overrideDurationMinutes: effectiveDuration,
+        overrideTitle: effectiveTitle,
+        overrideDescription: effectiveDescription,
+        updatedAt: new Date(),
+      };
+
+      const [saved] = existingOverride
+        ? await db
+            .update(meetingOccurrenceOverrides)
+            .set(overrideRowValues)
+            .where(eq(meetingOccurrenceOverrides.id, existingOverride.id))
+            .returning()
+        : await db.insert(meetingOccurrenceOverrides).values(overrideRowValues).returning();
+
+      const effEnd = new Date(effectiveStart.getTime() + Math.max(5, effectiveDuration) * 60_000);
+      const tz = normalizeTimezone(meeting.timezone);
+      const fmt = (d: Date) =>
+        d.toLocaleString("ru-RU", {
+          day: "2-digit",
+          month: "2-digit",
+          year: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          timeZone: tz,
+        });
+
+      const timeMoved =
+        effectiveStart.getTime() !== origDate.getTime() ||
+        effectiveDuration !== meeting.durationMinutes;
+
+      if (timeMoved) {
+        await postSystemMessage(
+          meeting.conversationId,
+          `Одна встреча серии от ${fmt(origDate)} перенесена на ${fmt(effectiveStart)} (${effectiveDuration} мин) пользователем ${auth.displayName}.`,
+        );
+      }
+
+      const participantRows = await db
+        .select({ userId: meetingParticipants.userId })
+        .from(meetingParticipants)
+        .where(eq(meetingParticipants.callSessionId, meeting.id));
+
+      const affectedUserIds = new Set<string>(participantRows.map((p) => p.userId));
+      if (meeting.createdById) affectedUserIds.add(meeting.createdById);
+      affectedUserIds.add(auth.sub);
+
+      const syncUserId = meeting.createdById ?? auth.sub;
+      const hasAttendees = Array.from(affectedUserIds).some((uid) => uid !== syncUserId);
+      const effectiveNotifyMode: ExchangeNotifyMode = hasAttendees ? data.notifyAttendees : "none";
+
+      const exchangeSync = await pushOccurrenceUpdateToExchange(
+        syncUserId,
+        meeting,
+        data.occurrenceIndex,
+        {
+          startIso: effectiveStart.toISOString(),
+          endIso: effEnd.toISOString(),
+          ...(effectiveTitle !== null ? { title: effectiveTitle } : {}),
+          ...(data.description !== undefined ? { description: effectiveDescription } : {}),
+        },
+        effectiveNotifyMode,
+      ).catch((err) => ({
+        synced: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+
+      emitMeetingEventToUsers(affectedUserIds, "meeting:updated", meeting.id);
+
+      const overrideDto: MeetingOccurrenceOverrideDTO = {
+        id: saved!.id,
+        callSessionId: saved!.callSessionId,
+        originalStartAt: saved!.originalStartAt.toISOString(),
+        occurrenceIndex: saved!.occurrenceIndex,
+        isCancelled: saved!.isCancelled,
+        overrideStartAt: saved!.overrideStartAt ? saved!.overrideStartAt.toISOString() : null,
+        overrideDurationMinutes: saved!.overrideDurationMinutes ?? null,
+        overrideTitle: saved!.overrideTitle ?? null,
+        overrideDescription: saved!.overrideDescription ?? null,
+      };
+
+      return reply.send({ ok: true, override: overrideDto, exchangeSync });
+    },
+  );
+
+  // Отмена ОДНОГО экземпляра повторяющейся встречи (остальная серия сохраняется)
+  app.delete<{
+    Params: { id: string };
+    Querystring: { originalStartAt?: string; occurrenceIndex?: string; notifyAttendees?: string };
+  }>("/api/v1/meetings/:id/occurrences", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const rawBody =
+      request.body && typeof request.body === "object"
+        ? (request.body as Record<string, unknown>)
+        : {};
+    const candidate = {
+      originalStartAt: rawBody.originalStartAt ?? request.query.originalStartAt,
+      occurrenceIndex:
+        rawBody.occurrenceIndex !== undefined
+          ? Number(rawBody.occurrenceIndex)
+          : request.query.occurrenceIndex !== undefined
+            ? Number(request.query.occurrenceIndex)
+            : undefined,
+      notifyAttendees: rawBody.notifyAttendees ?? request.query.notifyAttendees ?? "auto",
+    };
+
+    const parsed = cancelMeetingOccurrenceSchema.safeParse(candidate);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+    if (!isMeetingHostOrAdmin(auth, meeting)) {
+      return reply
+        .code(403)
+        .send({ error: "Отменить встречу может только организатор или администратор" });
+    }
+    if (!meeting.scheduledAt || !meeting.recurrence || meeting.recurrence.frequency === "none") {
+      return reply
+        .code(400)
+        .send({ error: "Встреча не является повторяющейся серией." });
+    }
+
+    const data = parsed.data;
+    const origDate = new Date(data.originalStartAt);
+    if (!Number.isFinite(origDate.getTime())) {
+      return reply.code(400).send({ error: "Некорректная исходная дата экземпляра" });
+    }
+
+    const [existingOverride] = await db
+      .select()
+      .from(meetingOccurrenceOverrides)
+      .where(
+        and(
+          eq(meetingOccurrenceOverrides.callSessionId, meeting.id),
+          eq(meetingOccurrenceOverrides.originalStartAt, origDate),
+        ),
+      )
+      .limit(1);
+
+    if (existingOverride) {
+      await db
+        .update(meetingOccurrenceOverrides)
+        .set({
+          occurrenceIndex: data.occurrenceIndex,
+          isCancelled: true,
+          updatedAt: new Date(),
+        })
+        .where(eq(meetingOccurrenceOverrides.id, existingOverride.id));
+    } else {
+      await db.insert(meetingOccurrenceOverrides).values({
+        callSessionId: meeting.id,
+        originalStartAt: origDate,
+        occurrenceIndex: data.occurrenceIndex,
+        isCancelled: true,
+      });
+    }
+
+    const tz = normalizeTimezone(meeting.timezone);
+    await postSystemMessage(
+      meeting.conversationId,
+      `Встреча серии от ${origDate.toLocaleString("ru-RU", {
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        timeZone: tz,
+      })} отменена пользователем ${auth.displayName}.`,
+    );
+
+    const participantRows = await db
+      .select({ userId: meetingParticipants.userId })
+      .from(meetingParticipants)
+      .where(eq(meetingParticipants.callSessionId, meeting.id));
+
+    const notifyIds = new Set<string>(participantRows.map((p) => p.userId));
+    if (meeting.createdById) notifyIds.add(meeting.createdById);
+    notifyIds.add(auth.sub);
+
+    const syncUserId = meeting.createdById ?? auth.sub;
+    const hasAttendees = Array.from(notifyIds).some((uid) => uid !== syncUserId);
+    const effectiveNotifyMode: ExchangeNotifyMode = hasAttendees ? data.notifyAttendees : "none";
+
+    const exchangeSync = await pushOccurrenceCancelToExchange(
+      syncUserId,
+      meeting.id,
+      data.occurrenceIndex,
+      effectiveNotifyMode,
+    ).catch((err) => ({
+      synced: false,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+
+    emitMeetingEventToUsers(notifyIds, "meeting:updated", meeting.id);
+    return reply.send({ ok: true, exchangeSync });
+  });
+
+  // Удаление / отмена встречи или всей серии (организатор или администратор)
+  app.delete<{ Params: { id: string }; Querystring: { notify?: string } }>(
+    "/api/v1/meetings/:id",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply
+          .code(403)
+          .send({ error: "Удалить встречу может только организатор или администратор" });
+      }
+
+      const participantRows = await db
+        .select({ userId: meetingParticipants.userId })
+        .from(meetingParticipants)
+        .where(eq(meetingParticipants.callSessionId, meeting.id));
+
+      const notifyIds = new Set<string>(participantRows.map((p) => p.userId));
+      if (meeting.createdById) notifyIds.add(meeting.createdById);
+      notifyIds.add(auth.sub);
+
+      const parsedNotify = exchangeNotifyModeSchema.safeParse(request.query.notify);
+      const hasAttendees = Array.from(notifyIds).some((uid) => uid !== auth.sub);
+      const notifyMode: ExchangeNotifyMode = hasAttendees
+        ? parsedNotify.success
+          ? parsedNotify.data
+          : "auto"
+        : "none";
+
+      const activeRecs = await db
+        .select({ id: recordings.id, egressId: recordings.egressId })
+        .from(recordings)
+        .where(
+          and(
+            eq(recordings.callSessionId, meeting.id),
+            inArray(recordings.status, ["starting", "active"]),
+          ),
+        );
+      for (const rec of activeRecs) {
+        await stopMeetingRecording(rec.egressId).catch(() => {});
+      }
+
+      const activeAgentRows = await db
+        .select({ session: aiAgentSessions, agent: aiAgents })
+        .from(aiAgentSessions)
+        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+        .where(
+          and(
+            eq(aiAgentSessions.callSessionId, meeting.id),
+            inArray(aiAgentSessions.status, [
+              "requested",
+              "joining",
+              "listening",
+              "thinking",
+              "speaking",
+              "summarizing",
+            ]),
+          ),
+        );
+      for (const row of activeAgentRows) {
+        await removeLivekitParticipant(meeting.livekitRoomName, row.session.livekitIdentity).catch(() => {});
+        await enqueueAndDispatchAgentWebhook({
+          agentId: row.agent.id,
+          callSessionId: null,
+          pathSuffix: "/events",
+          dedupeKey: `agent.session.terminated:${row.session.id}`,
+          payload: {
+            event: "agent.session.terminated",
+            timestamp: new Date().toISOString(),
+            sessionId: row.session.id,
+            meetingId: meeting.id,
+            conversationId: meeting.conversationId,
+            reason: "meeting_ended",
+          },
+        }).catch(() => {});
+      }
+
+      await deleteMeetingFromExchangeForAllLinks(meeting.id, notifyMode);
+      await db.delete(conversations).where(eq(conversations.id, meeting.conversationId));
+
+      void recordAuditLog({
+        actorId: auth.sub,
+        actorName: auth.displayName,
+        actorRole: auth.role,
+        action: "meeting.deleted",
+        targetType: "meeting",
+        targetId: meeting.id,
+        summary: `Удалена встреча «${meeting.title}»`,
+        ipAddress: request.ip,
+      });
+
+      emitMeetingEventToUsers(notifyIds, "meeting:deleted", meeting.id);
+      return reply.send({ ok: true, id: meeting.id });
+    },
+  );
+
+  // Обновление RSVP-статуса участника встречи
+  app.patch<{ Params: { id: string } }>("/api/v1/meetings/:id/rsvp", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const parsed = updateMeetingRsvpSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const [existing] = await db
+      .select()
+      .from(meetingParticipants)
+      .where(
+        and(
+          eq(meetingParticipants.callSessionId, meeting.id),
+          eq(meetingParticipants.userId, auth.sub),
+        ),
+      )
+      .limit(1);
+
+    if (existing) {
+      await db
+        .update(meetingParticipants)
+        .set({ rsvpStatus: parsed.data.status })
+        .where(eq(meetingParticipants.id, existing.id));
+    } else if (meeting.createdById === auth.sub || auth.role === "admin") {
+      await db
+        .insert(meetingParticipants)
+        .values({
+          callSessionId: meeting.id,
+          userId: auth.sub,
+          role: meeting.createdById === auth.sub ? "organizer" : "participant",
+          rsvpStatus: parsed.data.status,
+        })
+        .onConflictDoNothing();
+
+      await db
+        .insert(conversationMembers)
+        .values({
+          conversationId: meeting.conversationId,
+          userId: auth.sub,
+          role: "member",
+        })
+        .onConflictDoNothing();
+    } else {
+      return reply.code(403).send({ error: "Вы не приглашены на эту встречу" });
+    }
+
+    const allParticipants = await db
+      .select({ userId: meetingParticipants.userId })
+      .from(meetingParticipants)
+      .where(eq(meetingParticipants.callSessionId, meeting.id));
+
+    emitMeetingEventToUsers(
+      [...allParticipants.map((p) => p.userId), ...(meeting.createdById ? [meeting.createdById] : [])],
+      "meeting:updated",
+      meeting.id,
+    );
+
+    const summary = await buildMeetingSummary(meeting, auth);
+    return reply.send({ meeting: summary });
+  });
+
+  // Публичная информация о встрече для экрана входа внешнего гостя
+  app.get<{ Params: { slug: string } }>("/api/v1/meetings/slug/:slug", async (request, reply) => {
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.inviteSlug, request.params.slug), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    return reply.send({
+      meeting: {
+        id: meeting.id,
+        title: meeting.title,
+        description: meeting.description ?? null,
+        inviteSlug: meeting.inviteSlug,
+        allowExternalGuests: meeting.allowExternalGuests,
+        lobbyEnabled: meeting.lobbyEnabled,
+        status: meeting.status,
+        scheduledAt: meeting.scheduledAt ? meeting.scheduledAt.toISOString() : null,
+        durationMinutes: meeting.durationMinutes,
+        timezone: meeting.timezone,
+      },
+    });
+  });
+
+  // Вход авторизованного сотрудника во встречу
+  app.post<{ Params: { id: string } }>("/api/v1/meetings/:id/join", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+    if (meeting.status === "ended") {
+      return reply.code(409).send({ error: "Встреча уже завершена" });
+    }
+
+    await db
+      .insert(conversationMembers)
+      .values({
+        conversationId: meeting.conversationId,
+        userId: auth.sub,
+        role: "member",
+      })
+      .onConflictDoNothing();
+
+    const identity = `user:${auth.sub}`;
+    const lkToken = await createLivekitParticipantToken({
+      roomName: meeting.livekitRoomName,
+      identity,
+      name: auth.displayName,
+      isExternal: false,
+    });
+
+    const summary = await buildMeetingSummary(meeting, auth);
+    const chatToken = extractBearerToken(request.headers.authorization)!;
+
+    const response: JoinMeetingResponse = {
+      meeting: summary,
+      livekit: {
+        url: env.LIVEKIT_PUBLIC_URL,
+        roomName: meeting.livekitRoomName,
+        token: lkToken,
+      },
+      chatToken,
+      participant: {
+        identity,
+        displayName: auth.displayName,
+        isExternal: false,
+      },
+    };
+
+    return reply.send(response);
+  });
+
+  // Вход внешнего гостя по ссылке без регистрации
+  app.post<{ Params: { slug: string } }>(
+    "/api/v1/meetings/slug/:slug/join-guest",
+    async (request, reply) => {
+      const parsed = joinGuestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Укажите имя для входа во встречу" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.inviteSlug, request.params.slug), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (meeting.status === "ended") {
+        return reply.code(409).send({ error: "Встреча уже завершена" });
+      }
+
+      if (!meeting.allowExternalGuests) {
+        return reply
+          .code(403)
+          .send({ error: "Подключение внешних участников отключено организатором встречи" });
+      }
+
+      if (!meeting.lobbyEnabled) {
+        const response = await issueGuestJoinSession(meeting, parsed.data.displayName);
+        return reply.send(response);
+      }
+
+      const waitingToken = randomBytes(24).toString("hex");
+      const [reqRow] = await db
+        .insert(lobbyRequests)
+        .values({
+          callSessionId: meeting.id,
+          displayName: parsed.data.displayName,
+          waitingTokenHash: hashWaitingToken(waitingToken),
+          status: "waiting",
+        })
+        .returning();
+
+      const dto: LobbyRequestDTO = {
+        id: reqRow!.id,
+        meetingId: meeting.id,
+        displayName: reqRow!.displayName,
+        status: "waiting",
+        createdAt: reqRow!.createdAt.toISOString(),
+      };
+
+      getSocketServer()
+        ?.to(`meeting-host:${meeting.id}`)
+        .emit("meeting:lobby_request", dto);
+
+      const waitingResponse: LobbyWaitingResponse = {
+        waiting: true,
+        requestId: reqRow!.id,
+        waitingToken,
+        meeting: {
+          id: meeting.id,
+          title: meeting.title,
+          inviteSlug: meeting.inviteSlug,
+          lobbyEnabled: true,
+        },
+      };
+
+      return reply.code(202).send(waitingResponse);
+    },
+  );
+
+  // Список ожидающих в комнате ожидания (Lobby)
+  app.get<{ Params: { id: string } }>("/api/v1/meetings/:id/lobby", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+    if (!isMeetingHostOrAdmin(auth, meeting)) {
+      return reply
+        .code(403)
+        .send({ error: "Управление комнатой ожидания доступно только организатору" });
+    }
+
+    const rows = await db
+      .select()
+      .from(lobbyRequests)
+      .where(and(eq(lobbyRequests.callSessionId, meeting.id), eq(lobbyRequests.status, "waiting")))
+      .orderBy(asc(lobbyRequests.createdAt));
+
+    const requests: LobbyRequestDTO[] = rows.map((r) => ({
+      id: r.id,
+      meetingId: meeting.id,
+      displayName: r.displayName,
+      status: r.status,
+      createdAt: r.createdAt.toISOString(),
+    }));
+
+    return reply.send({ requests });
+  });
+
+  // Допуск гостя из комнаты ожидания
+  app.post<{ Params: { id: string; requestId: string } }>(
+    "/api/v1/meetings/:id/lobby/:requestId/admit",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id) || !isValidUuid(request.params.requestId)) {
+        return reply.code(404).send({ error: "Запрос или встреча не найдены" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply
+          .code(403)
+          .send({ error: "Управление комнатой ожидания доступно только организатору" });
+      }
+
+      const guestIdentity = `guest:${randomBytes(6).toString("hex")}`;
+      const [row] = await db
+        .update(lobbyRequests)
+        .set({
+          status: "admitted",
+          guestIdentity,
+          resolvedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(lobbyRequests.id, request.params.requestId),
+            eq(lobbyRequests.callSessionId, meeting.id),
+            eq(lobbyRequests.status, "waiting"),
+          ),
+        )
+        .returning();
+
+      if (!row) {
+        return reply.code(404).send({ error: "Запрос в комнате ожидания не найден или уже обработан" });
+      }
+
+      const session = await issueGuestJoinSession(meeting, row.displayName, row.guestIdentity ?? guestIdentity);
+
+      const io = getSocketServer();
+      io?.to(`lobby:${row.id}`).emit("lobby:admitted", session);
+      io?.to(`meeting-host:${meeting.id}`)
+        .emit("meeting:lobby_resolved", {
+          meetingId: meeting.id,
+          requestId: row.id,
+          status: "admitted",
+        });
+
+      await postSystemMessage(
+        meeting.conversationId,
+        `${auth.displayName} допустил(а) гостя «${row.displayName}» из комнаты ожидания.`,
+      );
+
+      return reply.send({ ok: true, requestId: row.id });
+    },
+  );
+
+  // Отклонение гостя в комнате ожидания
+  app.post<{ Params: { id: string; requestId: string } }>(
+    "/api/v1/meetings/:id/lobby/:requestId/reject",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id) || !isValidUuid(request.params.requestId)) {
+        return reply.code(404).send({ error: "Запрос или встреча не найдены" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply
+          .code(403)
+          .send({ error: "Управление комнатой ожидания доступно только организатору" });
+      }
+
+      const [row] = await db
+        .update(lobbyRequests)
+        .set({
+          status: "rejected",
+          resolvedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(lobbyRequests.id, request.params.requestId),
+            eq(lobbyRequests.callSessionId, meeting.id),
+            eq(lobbyRequests.status, "waiting"),
+          ),
+        )
+        .returning();
+
+      if (!row) {
+        return reply.code(404).send({ error: "Запрос в комнате ожидания не найден или уже обработан" });
+      }
+
+      const io = getSocketServer();
+      io?.to(`lobby:${row.id}`).emit("lobby:rejected", {
+        requestId: row.id,
+        reason: "Организатор отклонил запрос на вход во встречу",
+      });
+      io?.to(`meeting-host:${meeting.id}`)
+        .emit("meeting:lobby_resolved", {
+          meetingId: meeting.id,
+          requestId: row.id,
+          status: "rejected",
+        });
+
+      return reply.send({ ok: true });
+    },
+  );
+
+  // Проверка статуса запроса гостя в комнате ожидания (fallback polling)
+  app.get<{
+    Params: { slug: string; requestId: string };
+    Querystring: { waitingToken?: string };
+  }>("/api/v1/meetings/slug/:slug/lobby/:requestId/status", async (request, reply) => {
+    const waitingToken = request.query.waitingToken;
+    if (!waitingToken || !isValidUuid(request.params.requestId)) {
+      return reply.code(401).send({ error: "Неверный токен ожидания" });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.inviteSlug, request.params.slug), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(401).send({ error: "Неверный токен ожидания" });
+    }
+
+    const [row] = await db
+      .select()
+      .from(lobbyRequests)
+      .where(
+        and(
+          eq(lobbyRequests.id, request.params.requestId),
+          eq(lobbyRequests.callSessionId, meeting.id),
+        ),
+      )
+      .limit(1);
+
+    if (!row || !verifyWaitingTokenHash(waitingToken, row.waitingTokenHash)) {
+      return reply.code(401).send({ error: "Неверный токен ожидания" });
+    }
+
+    if (row.status === "waiting") {
+      if (!meeting.allowExternalGuests || meeting.status === "ended") {
+        return reply.send({
+          status: "rejected",
+          reason: "Вход внешних гостей в эту встречу закрыт",
+        });
+      }
+      return reply.send({ status: "waiting" });
+    }
+
+    if (row.status === "rejected" || !meeting.allowExternalGuests || meeting.status === "ended") {
+      return reply.send({
+        status: "rejected",
+        reason: "Организатор отклонил запрос или вход во встречу закрыт",
+      });
+    }
+
+    if (row.resolvedAt && Date.now() - row.resolvedAt.getTime() > 10 * 60_000) {
+      return reply.send({
+        status: "rejected",
+        reason: "Срок действия приглашения в комнату ожидания истёк. Запросите вход заново.",
+      });
+    }
+
+    const session = await issueGuestJoinSession(
+      meeting,
+      row.displayName,
+      row.guestIdentity ?? undefined,
+    );
+    return reply.send({ status: "admitted", session });
+  });
+
+  // Список записей встречи (с проверкой политики recordingAccess)
+  app.get<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/recordings",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const allowed = await canUserAccessMeetingArtifact(auth, meeting, "recording");
+      if (!allowed) {
+        return reply.code(403).send({
+          error: "Доступ к записям этой встречи ограничен настройками организатора",
+        });
+      }
+
+      const rows = await db
+        .select()
+        .from(recordings)
+        .where(eq(recordings.callSessionId, meeting.id))
+        .orderBy(desc(recordings.createdAt));
+
+      const list: RecordingDTO[] = rows.map((r) => ({
+        id: r.id,
+        callSessionId: r.callSessionId,
+        mode: r.mode,
+        status: r.status,
+        s3Key: r.s3Key,
+        durationSec: r.durationSec,
+        createdAt: r.createdAt.toISOString(),
+        completedAt: r.completedAt?.toISOString() ?? null,
+        streamUrl: `/api/v1/recordings/${r.id}/stream`,
+      }));
+
+      return reply.send({ recordings: list });
+    },
+  );
+
+  // Список транскрибаций и ИИ-итогов встречи (с проверкой политики transcriptAccess)
+  app.get<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/transcripts",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const allowed = await canUserAccessMeetingArtifact(auth, meeting, "transcript");
+      if (!allowed) {
+        return reply.code(403).send({
+          error: "Доступ к транскрибации этой встречи ограничен настройками организатора",
+        });
+      }
+
+      const rows = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.conversationId, meeting.conversationId),
+            eq(messages.type, "ai_summary"),
+          ),
+        )
+        .orderBy(asc(messages.createdAt));
+
+      const transcripts: ChatMessageDTO[] = rows.map((row) => ({
+        id: row.id,
+        conversationId: row.conversationId,
+        senderId: row.senderId,
+        senderName: row.senderName,
+        senderRole: row.senderRole,
+        type: row.type,
+        content: row.content,
+        replyToId: row.replyToId,
+        pinnedAt: row.pinnedAt?.toISOString() ?? null,
+        createdAt: row.createdAt.toISOString(),
+      }));
+
+      return reply.send({ transcripts });
+    },
+  );
+
+  // Стриминг и скачивание записи встречи (с поддержкой Range-запросов и проверкой recordingAccess)
+  app.get<{
+    Params: { id: string };
+    Querystring: { token?: string; download?: string };
+  }>("/api/v1/recordings/:id/stream", async (request, reply) => {
+    const rawToken =
+      extractBearerToken(request.headers.authorization) ??
+      (typeof request.query.token === "string" ? request.query.token : null);
+
+    if (!rawToken) {
+      return reply.code(401).send({ error: "Unauthorized" });
+    }
+
+    const auth = await verifyAuthToken(rawToken);
+    if (!auth) {
+      return reply.code(401).send({ error: "Invalid token" });
+    }
+    if (auth.kind !== "user" || auth.role === "guest") {
+      return reply.code(403).send({ error: "Доступ к записям разрешен только сотрудникам" });
+    }
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Запись не найдена" });
+    }
+
+    const [rec] = await db
+      .select()
+      .from(recordings)
+      .where(eq(recordings.id, request.params.id))
+      .limit(1);
+
+    if (!rec) {
+      return reply.code(404).send({ error: "Запись не найдена" });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(eq(callSessions.id, rec.callSessionId))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Запись не найдена" });
+    }
+    const allowed = await canUserAccessMeetingArtifact(auth, meeting, "recording");
+    if (!allowed) {
+      return reply.code(403).send({
+        error: "Доступ к записям этой встречи ограничен настройками организатора",
+      });
+    }
+
+    const isAudioOnly = rec.mode === "audio_only" || rec.s3Key.endsWith(".mp3") || rec.s3Key.endsWith(".ogg");
+    const ext = rec.s3Key.endsWith(".ogg") ? "ogg" : isAudioOnly ? "mp3" : "mp4";
+    const fallbackContentType =
+      ext === "ogg" ? "audio/ogg" : ext === "mp3" ? "audio/mpeg" : "video/mp4";
+
+    return streamS3ToFastifyReply({
+      key: rec.s3Key,
+      request,
+      reply,
+      fallbackContentType,
+      fileName: `recording-${rec.id}.${ext}`,
+      download: request.query.download === "1",
+    });
+  });
+
+  // Модерация встречи (выключить микрофон всем / участнику, удалить участника)
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/moderate",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const parsed = moderateMeetingSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply.code(403).send({ error: "Модерация доступна только организатору встречи" });
+      }
+
+      if (parsed.data.action === "mute_all") {
+        const mutedCount = await muteAllLivekitAudio(meeting.livekitRoomName, `user:${auth.sub}`);
+        return reply.send({ ok: true, mutedCount });
+      }
+
+      if (!parsed.data.identity) {
+        return reply.code(400).send({ error: "Не указан identity участника" });
+      }
+
+      if (parsed.data.action === "mute_participant") {
+        await muteLivekitParticipantAudio(meeting.livekitRoomName, parsed.data.identity);
+        return reply.send({ ok: true });
+      }
+
+      await removeLivekitParticipant(meeting.livekitRoomName, parsed.data.identity);
+      return reply.send({ ok: true });
+    },
+  );
+
+  // Запуск серверной записи встречи (LiveKit Egress -> MinIO S3)
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/recording/start",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply.code(403).send({ error: "Запуск записи доступен только организатору" });
+      }
+
+      const [existingActiveRec] = await db
+        .select({ id: recordings.id })
+        .from(recordings)
+        .where(
+          and(
+            eq(recordings.callSessionId, meeting.id),
+            inArray(recordings.status, ["starting", "active"]),
+          ),
+        )
+        .limit(1);
+
+      if (existingActiveRec) {
+        return reply.code(409).send({ error: "Запись этой встречи уже идёт" });
+      }
+
+      const parsedBody = startRecordingSchema.safeParse(request.body ?? {});
+      if (!parsedBody.success) {
+        return reply
+          .code(400)
+          .send({ error: "Некорректный режим записи", details: parsedBody.error.flatten() });
+      }
+
+      const mode: RecordingMode = parsedBody.data.mode ?? meeting.recordingMode ?? "audio_video";
+      const quotaCheck = await checkRecordingQuota({ userId: auth.sub, mode });
+      if (!quotaCheck.ok) {
+        return reply.code(quotaCheck.status).send({ error: quotaCheck.error });
+      }
+
+      const ext = mode === "audio_only" ? "mp3" : "mp4";
+      const s3Key = `recordings/${meeting.id}/${Date.now()}.${ext}`;
+      try {
+        const { egressId } = await startMeetingRecording({
+          roomName: meeting.livekitRoomName,
+          s3Key,
+          mode,
+        });
+
+        const [rec] = await db
+          .insert(recordings)
+          .values({
+            callSessionId: meeting.id,
+            egressId,
+            mode,
+            status: "active",
+            s3Key,
+            startedById: auth.sub,
+          })
+          .returning();
+
+        getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:recording", {
+          meetingId: meeting.id,
+          recordingId: rec!.id,
+          mode,
+          status: "active",
+        });
+
+        const modeLabel = mode === "audio_only" ? "только звук" : "видео + звук";
+        await postSystemMessage(
+          meeting.conversationId,
+          `Запись встречи (${modeLabel}) запущена (${auth.displayName}).`,
+        );
+
+        void recordAuditLog({
+          actorId: auth.sub,
+          actorName: auth.displayName,
+          actorRole: auth.role,
+          action: "meeting.recording_started",
+          targetType: "recording",
+          targetId: rec!.id,
+          summary: `Запущена запись (${modeLabel}) встречи «${meeting.title}»`,
+          metadata: { meetingId: meeting.id, mode, s3Key },
+          ipAddress: request.ip,
+        });
+
+        return reply.code(201).send({ recording: rec });
+      } catch (err) {
+        return reply.code(502).send({
+          error:
+            "Не удалось запустить LiveKit Egress. Убедитесь, что профиль записи запущен (pnpm infra:up:recording).",
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  );
+
+  // Остановка записи
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/recording/stop",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply.code(403).send({ error: "Остановка записи доступна только организатору" });
+      }
+
+      const [activeRec] = await db
+        .select()
+        .from(recordings)
+        .where(
+          and(
+            eq(recordings.callSessionId, meeting.id),
+            inArray(recordings.status, ["starting", "active"]),
+          ),
+        )
+        .orderBy(desc(recordings.createdAt))
+        .limit(1);
+
+      if (!activeRec) {
+        return reply.code(404).send({ error: "Активная запись не найдена" });
+      }
+
+      try {
+        await stopMeetingRecording(activeRec.egressId);
+      } catch {
+        // Egress мог уже остановиться
+      }
+
+      const completedAt = new Date();
+      const durationSec = Math.max(
+        0,
+        Math.round((completedAt.getTime() - activeRec.createdAt.getTime()) / 1000),
+      );
+      const sizeBytes = await headObjectSizeFromS3(activeRec.s3Key);
+
+      const [updatedRec] = await db
+        .update(recordings)
+        .set({
+          status: "completed",
+          completedAt,
+          durationSec,
+          ...(sizeBytes !== null ? { sizeBytes } : {}),
+        })
+        .where(eq(recordings.id, activeRec.id))
+        .returning();
+
+      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:recording", {
+        meetingId: meeting.id,
+        recordingId: null,
+        mode: null,
+        status: "completed",
+      });
+
+      await postSystemMessage(
+        meeting.conversationId,
+        `Запись остановлена (${auth.displayName}). Файл сохранен в S3: ${activeRec.s3Key}`,
+      );
+
+      void recordAuditLog({
+        actorId: auth.sub,
+        actorName: auth.displayName,
+        actorRole: auth.role,
+        action: "meeting.recording_stopped",
+        targetType: "recording",
+        targetId: activeRec.id,
+        summary: `Остановлена запись встречи «${meeting.title}»`,
+        metadata: { meetingId: meeting.id, durationSec, sizeBytes, s3Key: activeRec.s3Key },
+        ipAddress: request.ip,
+      });
+
+      if (updatedRec) {
+        void dispatchRecordingReadyWebhooks(meeting, updatedRec).catch((err) =>
+          app.log.error({ err }, "Failed to dispatch recording.ready webhooks on stop"),
+        );
+      }
+
+      return reply.send({ ok: true });
+    },
+  );
+
+  // Приглашение внешнего ИИ-агента во встречу через AI Agent Connector v1
+  app.post<{ Params: { id: string; agentId: string } }>(
+    "/api/v1/meetings/:id/agents/:agentId/invite",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id) || !isValidUuid(request.params.agentId)) {
+        return reply.code(404).send({ error: "Встреча или агент не найдены" });
+      }
+
+      const parsed = inviteAgentSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Invalid invite options" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Встреча не найдена" });
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply
+          .code(403)
+          .send({ error: "Подключение ИИ-агента доступно только организатору" });
+      }
+
+      const [agent] = await db
+        .select()
+        .from(aiAgents)
+        .where(eq(aiAgents.id, request.params.agentId))
+        .limit(1);
+      if (!agent || !agent.enabled) {
+        return reply.code(404).send({ error: "ИИ-агент не найден или отключен" });
+      }
+
+      const mode = parsed.data.mode ?? agent.defaultMode;
+      const livekitIdentity = `agent:${agent.slug}:${randomBytes(3).toString("hex")}`;
+
+      const [session] = await db
+        .insert(aiAgentSessions)
+        .values({
+          agentId: agent.id,
+          callSessionId: meeting.id,
+          mode,
+          status: "requested",
+          livekitIdentity,
+        })
+        .returning();
+
+      const canPublish = mode === "active_voice" && agent.capabilities.includes("voice_speak");
+
+      const lkToken = await createLivekitParticipantToken({
+        roomName: meeting.livekitRoomName,
+        identity: livekitIdentity,
+        name: agent.displayName,
+        isExternal: false,
+        isAiAgent: true,
+        canSubscribe: agent.capabilities.includes("voice_listen"),
+        canPublish,
+      });
+
+      const connectorToken = await signConnectorToken({
+        sessionId: session!.id,
+        agentId: agent.id,
+        agentName: agent.displayName,
+        conversationId: meeting.conversationId,
+        capabilities: agent.capabilities,
+      });
+
+      const dispatch = await enqueueAndDispatchAgentWebhook({
+        agentId: agent.id,
+        callSessionId: meeting.id,
+        pathSuffix: "/sessions",
+        maxAttempts: 2,
+        payload: {
+          event: "agent.session.requested",
+          timestamp: new Date().toISOString(),
+          sessionId: session!.id,
+          meetingId: meeting.id,
+          conversationId: meeting.conversationId,
+          mode,
+          livekit: {
+            url: env.LIVEKIT_PUBLIC_URL,
+            roomName: meeting.livekitRoomName,
+            token: lkToken,
+            identity: livekitIdentity,
+          },
+          api: {
+            baseUrl: `${env.API_PUBLIC_URL}/api/v1/connector`,
+            bearerToken: connectorToken,
+          },
+        },
+      });
+
+      if (!dispatch.ok) {
+        await db
+          .update(aiAgentSessions)
+          .set({ status: "error", endedAt: new Date() })
+          .where(eq(aiAgentSessions.id, session!.id));
+
+        return reply.code(502).send({
+          error: `Внешний сервис ИИ-агента недоступен (${dispatch.error ?? dispatch.status})`,
+        });
+      }
+
+      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:agent_status", {
+        meetingId: meeting.id,
+        sessionId: session!.id,
+        agentId: agent.id,
+        displayName: agent.displayName,
+        mode,
+        status: "requested",
+      });
+
+      await postSystemMessage(
+        meeting.conversationId,
+        `${auth.displayName} подключил(а) ИИ-агента «${agent.displayName}» (режим: ${mode}).`,
+      );
+
+      void recordAuditLog({
+        actorId: auth.sub,
+        actorName: auth.displayName,
+        actorRole: auth.role,
+        action: "meeting.agent_invited",
+        targetType: "meeting",
+        targetId: meeting.id,
+        summary: `Подключен ИИ-агент «${agent.displayName}» к встрече «${meeting.title}»`,
+        metadata: { agentId: agent.id, sessionId: session!.id, mode },
+        ipAddress: request.ip,
+      });
+
+      return reply.code(201).send({ session });
+    },
+  );
+
+  // Отключение ИИ-агента от встречи
+  app.delete<{ Params: { id: string; sessionId: string } }>(
+    "/api/v1/meetings/:id/agents/:sessionId",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id) || !isValidUuid(request.params.sessionId)) {
+        return reply.code(404).send({ error: "Сессия ИИ-агента не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Встреча не найдена" });
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply
+          .code(403)
+          .send({ error: "Отключение ИИ-агента доступно только организатору" });
+      }
+
+      const [sessionRow] = await db
+        .select({
+          session: aiAgentSessions,
+          agent: aiAgents,
+        })
+        .from(aiAgentSessions)
+        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+        .where(
+          and(
+            eq(aiAgentSessions.id, request.params.sessionId),
+            eq(aiAgentSessions.callSessionId, meeting.id),
+          ),
+        )
+        .limit(1);
+
+      if (!sessionRow) {
+        return reply.code(404).send({ error: "Сессия ИИ-агента не найдена" });
+      }
+
+      await removeLivekitParticipant(meeting.livekitRoomName, sessionRow.session.livekitIdentity);
+
+      await db
+        .update(aiAgentSessions)
+        .set({ status: "disconnected", endedAt: new Date() })
+        .where(eq(aiAgentSessions.id, sessionRow.session.id));
+
+      await enqueueAndDispatchAgentWebhook({
+        agentId: sessionRow.agent.id,
+        callSessionId: meeting.id,
+        pathSuffix: "/events",
+        dedupeKey: `agent.session.terminated:${sessionRow.session.id}`,
+        payload: {
+          event: "agent.session.terminated",
+          timestamp: new Date().toISOString(),
+          sessionId: sessionRow.session.id,
+          meetingId: meeting.id,
+          conversationId: meeting.conversationId,
+          reason: "host_removed",
+        },
+      });
+
+      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:agent_status", {
+        meetingId: meeting.id,
+        sessionId: sessionRow.session.id,
+        agentId: sessionRow.agent.id,
+        displayName: sessionRow.agent.displayName,
+        mode: sessionRow.session.mode,
+        status: "disconnected",
+      });
+
+      await postSystemMessage(
+        meeting.conversationId,
+        `${auth.displayName} отключил(а) ИИ-агента «${sessionRow.agent.displayName}».`,
+      );
+
+      void recordAuditLog({
+        actorId: auth.sub,
+        actorName: auth.displayName,
+        actorRole: auth.role,
+        action: "meeting.agent_removed",
+        targetType: "meeting",
+        targetId: meeting.id,
+        summary: `Отключен ИИ-агент «${sessionRow.agent.displayName}» от встречи «${meeting.title}»`,
+        metadata: { agentId: sessionRow.agent.id, sessionId: sessionRow.session.id },
+        ipAddress: request.ip,
+      });
+
+      return reply.send({ ok: true });
+    },
+  );
+
+  // Завершение встречи организатором / администратором (триггерит post-meeting webhook call.ended)
+  app.post<{ Params: { id: string } }>("/api/v1/meetings/:id/end", async (request, reply) => {
+    const auth = await requireEmployee(request, reply);
+    if (!auth) return;
+    if (!isValidUuid(request.params.id)) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+      .limit(1);
+
+    if (!meeting) {
+      return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+    if (!isMeetingHostOrAdmin(auth, meeting)) {
+      return reply.code(403).send({ error: "Завершить встречу может только организатор или администратор" });
+    }
+
+    const endedAt = new Date();
+    const [updatedMeeting] = await db
+      .update(callSessions)
+      .set({ status: "ended", endedAt })
+      .where(eq(callSessions.id, meeting.id))
+      .returning();
+
+    // Закрываем активные агентские сессии
+    const activeSessions = await db
+      .select({
+        session: aiAgentSessions,
+        agent: aiAgents,
+      })
+      .from(aiAgentSessions)
+      .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+      .where(
+        and(
+          eq(aiAgentSessions.callSessionId, meeting.id),
+          ne(aiAgentSessions.status, "disconnected"),
+        ),
+      );
+
+    for (const row of activeSessions) {
+      try {
+        await removeLivekitParticipant(meeting.livekitRoomName, row.session.livekitIdentity);
+      } catch {
+        // Ignore if already disconnected
+      }
+      await db
+        .update(aiAgentSessions)
+        .set({ status: "disconnected", endedAt })
+        .where(eq(aiAgentSessions.id, row.session.id));
+
+      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:agent_status", {
+        meetingId: meeting.id,
+        sessionId: row.session.id,
+        agentId: row.agent.id,
+        displayName: row.agent.displayName,
+        mode: row.session.mode,
+        status: "disconnected",
+      });
+    }
+
+    // Останавливаем активную запись, если она шла
+    const [activeRec] = await db
+      .select()
+      .from(recordings)
+      .where(
+        and(
+          eq(recordings.callSessionId, meeting.id),
+          inArray(recordings.status, ["starting", "active"]),
+        ),
+      )
+      .limit(1);
+
+    if (activeRec) {
+      try {
+        await stopMeetingRecording(activeRec.egressId);
+      } catch {
+        // Ignore
+      }
+      const durationSec = Math.max(
+        0,
+        Math.round((endedAt.getTime() - activeRec.createdAt.getTime()) / 1000),
+      );
+      const sizeBytes = await headObjectSizeFromS3(activeRec.s3Key);
+      const [completedRec] = await db
+        .update(recordings)
+        .set({
+          status: "completed",
+          completedAt: endedAt,
+          durationSec,
+          ...(sizeBytes !== null ? { sizeBytes } : {}),
+        })
+        .where(eq(recordings.id, activeRec.id))
+        .returning();
+
+      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:recording", {
+        meetingId: meeting.id,
+        recordingId: null,
+        mode: null,
+        status: "completed",
+      });
+
+      if (completedRec) {
+        void dispatchRecordingReadyWebhooks(updatedMeeting ?? meeting, completedRec).catch((err) =>
+          app.log.error({ err }, "Failed to dispatch recording.ready on meeting end"),
+        );
+      }
+    }
+
+    const webhooksDispatched = await dispatchCallEndedWebhooks(
+      updatedMeeting ?? meeting,
+      "host_ended",
+    );
+
+    await postSystemMessage(
+      meeting.conversationId,
+      `Встреча завершена (${auth.displayName}).`,
+    );
+
+    void recordAuditLog({
+      actorId: auth.sub,
+      actorName: auth.displayName,
+      actorRole: auth.role,
+      action: "meeting.ended",
+      targetType: "meeting",
+      targetId: meeting.id,
+      summary: `Завершена встреча «${meeting.title}»`,
+      metadata: { webhooksDispatched },
+      ipAddress: request.ip,
+    });
+
+    return reply.send({
+      ok: true,
+      status: "ended",
+      endedAt: endedAt.toISOString(),
+      webhooksDispatched,
+    });
+  });
+}

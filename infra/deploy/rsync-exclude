@@ -1,0 +1,22 @@
+# Server-only secrets, configs, overrides, and deploy marker
+/.env
+/.env.local
+/.env.production
+/docker-compose.override.yml
+/.deployed-revision
+/infra/livekit/livekit.prod.yaml
+/infra/livekit/egress.prod.yaml
+/infra/seaweedfs/s3.prod.config.json
+
+# VCS, local artifacts, and non-server native clients
+/.git/
+/node_modules/
+**/node_modules/
+/apps/desktop/
+/apps/mobile/
+/tmp/
+/tmp-e2e*/
+/data/
+/recordings/
+.DS_Store
+*.log

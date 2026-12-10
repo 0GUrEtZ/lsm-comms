@@ -1,0 +1,51 @@
+appId: dev.countryclub.lsmcomms.desktop
+productName: LSM.Comms
+copyright: Copyright © 2026 LSM.Comms
+directories:
+  buildResources: build
+  output: release
+files:
+  - dist-electron/**/*
+  - build/tray*.png
+  - build/icon.png
+  - package.json
+asar: true
+protocols:
+  - name: LSM.Comms URL
+    schemes:
+      - lsmcomms
+mac:
+  category: public.app-category.social-networking
+  icon: build/icon.icns
+  identity: null
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+  extendInfo:
+    NSCameraUsageDescription: LSM.Comms использует камеру для видеоконференций и звонков.
+    NSMicrophoneUsageDescription: LSM.Comms использует микрофон для аудиосвязи во встречах и голосовых сообщений.
+    NSScreenCaptureUsageDescription: LSM.Comms требует доступ к экрану для демонстрации экрана во время встреч.
+dmg:
+  artifactName: LSM.Comms-${version}-${arch}.${ext}
+win:
+  icon: build/icon.ico
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  artifactName: LSM.Comms-Setup-${version}.${ext}
+portable:
+  artifactName: LSM.Comms-Portable-${version}.${ext}
