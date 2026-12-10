@@ -40,7 +40,8 @@
     "test:e2e:mobile-call": "node scripts/e2e-mobile-call-resilience.mjs",
     "test:e2e:minimized-call": "node scripts/e2e-minimized-call-pip.mjs",
     "test:e2e:admin": "node scripts/e2e-admin-webhooks.mjs",
-    "test:e2e:ai-agent": "node scripts/e2e-plushkin-agent.mjs"
+    "test:e2e:ai-agent": "node scripts/e2e-plushkin-agent.mjs",
+    "test:e2e:noise-suppression": "node scripts/e2e-noise-suppression.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.65.2",
