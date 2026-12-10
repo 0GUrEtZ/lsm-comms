@@ -16,6 +16,7 @@ import {
   normalizeTimezone,
   roomFloorUpdateSchema,
   startRecordingSchema,
+  submitTranscriptAudioChunkSchema,
   submitTranscriptUtteranceSchema,
   switchAgentModeSchema,
   updateMeetingOccurrenceSchema,
@@ -37,6 +38,7 @@ import {
   type MeetingSummary,
   type RecordingDTO,
   type RecordingMode,
+  type TranscriptSource,
   type TranscriptUtteranceDTO,
 } from "@lsm/shared";
 import { db } from "../db/index.js";
@@ -61,6 +63,7 @@ import {
 import { env } from "../env.js";
 import { getSocketServer } from "../realtime/socket.js";
 import { cancelAllRingingInvitesForCall } from "./calls.js";
+import { resolvePlushkinControl } from "./ai-config.js";
 import {
   getLatestMeetingHeartbeat,
   getPublicAiConfig,
@@ -97,6 +100,7 @@ import {
   startMeetingRecording,
   stopMeetingRecording,
 } from "../services/livekit.js";
+import { resolveSpeakerTierForMeeting } from "../services/meeting-security.js";
 import { headObjectSizeFromS3, streamS3ToFastifyReply } from "../services/s3.js";
 import { requireUser } from "./auth.js";
 
@@ -290,7 +294,7 @@ export async function canAuthAccessMeetingTranscriptByConversation(
   return canUserAccessMeetingArtifact(auth, meeting, "transcript");
 }
 
-function emitMeetingEventToUsers(
+export function emitMeetingEventToUsers(
   userIds: Iterable<string>,
   event: "meeting:updated" | "meeting:deleted",
   meetingId: string,
@@ -305,7 +309,7 @@ function emitMeetingEventToUsers(
   }
 }
 
-async function issueGuestJoinSession(
+export async function issueGuestJoinSession(
   meeting: typeof callSessions.$inferSelect,
   rawDisplayName: string,
   existingIdentity?: string,
@@ -1303,6 +1307,19 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     }
 
     emitMeetingEventToUsers(affectedUserIds, "meeting:updated", meeting.id);
+    if (
+      meeting.title !== updatedMeeting.title ||
+      meeting.lobbyEnabled !== updatedMeeting.lobbyEnabled ||
+      meeting.allowExternalGuests !== updatedMeeting.allowExternalGuests
+    ) {
+      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:room_updated", {
+        meetingId: meeting.id,
+        title: updatedMeeting.title,
+        lobbyEnabled: updatedMeeting.lobbyEnabled,
+        allowExternalGuests: updatedMeeting.allowExternalGuests,
+        status: updatedMeeting.status,
+      });
+    }
 
     // Анти-спам политика синхронизации с Exchange:
     // - только внутренние права/лобби -> пропускаем вызов EWS (0 писем)
@@ -3074,9 +3091,116 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     });
   });
 
-  // --- Phase 4: Клиентская локализованная транскрибация, Floor Control и управление «Плюшкиным» ---
+  // --- Phase 4: Клиентский VAD → Серверный STT, Floor Control и управление «Плюшкиным» ---
 
-  // Приём локально распознанной реплики от участника встречи (employee или guest)
+  async function persistAndDispatchTranscriptUtterance(params: {
+    auth: Extract<AnyAuthToken, { kind: "user" | "guest" }>;
+    meeting: typeof callSessions.$inferSelect;
+    text: string;
+    source: TranscriptSource;
+    language: string;
+    isFinal: boolean;
+    confidence: number | null;
+    startedAt: Date;
+    endedAt: Date;
+    forceDirect?: boolean;
+  }): Promise<TranscriptUtteranceDTO> {
+    const { auth, meeting } = params;
+    const aiCfg = await getPublicAiConfig();
+    const wakeMatch = detectWakeWord(params.text, aiCfg.wakeWords);
+    const wakeWordDetected = Boolean(params.forceDirect || wakeMatch.matched);
+    const wakeCommand = wakeMatch.matched
+      ? wakeMatch.command
+      : params.forceDirect
+        ? params.text.trim()
+        : null;
+
+    const speakerIdentity = auth.kind === "user" ? `user:${auth.sub}` : auth.sub;
+    const speakerTier = await resolveSpeakerTierForMeeting(auth, meeting);
+
+    const [inserted] = await db
+      .insert(meetingTranscriptSegments)
+      .values({
+        callSessionId: meeting.id,
+        speakerUserId: auth.kind === "user" ? auth.sub : null,
+        speakerIdentity,
+        speakerName: auth.displayName,
+        text: params.text,
+        source: params.source,
+        language: params.language,
+        isFinal: params.isFinal,
+        confidence:
+          typeof params.confidence === "number" ? Math.round(params.confidence * 10000) : null,
+        wakeWordDetected,
+        wakeCommand,
+        startedAt: params.startedAt,
+        endedAt: params.endedAt,
+      })
+      .returning();
+
+    const dto: TranscriptUtteranceDTO = {
+      id: inserted!.id,
+      meetingId: meeting.id,
+      conversationId: meeting.conversationId,
+      speakerId: inserted!.speakerUserId,
+      speakerIdentity: inserted!.speakerIdentity,
+      speakerName: inserted!.speakerName,
+      speakerTier,
+      text: inserted!.text,
+      isFinal: inserted!.isFinal,
+      source: inserted!.source,
+      language: inserted!.language,
+      confidence: inserted!.confidence !== null ? inserted!.confidence / 10000 : null,
+      wakeWordDetected: inserted!.wakeWordDetected,
+      wakeCommand: inserted!.wakeCommand,
+      startedAt: inserted!.startedAt.toISOString(),
+      endedAt: inserted!.endedAt.toISOString(),
+      createdAt: inserted!.createdAt.toISOString(),
+    };
+
+    // Транслируем живой сегмент участникам комнаты
+    getSocketServer()
+      ?.to(`conversation:${meeting.conversationId}`)
+      .emit("meeting:transcript_segment", dto);
+
+    // Доставка текста активному ИИ-агенту
+    const activeSessions = await db
+      .select({
+        session: aiAgentSessions,
+        agent: aiAgents,
+      })
+      .from(aiAgentSessions)
+      .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+      .where(
+        and(
+          eq(aiAgentSessions.callSessionId, meeting.id),
+          ne(aiAgentSessions.status, "disconnected"),
+          ne(aiAgentSessions.status, "error"),
+        ),
+      );
+
+    for (const row of activeSessions) {
+      void sendAgentWebhook({
+        webhookUrl: row.agent.webhookUrl,
+        webhookSecret: row.agent.webhookSecret,
+        pathSuffix: "/events",
+        payload: {
+          event: "transcript.utterance",
+          timestamp: new Date().toISOString(),
+          sessionId: row.session.id,
+          meetingId: meeting.id,
+          conversationId: meeting.conversationId,
+          priority: wakeWordDetected ? "direct" : "normal",
+          speakerTier,
+          utterance: dto,
+        },
+      }).catch(() => {});
+    }
+
+    return dto;
+  }
+
+  // Приём распознанной или ручной реплики от участника встречи (employee или guest)
   app.post<{ Params: { id: string } }>(
     "/api/v1/meetings/:id/transcript/utterances",
     async (request, reply) => {
@@ -3114,99 +3238,139 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         }
       }
 
-      const aiCfg = await getPublicAiConfig();
-      const wakeMatch = detectWakeWord(parsed.data.text, aiCfg.wakeWords);
-      const wakeWordDetected = Boolean(parsed.data.forceDirect || wakeMatch.matched);
-      const wakeCommand = wakeMatch.matched
-        ? wakeMatch.command
-        : parsed.data.forceDirect
-          ? parsed.data.text.trim()
-          : null;
-
-      const startedAt = parsed.data.startedAt ? new Date(parsed.data.startedAt) : new Date();
-      const endedAt = parsed.data.endedAt ? new Date(parsed.data.endedAt) : new Date();
-      const speakerIdentity = auth.kind === "user" ? `user:${auth.sub}` : auth.sub;
-
-      const [inserted] = await db
-        .insert(meetingTranscriptSegments)
-        .values({
-          callSessionId: meeting.id,
-          speakerUserId: auth.kind === "user" ? auth.sub : null,
-          speakerIdentity,
-          speakerName: auth.displayName,
-          text: parsed.data.text,
-          source: parsed.data.source,
-          language: parsed.data.language,
-          isFinal: parsed.data.isFinal,
-          confidence:
-            typeof parsed.data.confidence === "number"
-              ? Math.round(parsed.data.confidence * 10000)
-              : null,
-          wakeWordDetected,
-          wakeCommand,
-          startedAt,
-          endedAt,
-        })
-        .returning();
-
-      const dto: TranscriptUtteranceDTO = {
-        id: inserted!.id,
-        meetingId: meeting.id,
-        conversationId: meeting.conversationId,
-        speakerId: inserted!.speakerUserId,
-        speakerIdentity: inserted!.speakerIdentity,
-        speakerName: inserted!.speakerName,
-        text: inserted!.text,
-        isFinal: inserted!.isFinal,
-        source: inserted!.source,
-        language: inserted!.language,
-        confidence: inserted!.confidence !== null ? inserted!.confidence / 10000 : null,
-        wakeWordDetected: inserted!.wakeWordDetected,
-        wakeCommand: inserted!.wakeCommand,
-        startedAt: inserted!.startedAt.toISOString(),
-        endedAt: inserted!.endedAt.toISOString(),
-        createdAt: inserted!.createdAt.toISOString(),
-      };
-
-      // Транслируем живой сегмент участникам комнаты
-      getSocketServer()
-        ?.to(`conversation:${meeting.conversationId}`)
-        .emit("meeting:transcript_segment", dto);
-
-      // Лёгкая прямая доставка текста активному ИИ-агенту (без тяжелого аудио на бэке)
-      const activeSessions = await db
-        .select({
-          session: aiAgentSessions,
-          agent: aiAgents,
-        })
-        .from(aiAgentSessions)
-        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
-        .where(
-          and(
-            eq(aiAgentSessions.callSessionId, meeting.id),
-            ne(aiAgentSessions.status, "disconnected"),
-            ne(aiAgentSessions.status, "error"),
-          ),
-        );
-
-      for (const row of activeSessions) {
-        void sendAgentWebhook({
-          webhookUrl: row.agent.webhookUrl,
-          webhookSecret: row.agent.webhookSecret,
-          pathSuffix: "/events",
-          payload: {
-            event: "transcript.utterance",
-            timestamp: new Date().toISOString(),
-            sessionId: row.session.id,
-            meetingId: meeting.id,
-            conversationId: meeting.conversationId,
-            priority: wakeWordDetected ? "direct" : "normal",
-            utterance: dto,
-          },
-        }).catch(() => {});
-      }
+      const dto = await persistAndDispatchTranscriptUtterance({
+        auth,
+        meeting,
+        text: parsed.data.text,
+        source: parsed.data.source,
+        language: parsed.data.language,
+        isFinal: parsed.data.isFinal,
+        confidence: parsed.data.confidence ?? null,
+        startedAt: parsed.data.startedAt ? new Date(parsed.data.startedAt) : new Date(),
+        endedAt: parsed.data.endedAt ? new Date(parsed.data.endedAt) : new Date(),
+        forceDirect: parsed.data.forceDirect,
+      });
 
       return reply.code(201).send({ utterance: dto });
+    },
+  );
+
+  // Приём короткого VAD-аудиофрагмента от клиента (Web/Desktop/Mobile) → Серверный STT (GigaAM ONNX / Whisper API)
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/transcript/audio-chunk",
+    { bodyLimit: 4 * 1024 * 1024 },
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth || (auth.kind !== "user" && auth.kind !== "guest")) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const parsed = submitTranscriptAudioChunkSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.id))
+        .limit(1);
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      if (auth.kind === "guest") {
+        if (auth.meetingId !== meeting.id) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
+      } else {
+        const canAccess = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
+        if (!canAccess) {
+          return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+        }
+      }
+
+      const ctrl = await resolvePlushkinControl();
+      if (!ctrl) {
+        return reply.code(502).send({
+          error: "Сервис серверного STT («Плюшкин») не зарегистрирован",
+        });
+      }
+
+      let sttRes: {
+        ok?: boolean;
+        text?: string | null;
+        engine?: string;
+        model?: string;
+        latencyMs?: number;
+        confidence?: number | null;
+        error?: string;
+      };
+      try {
+        const resp = await fetch(`${ctrl.baseUrl}/stt/transcribe`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-lsm-agent-secret": ctrl.secret,
+          },
+          body: JSON.stringify({
+            audioBase64: parsed.data.audioBase64,
+            mimeType: parsed.data.mimeType,
+            language: parsed.data.language,
+          }),
+          signal: AbortSignal.timeout(65_000),
+        });
+        sttRes = (await resp.json().catch(() => ({}))) as typeof sttRes;
+        if (!resp.ok || sttRes.ok === false) {
+          return reply.code(502).send({
+            error: sttRes.error || `Серверный STT вернул HTTP ${resp.status}`,
+            engine: sttRes.engine ?? "unknown",
+            latencyMs: sttRes.latencyMs ?? 0,
+          });
+        }
+      } catch (err) {
+        return reply.code(502).send({
+          error:
+            err instanceof Error
+              ? err.message
+              : "Не удалось связаться с серверным обработчиком STT",
+        });
+      }
+
+      const text = (sttRes.text ?? "").trim();
+      if (text.length < 2) {
+        return reply.code(200).send({
+          utterance: null,
+          ignored: true,
+          engine: sttRes.engine ?? "server_stt",
+          model: sttRes.model ?? "",
+          latencyMs: sttRes.latencyMs ?? 0,
+        });
+      }
+
+      const dto = await persistAndDispatchTranscriptUtterance({
+        auth,
+        meeting,
+        text,
+        source: parsed.data.source,
+        language: parsed.data.language,
+        isFinal: true,
+        confidence: sttRes.confidence ?? 0.94,
+        startedAt: parsed.data.startedAt ? new Date(parsed.data.startedAt) : new Date(),
+        endedAt: parsed.data.endedAt ? new Date(parsed.data.endedAt) : new Date(),
+        forceDirect: parsed.data.forceDirect,
+      });
+
+      return reply.code(201).send({
+        utterance: dto,
+        engine: sttRes.engine ?? "server_stt",
+        model: sttRes.model ?? "",
+        latencyMs: sttRes.latencyMs ?? 0,
+      });
     },
   );
 

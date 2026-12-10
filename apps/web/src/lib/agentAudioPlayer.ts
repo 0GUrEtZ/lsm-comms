@@ -1,10 +1,15 @@
-import type { AgentSpeechEventDTO } from "@lsm/shared";
+import {
+  computeTextSimilarity,
+  sanitizeTextForSpeech,
+  type AgentSpeechEventDTO,
+} from "@lsm/shared";
 
 /**
  * Plays Plushkin's spoken replies locally:
- * - Server-synthesized local TTS audio (Piper / Kokoro / System OS WAV/MP3 base64)
- * - Automatic fallback to browser SpeechSynthesis (ru-RU)
- * Supports instant stop on barge-in (when a colleague starts speaking).
+ * - Server-synthesized neural/local TTS audio (Edge Neural / Piper ONNX / OpenAI-compatible / OS TTS)
+ * - Automatic sanitized fallback to browser SpeechSynthesis (ru-RU)
+ * Supports instant stop on barge-in, watchdog protection against stuck browser SpeechSynthesis,
+ * and smart echo detection so wake-word barge-in is never discarded.
  */
 export class AgentAudioPlayer {
   private muted = false;
@@ -12,7 +17,10 @@ export class AgentAudioPlayer {
   private playSeq = 0;
   private currentAudio: HTMLAudioElement | null = null;
   private currentBlobUrl: string | null = null;
+  private watchdogTimer: number | null = null;
   private isPlaying = false;
+  private lastSpokenText = "";
+  private lastEndedAt = 0;
   private onSpeakingChange?: (speaking: boolean, speechId: string | null) => void;
 
   constructor(onSpeakingChange?: (speaking: boolean, speechId: string | null) => void) {
@@ -36,8 +44,24 @@ export class AgentAudioPlayer {
     return this.isPlaying;
   }
 
+  public isLikelyOwnEcho(transcript: string): boolean {
+    if (!this.lastSpokenText) return false;
+    if (!this.isPlaying && Date.now() - this.lastEndedAt > 2_500) {
+      return false;
+    }
+    return computeTextSimilarity(this.lastSpokenText, transcript) >= 0.55;
+  }
+
+  private clearWatchdog(): void {
+    if (this.watchdogTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
   public stop(): void {
     this.playSeq++;
+    this.clearWatchdog();
     if (this.currentAudio) {
       const audio = this.currentAudio;
       this.currentAudio = null;
@@ -64,6 +88,7 @@ export class AgentAudioPlayer {
     }
     if (this.isPlaying) {
       this.isPlaying = false;
+      this.lastEndedAt = Date.now();
       this.onSpeakingChange?.(false, null);
     }
   }
@@ -72,8 +97,10 @@ export class AgentAudioPlayer {
     if (this.muted) return;
     this.stop();
     const seq = ++this.playSeq;
+    const cleanText = sanitizeTextForSpeech(event.text) || event.text.trim();
+    this.lastSpokenText = cleanText;
 
-    // 1. Server-synthesized local TTS (Piper / OpenAI-compatible local TTS / OS TTS)
+    // 1. Server-synthesized neural/local TTS (Edge Neural / Piper / OpenAI-compatible / OS TTS)
     if (event.audioBase64 && event.audioMimeType) {
       try {
         const binary = atob(event.audioBase64);
@@ -98,6 +125,7 @@ export class AgentAudioPlayer {
         let fallbackTriggered = false;
 
         const cleanup = () => {
+          this.clearWatchdog();
           audio.onended = null;
           audio.onerror = null;
           if (this.currentBlobUrl === url) {
@@ -109,6 +137,7 @@ export class AgentAudioPlayer {
           }
           if (seq === this.playSeq && this.isPlaying) {
             this.isPlaying = false;
+            this.lastEndedAt = Date.now();
             this.onSpeakingChange?.(false, null);
           }
         };
@@ -118,11 +147,18 @@ export class AgentAudioPlayer {
           fallbackTriggered = true;
           cleanup();
           if (this.muted || seq !== this.playSeq) return;
-          this.speakWithBrowserSynthesis(event.text, event.speechId, seq);
+          this.speakWithBrowserSynthesis(cleanText, event.speechId, seq);
         };
 
         audio.onended = cleanup;
         audio.onerror = triggerFallback;
+        if (typeof window !== "undefined") {
+          this.watchdogTimer = window.setTimeout(() => {
+            if (seq === this.playSeq && this.isPlaying) {
+              cleanup();
+            }
+          }, 30_000);
+        }
 
         void audio.play().catch(triggerFallback);
         return;
@@ -131,15 +167,25 @@ export class AgentAudioPlayer {
       }
     }
 
-    // 2. Local browser speechSynthesis fallback
-    this.speakWithBrowserSynthesis(event.text, event.speechId, seq);
+    // 2. Local browser speechSynthesis fallback (always sanitized!)
+    this.speakWithBrowserSynthesis(cleanText, event.speechId, seq);
   }
 
   private speakWithBrowserSynthesis(text: string, speechId: string, seq: number): void {
     if (this.muted || seq !== this.playSeq) return;
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    const clean = text.trim();
+    const clean = sanitizeTextForSpeech(text) || text.trim();
     if (!clean) return;
+
+    const finishSpeaking = () => {
+      this.clearWatchdog();
+      if (seq !== this.playSeq) return;
+      if (this.isPlaying) {
+        this.isPlaying = false;
+        this.lastEndedAt = Date.now();
+        this.onSpeakingChange?.(false, null);
+      }
+    };
 
     try {
       const utter = new SpeechSynthesisUtterance(clean);
@@ -148,8 +194,11 @@ export class AgentAudioPlayer {
 
       const voices = window.speechSynthesis.getVoices();
       const ruVoice =
-        voices.find((v) => v.lang.toLowerCase().startsWith("ru") && /dmitri|milena|yuri|irina|google/i.test(v.name)) ??
-        voices.find((v) => v.lang.toLowerCase().startsWith("ru"));
+        voices.find(
+          (v) =>
+            v.lang.toLowerCase().startsWith("ru") &&
+            /dmitri|svetlana|milena|yuri|irina|google|microsoft/i.test(v.name),
+        ) ?? voices.find((v) => v.lang.toLowerCase().startsWith("ru"));
       if (ruVoice) {
         utter.voice = ruVoice;
       }
@@ -159,23 +208,27 @@ export class AgentAudioPlayer {
         this.isPlaying = true;
         this.onSpeakingChange?.(true, speechId);
       };
-      utter.onend = () => {
+      utter.onend = finishSpeaking;
+      utter.onerror = finishSpeaking;
+
+      this.isPlaying = true;
+      this.onSpeakingChange?.(true, speechId);
+
+      // Watchdog prevents Chromium/Safari missed onend events from keeping isPlaying stuck true
+      const maxExpectedMs = Math.min(25_000, Math.max(6_000, clean.length * 140));
+      const checkWatchdog = () => {
         if (seq !== this.playSeq) return;
-        this.isPlaying = false;
-        this.onSpeakingChange?.(false, null);
+        if (!window.speechSynthesis.speaking) {
+          finishSpeaking();
+        } else {
+          this.watchdogTimer = window.setTimeout(finishSpeaking, 6_000);
+        }
       };
-      utter.onerror = () => {
-        if (seq !== this.playSeq) return;
-        this.isPlaying = false;
-        this.onSpeakingChange?.(false, null);
-      };
+      this.watchdogTimer = window.setTimeout(checkWatchdog, maxExpectedMs);
 
       window.speechSynthesis.speak(utter);
     } catch {
-      if (seq === this.playSeq) {
-        this.isPlaying = false;
-        this.onSpeakingChange?.(false, null);
-      }
+      finishSpeaking();
     }
   }
 }

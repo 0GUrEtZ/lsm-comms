@@ -75,18 +75,21 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import type {
-  AgentHeartbeatEventDTO,
-  AgentMode,
-  AgentSessionStatus,
-  AgentToolExecutionDTO,
-  CallInviteDTO,
-  ClientSttMode,
-  JoinMeetingResponse,
-  LobbyRequestDTO,
-  RecordingMode,
-  TranscriptUtteranceDTO,
-  UserRole,
+import {
+  detectWakeWord,
+  findTtsVoicePreset,
+  type AgentHeartbeatEventDTO,
+  type AgentMode,
+  type AgentSessionStatus,
+  type AgentToolExecutionDTO,
+  type CallInviteDTO,
+  type ClientSttMode,
+  type JoinMeetingResponse,
+  type LobbyRequestDTO,
+  type RecordingMode,
+  type TranscriptUtteranceDTO,
+  type TtsEngine,
+  type UserRole,
 } from "@lsm/shared";
 import { api, ApiError, type RegisteredAgentDTO } from "../api";
 import { AgentAudioPlayer } from "../lib/agentAudioPlayer";
@@ -400,6 +403,7 @@ function CallParticipantTile({
 
 interface MeetingWorkspaceProps {
   session: JoinMeetingResponse;
+  meetingTitle: string;
   userToken: string | null;
   isEmployee: boolean;
   isHost: boolean;
@@ -446,7 +450,7 @@ interface MeetingWorkspaceProps {
   onChangeSttMode: (mode: ClientSttMode) => void;
   sttStatus: {
     state: "idle" | "loading_model" | "listening" | "error";
-    engine: "whisper_local" | "web_speech" | "off";
+    engine: "server_vad" | "web_speech" | "off";
     detail?: string;
     progress?: number;
   };
@@ -456,6 +460,11 @@ interface MeetingWorkspaceProps {
   latestHeartbeat: AgentHeartbeatEventDTO | null;
   toolLogs: AgentToolExecutionDTO[];
   onSendManualUtterance: (text: string, forceDirect: boolean) => Promise<void>;
+  plushkinTtsEngine?: TtsEngine;
+  plushkinTtsVoice?: string;
+  canChangePlushkinVoice?: boolean;
+  plushkinVoiceChanging?: boolean;
+  onChangePlushkinVoice?: (engine: TtsEngine, voice: string) => Promise<void>;
   lobbyEnabled: boolean;
   lobbyBusy: boolean;
   lobbyRequests: LobbyRequestDTO[];
@@ -477,6 +486,7 @@ const MINI_METER_INDICES = [1, 4, 7, 10] as const;
 
 function MeetingWorkspace({
   session,
+  meetingTitle,
   userToken,
   isEmployee,
   isHost,
@@ -528,6 +538,11 @@ function MeetingWorkspace({
   latestHeartbeat,
   toolLogs,
   onSendManualUtterance,
+  plushkinTtsEngine,
+  plushkinTtsVoice,
+  canChangePlushkinVoice,
+  plushkinVoiceChanging,
+  onChangePlushkinVoice,
   lobbyEnabled,
   lobbyBusy,
   lobbyRequests,
@@ -1834,7 +1849,7 @@ function MeetingWorkspace({
 
       {isMinimized && onExpand && (
         <MinimizedCallOverlay
-          title={session.meeting.title}
+          title={meetingTitle}
           callStartedAt={callStartedAt}
           connectionState={connectionState}
           reconnectPhase={reconnectPhase}
@@ -1885,7 +1900,7 @@ function MeetingWorkspace({
             )}
             <Briefcase className="h-4 w-4 shrink-0 text-[#5B9BF8] fill-[#5B9BF8]/25" />
           <h1 className="truncate text-[14px] sm:text-[15px] font-semibold tracking-tight text-white">
-            {session.meeting.title}
+            {meetingTitle}
           </h1>
 
           {/* Статус WebRTC-соединения */}
@@ -2617,6 +2632,11 @@ function MeetingWorkspace({
             latestHeartbeat={latestHeartbeat}
             toolLogs={toolLogs}
             onSendManualUtterance={onSendManualUtterance}
+            ttsEngine={plushkinTtsEngine}
+            ttsVoice={plushkinTtsVoice}
+            canChangeVoice={canChangePlushkinVoice}
+            voiceChanging={plushkinVoiceChanging}
+            onChangeVoice={onChangePlushkinVoice}
           />
         )}
 
@@ -3227,7 +3247,7 @@ function MeetingWorkspace({
           onClose={() => setInviteModalOpen(false)}
           userToken={userToken}
           callSessionId={session.meeting.id}
-          callTitle={session.meeting.title}
+          callTitle={meetingTitle}
           currentUserId={currentUserId ?? null}
           activeParticipantIdentities={activeParticipantIdentities}
           invites={callInvites}
@@ -3321,7 +3341,7 @@ export function MeetingRoom({
   const [sttMode, setSttMode] = useState<ClientSttMode>("auto");
   const [sttStatus, setSttStatus] = useState<{
     state: "idle" | "loading_model" | "listening" | "error";
-    engine: "whisper_local" | "web_speech" | "off";
+    engine: "server_vad" | "web_speech" | "off";
     detail?: string;
     progress?: number;
   }>({ state: "idle", engine: "off" });
@@ -3332,13 +3352,23 @@ export function MeetingRoom({
   const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
   const [clientAiSettings, setClientAiSettings] = useState<{
     wakeWords: string[];
-    clientWhisperModel: string;
-  }>({ wakeWords: [], clientWhisperModel: "onnx-community/whisper-tiny" });
+    serverSttAvailable: boolean;
+  }>({ wakeWords: [], serverSttAvailable: true });
+  const [plushkinTtsEngine, setPlushkinTtsEngine] = useState<TtsEngine>("auto");
+  const [plushkinTtsVoice, setPlushkinTtsVoice] = useState<string>("ru_m5");
+  const [plushkinVoiceChanging, setPlushkinVoiceChanging] = useState(false);
 
   const audioPlayerRef = useRef<AgentAudioPlayer | null>(null);
   const sttControllerRef = useRef<ClientLocalSttController | null>(null);
   const activeAgentRef = useRef<ActiveAgentState>(activeAgent);
   activeAgentRef.current = activeAgent;
+  const clientAiSettingsRef = useRef(clientAiSettings);
+  clientAiSettingsRef.current = clientAiSettings;
+
+  const [meetingTitle, setMeetingTitle] = useState(session.meeting.title);
+  useEffect(() => {
+    setMeetingTitle(session.meeting.title);
+  }, [session.meeting.title]);
 
   const [lobbyEnabled, setLobbyEnabled] = useState(session.meeting.lobbyEnabled);
   const [lobbyBusy, setLobbyBusy] = useState(false);
@@ -4053,9 +4083,11 @@ export function MeetingRoom({
       .then((s) => {
         setClientAiSettings({
           wakeWords: s.wakeWords,
-          clientWhisperModel: s.clientWhisperModel,
+          serverSttAvailable: s.serverSttAvailable ?? s.serverSttEngine !== "none",
         });
-        setSttMode(s.clientSttDefault);
+        setPlushkinTtsEngine(s.ttsEngine);
+        if (s.ttsVoice) setPlushkinTtsVoice(s.ttsVoice);
+        setSttMode(s.clientSttDefault === "whisper_local" ? "server_vad" : s.clientSttDefault);
       })
       .catch(() => {});
 
@@ -4136,6 +4168,22 @@ export function MeetingRoom({
         tone: log.status === "ok" ? "success" : "warning",
         icon: "ai",
       });
+    });
+
+    socket.on("meeting:recording", (ev) => {
+      if (ev.meetingId !== session.meeting.id) return;
+      const isRec = ev.status === "active";
+      setRecordingActive(isRec);
+      setRecordingMode(isRec ? (ev.mode ?? "audio_video") : null);
+    });
+
+    socket.on("meeting:room_updated", (ev) => {
+      if (ev.meetingId !== session.meeting.id) return;
+      setMeetingTitle(ev.title);
+      setLobbyEnabled(ev.lobbyEnabled);
+      if (ev.status === "ended") {
+        onCallEndedRemotelyRef.current?.("Встреча завершена");
+      }
     });
 
     return () => {
@@ -4223,7 +4271,7 @@ export function MeetingRoom({
     };
   }, [room, session.chatToken, session.meeting.id]);
 
-  // Клиентская локальная транскрибация микрофона текущего пользователя (разгрузка бэкенда)
+  // Клиентский VAD → Серверный STT (Вариант 1) / опциональный браузерный Web Speech
   // ВАЖНО: запускается ТОЛЬКО когда микрофон реально включён (localMicActive === true).
   useEffect(() => {
     const shouldRun =
@@ -4243,13 +4291,42 @@ export function MeetingRoom({
 
     const controller = new ClientLocalSttController({
       onInterim: (text, wakeDetected) => {
-        if (audioPlayerRef.current?.getIsPlaying()) return;
+        if (audioPlayerRef.current?.getIsPlaying()) {
+          if (!wakeDetected) return;
+          audioPlayerRef.current.stop();
+        }
         setInterimCaption(text);
         setInterimWakeDetected(wakeDetected);
       },
+      shouldSuppressCapture: () => Boolean(audioPlayerRef.current?.getIsPlaying()),
+      onAudioChunk: async (chunk) => {
+        const res = await api.submitTranscriptAudioChunk(session.chatToken, session.meeting.id, {
+          audioBase64: chunk.audioBase64,
+          mimeType: chunk.mimeType,
+          language: chunk.language,
+          startedAt: chunk.startedAt,
+          endedAt: chunk.endedAt,
+          source: "server_stt",
+        });
+        return {
+          text: res.utterance?.text ?? null,
+          engine: res.engine,
+          model: res.model,
+          latencyMs: res.latencyMs,
+          ignored: res.ignored,
+        };
+      },
       onFinal: (utterance) => {
-        // Не отправляем эхо собственного голоса Плюшкина из динамиков обратно в транскрипт
-        if (audioPlayerRef.current?.getIsPlaying()) return;
+        const wake = detectWakeWord(utterance.text, clientAiSettingsRef.current.wakeWords);
+        if (wake.matched) {
+          audioPlayerRef.current?.stop();
+        } else if (
+          audioPlayerRef.current?.isLikelyOwnEcho(utterance.text) ||
+          audioPlayerRef.current?.getIsPlaying()
+        ) {
+          // Не отправляем эхо собственного голоса Плюшкина из динамиков обратно в транскрипт
+          return;
+        }
         void api
           .submitTranscriptUtterance(session.chatToken, session.meeting.id, {
             text: utterance.text,
@@ -4267,7 +4344,7 @@ export function MeetingRoom({
       },
     });
     controller.setWakeWords(clientAiSettings.wakeWords);
-    controller.setWhisperModel(clientAiSettings.clientWhisperModel);
+    controller.setServerSttAvailable(clientAiSettings.serverSttAvailable);
     sttControllerRef.current = controller;
 
     void controller.start(sttMode, localMicMediaTrack);
@@ -4281,7 +4358,7 @@ export function MeetingRoom({
   }, [
     activeAgent?.mode,
     activeAgent?.sessionId,
-    clientAiSettings.clientWhisperModel,
+    clientAiSettings.serverSttAvailable,
     clientAiSettings.wakeWords,
     directCallId,
     localMicActive,
@@ -4390,6 +4467,32 @@ export function MeetingRoom({
     }
   }, [activeAgent, disconnectAgent, inviteAgentWithMode]);
 
+  const handleChangePlushkinVoice = useCallback(
+    async (engine: TtsEngine, voice: string) => {
+      if (!userToken || userRole !== "admin") return;
+      setPlushkinVoiceChanging(true);
+      try {
+        const res = await api.updateAdminAiConfig(userToken, {
+          ttsEngine: engine,
+          ttsVoice: voice,
+        });
+        setPlushkinTtsEngine(res.config.ttsEngine);
+        setPlushkinTtsVoice(res.config.ttsVoice);
+        const presetLabel = findTtsVoicePreset(res.config.ttsVoice)?.shortLabel || res.config.ttsVoice;
+        pushToast({
+          message: `Голос Плюшкина обновлён: ${presetLabel}`,
+          tone: "info",
+          icon: "join",
+        });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Не удалось сменить голос Плюшкина");
+      } finally {
+        setPlushkinVoiceChanging(false);
+      }
+    },
+    [pushToast, userRole, userToken],
+  );
+
   return (
     <RoomContext.Provider value={room}>
       <div
@@ -4404,6 +4507,7 @@ export function MeetingRoom({
       >
         <MeetingWorkspace
           session={session}
+          meetingTitle={meetingTitle}
           userToken={userToken}
           isEmployee={isEmployee}
           isHost={isHost}
@@ -4458,6 +4562,11 @@ export function MeetingRoom({
           latestHeartbeat={latestHeartbeat}
           toolLogs={toolLogs}
           onSendManualUtterance={sendManualUtterance}
+          plushkinTtsEngine={plushkinTtsEngine}
+          plushkinTtsVoice={plushkinTtsVoice}
+          canChangePlushkinVoice={Boolean(userToken && userRole === "admin")}
+          plushkinVoiceChanging={plushkinVoiceChanging}
+          onChangePlushkinVoice={handleChangePlushkinVoice}
           lobbyEnabled={lobbyEnabled}
           lobbyBusy={lobbyBusy}
           lobbyRequests={lobbyRequests}

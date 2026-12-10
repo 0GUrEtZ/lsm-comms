@@ -1,11 +1,9 @@
-import { execFile } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { promisify } from "node:util";
 import type {
   AgentRecordingReadyWebhook,
   AiAgentRuntimeConfigDTO,
@@ -13,8 +11,7 @@ import type {
 } from "@lsm/shared";
 import { getAgentSecret, getApiBaseUrl, getPlushkinConfig } from "../config-client.js";
 import { runLlmCompletion } from "../llm/router.js";
-
-const execFileAsync = promisify(execFile);
+import { transcribeMediaFile } from "./transcriber.js";
 
 async function fetchExistingMeetingTranscript(meetingId: string): Promise<{
   title: string;
@@ -40,101 +37,6 @@ async function fetchExistingMeetingTranscript(meetingId: string): Promise<{
   } catch {
     return { title: "Встреча LSM.Comms", segments: [] };
   }
-}
-
-async function transcribeWithWhisperCpp(
-  cfg: AiAgentRuntimeConfigDTO,
-  wavPath: string,
-): Promise<string | null> {
-  if (!cfg.whisperCppModelPath) return null;
-  try {
-    await fs.access(cfg.whisperCppModelPath);
-  } catch {
-    return null;
-  }
-
-  const outBase = `${wavPath}.out`;
-  try {
-    await execFileAsync(
-      cfg.whisperCppBinPath || "whisper-cli",
-      ["-m", cfg.whisperCppModelPath, "-f", wavPath, "-l", "ru", "-otxt", "-of", outBase],
-      { timeout: 180_000 },
-    );
-    const txt = await fs.readFile(`${outBase}.txt`, "utf8");
-    return txt.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
-async function transcribeWithOpenAiWhisperApi(
-  cfg: AiAgentRuntimeConfigDTO,
-  audioPath: string,
-): Promise<string | null> {
-  if (!cfg.serverSttUrl) return null;
-  try {
-    const audioBuf = await fs.readFile(audioPath);
-    const form = new FormData();
-    const ext = path.extname(audioPath).replace(".", "") || "wav";
-    const mime =
-      ext === "mp3" ? "audio/mpeg" : ext === "mp4" ? "video/mp4" : ext === "ogg" ? "audio/ogg" : "audio/wav";
-    form.append("file", new Blob([audioBuf], { type: mime }), `recording.${ext}`);
-    form.append("model", cfg.serverSttModel || "whisper-1");
-    form.append("language", "ru");
-
-    const headers: Record<string, string> = {};
-    if (cfg.serverSttApiKey) headers.authorization = `Bearer ${cfg.serverSttApiKey}`;
-
-    const base = cfg.serverSttUrl.replace(/\/+$/, "");
-    const url = base.endsWith("/audio/transcriptions") ? base : `${base}/audio/transcriptions`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: form,
-      signal: AbortSignal.timeout(180_000),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { text?: string };
-    return data.text?.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
-async function transcribeDownloadedMedia(
-  cfg: AiAgentRuntimeConfigDTO,
-  mediaPath: string,
-  tmpDir: string,
-): Promise<{ text: string | null; engineUsed: string }> {
-  if (cfg.serverSttEngine === "none") {
-    return { text: null, engineUsed: "disabled" };
-  }
-
-  // Convert media to 16kHz mono WAV if ffmpeg is available (required for whisper.cpp)
-  const wavPath = path.join(tmpDir, "audio16k.wav");
-  let preparedAudioPath = mediaPath;
-  try {
-    await execFileAsync(
-      "ffmpeg",
-      ["-y", "-i", mediaPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath],
-      { timeout: 120_000 },
-    );
-    preparedAudioPath = wavPath;
-  } catch {
-    // ffmpeg may not be installed on minimal dev host; pass original file to HTTP STT if configured
-  }
-
-  if (cfg.serverSttEngine === "whisper_cpp" || cfg.serverSttEngine === "auto") {
-    const cppText = await transcribeWithWhisperCpp(cfg, preparedAudioPath);
-    if (cppText) return { text: cppText, engineUsed: "whisper.cpp" };
-  }
-
-  if (cfg.serverSttEngine === "openai_compatible" || cfg.serverSttEngine === "auto") {
-    const apiText = await transcribeWithOpenAiWhisperApi(cfg, preparedAudioPath);
-    if (apiText) return { text: apiText, engineUsed: "local_whisper_api" };
-  }
-
-  return { text: null, engineUsed: "none_configured" };
 }
 
 export async function postSummaryToMeeting(input: {
@@ -203,6 +105,8 @@ export async function generateMeetingSummaryFromText(input: {
 
   const completion = await runLlmCompletion({
     config: input.cfg,
+    maxTokens: 1800,
+    timeoutMs: 45_000,
     messages: [
       {
         role: "system",
@@ -254,7 +158,7 @@ export async function processRecordingReadyWebhook(
         Readable.fromWeb(dlRes.body as unknown as import("node:stream/web").ReadableStream),
         createWriteStream(mediaPath),
       );
-      const sttResult = await transcribeDownloadedMedia(cfg, mediaPath, tmpDir);
+      const sttResult = await transcribeMediaFile(cfg, mediaPath, tmpDir);
       recordingTranscript = sttResult.text;
       sttEngine = sttResult.engineUsed;
     }

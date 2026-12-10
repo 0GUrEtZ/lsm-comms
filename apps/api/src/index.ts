@@ -38,6 +38,10 @@ async function seedDefaultAgents(): Promise<void> {
       : "dev_plushkin_webhook_secret_change_me");
 
   if (plushkinUrl && plushkinSecret) {
+    const requiredCapabilities: Array<
+      "voice_listen" | "voice_speak" | "chat_read" | "chat_write" | "recording_read" | "room_control"
+    > = ["voice_listen", "voice_speak", "chat_read", "chat_write", "recording_read", "room_control"];
+
     const existingPlushkin = await db
       .select()
       .from(aiAgents)
@@ -50,21 +54,30 @@ async function seedDefaultAgents(): Promise<void> {
         displayName: "Плюшкин (ИИ-ассистент)",
         webhookUrl: plushkinUrl,
         webhookSecret: plushkinSecret,
-        capabilities: ["voice_listen", "voice_speak", "chat_read", "chat_write", "recording_read"],
+        capabilities: requiredCapabilities,
         defaultMode: "active_voice",
         enabled: true,
       });
-    } else if (
-      existingPlushkin[0]!.webhookUrl !== plushkinUrl ||
-      existingPlushkin[0]!.webhookSecret !== plushkinSecret
-    ) {
-      await db
-        .update(aiAgents)
-        .set({
-          webhookUrl: plushkinUrl,
-          webhookSecret: plushkinSecret,
-        })
-        .where(eq(aiAgents.id, existingPlushkin[0]!.id));
+    } else {
+      const current = existingPlushkin[0]!;
+      const missingCapability = requiredCapabilities.some(
+        (cap) => !current.capabilities.includes(cap),
+      );
+      if (
+        current.webhookUrl !== plushkinUrl ||
+        current.webhookSecret !== plushkinSecret ||
+        missingCapability
+      ) {
+        const mergedCaps = Array.from(new Set([...current.capabilities, ...requiredCapabilities]));
+        await db
+          .update(aiAgents)
+          .set({
+            webhookUrl: plushkinUrl,
+            webhookSecret: plushkinSecret,
+            capabilities: mergedCaps,
+          })
+          .where(eq(aiAgents.id, current.id));
+      }
     }
   }
 

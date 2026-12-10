@@ -446,6 +446,120 @@ async function handleMissedInviteTimeout(
   }
 }
 
+export async function dispatchMeetingCallInvites(input: {
+  call: typeof callSessions.$inferSelect;
+  inviterId: string;
+  inviterName: string;
+  targetUsers: Array<{ id: string }>;
+  withVideo: boolean;
+}): Promise<CallInviteDTO[]> {
+  const { call, inviterId, inviterName, targetUsers, withVideo } = input;
+  if (targetUsers.length === 0) return [];
+
+  const existingRinging = await db
+    .select()
+    .from(callInvites)
+    .where(
+      and(
+        eq(callInvites.callSessionId, call.id),
+        eq(callInvites.status, "ringing"),
+        inArray(
+          callInvites.inviteeId,
+          targetUsers.map((u) => u.id),
+        ),
+      ),
+    );
+  const existingByInvitee = new Map(existingRinging.map((r) => [r.inviteeId, r]));
+
+  const createdRows: (typeof callInvites.$inferSelect)[] = [];
+  for (const target of targetUsers) {
+    const existing = existingByInvitee.get(target.id);
+    if (existing) {
+      createdRows.push(existing);
+      continue;
+    }
+
+    const [inserted] = await db
+      .insert(callInvites)
+      .values({
+        callSessionId: call.id,
+        inviterId,
+        inviteeId: target.id,
+        withVideo,
+        status: "ringing",
+      })
+      .returning();
+
+    if (inserted) {
+      createdRows.push(inserted);
+    }
+
+    if (call.kind === "meeting") {
+      await Promise.all([
+        db
+          .insert(meetingParticipants)
+          .values({
+            callSessionId: call.id,
+            userId: target.id,
+            role: "participant",
+            rsvpStatus: "pending",
+          })
+          .onConflictDoNothing(),
+        db
+          .insert(conversationMembers)
+          .values({
+            conversationId: call.conversationId,
+            userId: target.id,
+            role: "member",
+          })
+          .onConflictDoNothing(),
+      ]);
+      emitToRooms([`user:${target.id}`], "meeting:updated", { meetingId: call.id });
+    }
+  }
+
+  const dtos = await hydrateCallInvites(createdRows);
+  const callTitle = call.title?.trim() || "Созвон";
+
+  for (const dto of dtos) {
+    if (existingByInvitee.has(dto.inviteeId)) {
+      continue;
+    }
+
+    emitCallInviteUpdated(call, dto);
+
+    emitToRooms([`user:${dto.inviteeId}`], "call:incoming", {
+      callId: call.id,
+      conversationId: call.conversationId,
+      conversationTitle: callTitle,
+      callerId: inviterId,
+      callerName: inviterName,
+      withVideo: dto.withVideo,
+      callKind: call.kind,
+      inviteId: dto.id,
+    });
+
+    startIncomingCallPushPulse({
+      callId: call.id,
+      conversationId: call.conversationId,
+      conversationTitle: callTitle,
+      callerName: inviterName,
+      withVideo: dto.withVideo,
+      recipientUserIds: [dto.inviteeId],
+      callKind: call.kind,
+      pulseKey: invitePulseKey(dto.id),
+    });
+
+    const timer = setTimeout(() => {
+      void handleMissedInviteTimeout(dto.id, call, inviterName);
+    }, MISSED_CALL_TIMEOUT_MS);
+    timer.unref();
+    inviteMissedTimers.set(dto.id, timer);
+  }
+
+  return dtos;
+}
+
 export async function cancelAllRingingInvitesForCall(
   call: Pick<typeof callSessions.$inferSelect, "id" | "conversationId">,
 ): Promise<void> {
@@ -1097,110 +1211,13 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(404).send({ error: "Указанные сотрудники не найдены" });
       }
 
-      const existingRinging = await db
-        .select()
-        .from(callInvites)
-        .where(
-          and(
-            eq(callInvites.callSessionId, call.id),
-            eq(callInvites.status, "ringing"),
-            inArray(
-              callInvites.inviteeId,
-              validUsers.map((u) => u.id),
-            ),
-          ),
-        );
-      const existingByInvitee = new Map(existingRinging.map((r) => [r.inviteeId, r]));
-
-      const createdRows: (typeof callInvites.$inferSelect)[] = [];
-      for (const target of validUsers) {
-        const existing = existingByInvitee.get(target.id);
-        if (existing) {
-          createdRows.push(existing);
-          continue;
-        }
-
-        const [inserted] = await db
-          .insert(callInvites)
-          .values({
-            callSessionId: call.id,
-            inviterId: auth.sub,
-            inviteeId: target.id,
-            withVideo: parsedBody.data.withVideo,
-            status: "ringing",
-          })
-          .returning();
-
-        if (inserted) {
-          createdRows.push(inserted);
-        }
-
-        // Для ВКС-встречи сразу добавляем приглашённого в участники встречи и чат встречи
-        if (call.kind === "meeting") {
-          await Promise.all([
-            db
-              .insert(meetingParticipants)
-              .values({
-                callSessionId: call.id,
-                userId: target.id,
-                role: "participant",
-                rsvpStatus: "pending",
-              })
-              .onConflictDoNothing(),
-            db
-              .insert(conversationMembers)
-              .values({
-                conversationId: call.conversationId,
-                userId: target.id,
-                role: "member",
-              })
-              .onConflictDoNothing(),
-          ]);
-          emitToRooms([`user:${target.id}`], "meeting:updated", { meetingId: call.id });
-        }
-      }
-
-      const dtos = await hydrateCallInvites(createdRows);
-      const callTitle = call.title?.trim() || "Созвон";
-
-      for (const dto of dtos) {
-        if (existingByInvitee.has(dto.inviteeId)) {
-          continue;
-        }
-
-        emitCallInviteUpdated(call, dto);
-
-        // Входящий дозвон в открытых клиентах (Web/PWA, Desktop Electron, Mobile)
-        emitToRooms([`user:${dto.inviteeId}`], "call:incoming", {
-          callId: call.id,
-          conversationId: call.conversationId,
-          conversationTitle: callTitle,
-          callerId: auth.sub,
-          callerName: auth.displayName,
-          withVideo: dto.withVideo,
-          callKind: call.kind,
-          inviteId: dto.id,
-        });
-
-        // High-priority Web Push уведомление (для свёрнутого браузера/PWA)
-        startIncomingCallPushPulse({
-          callId: call.id,
-          conversationId: call.conversationId,
-          conversationTitle: callTitle,
-          callerName: auth.displayName,
-          withVideo: dto.withVideo,
-          recipientUserIds: [dto.inviteeId],
-          callKind: call.kind,
-          pulseKey: invitePulseKey(dto.id),
-        });
-
-        // Таймаут неответа 40 сек — только для этого приглашения
-        const timer = setTimeout(() => {
-          void handleMissedInviteTimeout(dto.id, call, auth.displayName);
-        }, MISSED_CALL_TIMEOUT_MS);
-        timer.unref();
-        inviteMissedTimers.set(dto.id, timer);
-      }
+      const dtos = await dispatchMeetingCallInvites({
+        call,
+        inviterId: auth.sub,
+        inviterName: auth.displayName,
+        targetUsers: validUsers,
+        withVideo: parsedBody.data.withVideo,
+      });
 
       return reply.code(201).send({ invites: dtos });
     },

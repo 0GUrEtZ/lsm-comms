@@ -171,14 +171,38 @@ services:
       NODE_ENV: production
       PLUSHKIN_PORT: 4150
       API_PUBLIC_URL: http://api:4000
+      PLUSHKIN_STT_CACHE_DIR: /opt/stt-models
+      PLUSHKIN_TTS_MODELS_DIR: /opt/tts-models
+      PLUSHKIN_TERATTS_DIR: /opt/tts-models/teratts-v2
+      PLUSHKIN_SILERO_MODEL: /opt/tts-models/silero/v5_ru.pt
+    volumes:
+      - lsm_stt_models:/opt/stt-models
+      - lsm_tts_models:/opt/tts-models
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4150/health || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
-    mem_limit: 1024m
+    mem_limit: 2560m
+
+  # Опциональный внешний OpenAI-compatible контейнер faster-whisper (активация: --profile stt-whisper)
+  stt-whisper:
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    container_name: lsm-prod-stt-whisper
+    restart: unless-stopped
+    profiles:
+      - stt-whisper
+    environment:
+      WHISPER__INFERENCE_DEVICE: cpu
+      WHISPER__COMPUTE_TYPE: int8
+      WHISPER__CPU_THREADS: ${PLUSHKIN_STT_THREADS:-4}
+    volumes:
+      - lsm_stt_models:/home/ubuntu/.cache/huggingface
+    mem_limit: 1536m
 
 volumes:
   lsm_postgres_data:
   lsm_redis_data:
   lsm_seaweedfs_data:
+  lsm_stt_models:
+  lsm_tts_models:

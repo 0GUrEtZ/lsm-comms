@@ -7,12 +7,20 @@ import {
   agentToolExecutionSchema,
   connectorCreateMeetingSchema,
   connectorHeartbeatSchema,
+  connectorRoomEndSchema,
+  connectorRoomInviteSchema,
+  connectorRoomLobbySchema,
+  connectorRoomModerateSchema,
+  connectorRoomRecordingSchema,
+  connectorRoomSettingsSchema,
   connectorSpeechSchema,
   registerAgentSchema,
+  speakerPrivilegeTierSchema,
   type AgentHeartbeatEventDTO,
   type AgentSpeechEventDTO,
   type AgentToolExecutionDTO,
   type ChatMessageDTO,
+  type SpeakerPrivilegeTier,
   type TranscriptUtteranceDTO,
 } from "@lsm/shared";
 import { db } from "../db/index.js";
@@ -43,11 +51,22 @@ import {
 import { recordAuditLog } from "../services/audit.js";
 import {
   extractBearerToken,
+  signConnectorToken,
   verifyAuthToken,
   verifyRecordingDownloadToken,
   type ConnectorTokenPayload,
 } from "../services/auth.js";
 import { receiveLivekitWebhook } from "../services/livekit.js";
+import {
+  controlRoomEndMeeting,
+  controlRoomInviteColleague,
+  controlRoomLobby,
+  controlRoomModeration,
+  controlRoomRecording,
+  controlRoomSettings,
+  getRoomLiveState,
+} from "../services/meeting-control.js";
+import { verifyRequesterTierFromDb } from "../services/meeting-security.js";
 import { headObjectSizeFromS3, streamS3ToFastifyReply } from "../services/s3.js";
 import { validateOutboundUrl } from "../services/url-guard.js";
 import { requireUser } from "./auth.js";
@@ -312,7 +331,7 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
       }
 
       const auth = await requireConnector(request, reply, {
-        allowRecentDisconnectMs: parsed.data.type === "ai_summary" ? 10_000 : 0,
+        allowRecentDisconnectMs: parsed.data.type === "ai_summary" ? 10_000 : 5_000,
       });
       if (!auth) return;
 
@@ -427,7 +446,7 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
   app.post<{ Params: { sessionId: string } }>(
     "/api/v1/connector/sessions/:sessionId/status",
     async (request, reply) => {
-      const auth = await requireConnector(request, reply);
+      const auth = await requireConnector(request, reply, { allowRecentDisconnectMs: 5_000 });
       if (!auth) return;
 
       if (auth.sessionId !== request.params.sessionId) {
@@ -508,7 +527,7 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
   app.post<{ Params: { sessionId: string } }>(
     "/api/v1/connector/sessions/:sessionId/speech",
     async (request, reply) => {
-      const auth = await requireConnector(request, reply);
+      const auth = await requireConnector(request, reply, { allowRecentDisconnectMs: 5_000 });
       if (!auth) return;
       if (auth.sessionId !== request.params.sessionId) {
         return reply.code(403).send({ error: "Session mismatch" });
@@ -861,12 +880,279 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
     },
   );
 
+  // Восстановление активной сессии ИИ-агентом после перезапуска сервиса
+  app.get<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/bootstrap",
+    async (request, reply) => {
+      const agent = await requireAgentSecret(request, reply);
+      if (!agent) return;
+
+      const [row] = await db
+        .select({
+          session: aiAgentSessions,
+          meeting: callSessions,
+        })
+        .from(aiAgentSessions)
+        .innerJoin(callSessions, eq(aiAgentSessions.callSessionId, callSessions.id))
+        .where(
+          and(
+            eq(aiAgentSessions.id, request.params.sessionId),
+            eq(aiAgentSessions.agentId, agent.id),
+          ),
+        )
+        .limit(1);
+
+      if (
+        !row ||
+        row.session.status === "disconnected" ||
+        row.session.status === "error" ||
+        row.meeting.status === "ended"
+      ) {
+        return reply.code(404).send({ error: "Active agent session not found" });
+      }
+
+      const bearerToken = await signConnectorToken({
+        sessionId: row.session.id,
+        agentId: agent.id,
+        agentName: agent.displayName,
+        conversationId: row.meeting.conversationId,
+        capabilities: agent.capabilities,
+      });
+
+      return reply.send({
+        sessionId: row.session.id,
+        meetingId: row.meeting.id,
+        conversationId: row.meeting.conversationId,
+        mode: row.session.mode,
+        livekitRoomName: row.meeting.livekitRoomName,
+        bearerToken,
+      });
+    },
+  );
+
+  // --- Room Control Connector API (3-tier security: organizer / internal / external=403) ---
+
+  function safeDecodeHeader(raw: string | undefined): string | null {
+    if (!raw) return null;
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+
+  function extractHeaderRequester(request: FastifyRequest, bodyObj?: Record<string, unknown>) {
+    const hdrUid = request.headers["x-lsm-requester-user-id"];
+    const hdrIdent = request.headers["x-lsm-requester-identity"];
+    const hdrName = request.headers["x-lsm-requester-name"];
+    const hdrTier = request.headers["x-lsm-requester-tier"];
+    const rawTier =
+      (typeof bodyObj?.requesterTier === "string" ? bodyObj.requesterTier : undefined) ??
+      (Array.isArray(hdrTier) ? hdrTier[0] : hdrTier);
+    const parsedTier = rawTier ? speakerPrivilegeTierSchema.safeParse(rawTier) : null;
+
+    return {
+      requesterUserId:
+        (typeof bodyObj?.requesterUserId === "string" ? bodyObj.requesterUserId : null) ??
+        (Array.isArray(hdrUid) ? hdrUid[0] : hdrUid) ??
+        null,
+      requesterIdentity:
+        (typeof bodyObj?.requesterIdentity === "string" ? bodyObj.requesterIdentity : null) ??
+        (Array.isArray(hdrIdent) ? hdrIdent[0] : hdrIdent) ??
+        null,
+      requesterName:
+        (typeof bodyObj?.requesterName === "string" ? bodyObj.requesterName : null) ??
+        safeDecodeHeader(Array.isArray(hdrName) ? hdrName[0] : hdrName),
+      requesterTier: parsedTier?.success ? (parsedTier.data as SpeakerPrivilegeTier) : undefined,
+    };
+  }
+
+  async function resolveRoomControlSession(
+    request: FastifyRequest<{ Params: { sessionId: string } }>,
+    reply: FastifyReply,
+  ) {
+    const auth = await requireConnector(request, reply);
+    if (!auth) return null;
+    if (auth.sessionId !== request.params.sessionId) {
+      await reply.code(403).send({ error: "Session mismatch" });
+      return null;
+    }
+    if (!auth.capabilities.includes("room_control")) {
+      await reply.code(403).send({ error: "Agent lacks room_control capability" });
+      return null;
+    }
+
+    const [session] = await db
+      .select()
+      .from(aiAgentSessions)
+      .where(eq(aiAgentSessions.id, auth.sessionId))
+      .limit(1);
+    if (!session) {
+      await reply.code(404).send({ error: "Session not found" });
+      return null;
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(eq(callSessions.id, session.callSessionId))
+      .limit(1);
+    if (!meeting) {
+      await reply.code(404).send({ error: "Meeting not found" });
+      return null;
+    }
+
+    return { auth, session, meeting };
+  }
+
+  app.get<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/room/state",
+    async (request, reply) => {
+      const ctx = await resolveRoomControlSession(request, reply);
+      if (!ctx) return;
+
+      const actor = await verifyRequesterTierFromDb(ctx.meeting, extractHeaderRequester(request));
+      const result = await getRoomLiveState(ctx.meeting, actor);
+      return reply.code(result.statusCode ?? (result.ok ? 200 : 400)).send(result);
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/room/recording",
+    async (request, reply) => {
+      const ctx = await resolveRoomControlSession(request, reply);
+      if (!ctx) return;
+
+      const parsed = connectorRoomRecordingSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const actor = await verifyRequesterTierFromDb(
+        ctx.meeting,
+        extractHeaderRequester(request, parsed.data as Record<string, unknown>),
+      );
+      const result = await controlRoomRecording(ctx.meeting, actor, parsed.data);
+      return reply.code(result.statusCode ?? (result.ok ? 200 : 400)).send(result);
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/room/moderate",
+    async (request, reply) => {
+      const ctx = await resolveRoomControlSession(request, reply);
+      if (!ctx) return;
+
+      const parsed = connectorRoomModerateSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const actor = await verifyRequesterTierFromDb(
+        ctx.meeting,
+        extractHeaderRequester(request, parsed.data as Record<string, unknown>),
+      );
+      const result = await controlRoomModeration(ctx.meeting, actor, parsed.data);
+      return reply.code(result.statusCode ?? (result.ok ? 200 : 400)).send(result);
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/room/lobby",
+    async (request, reply) => {
+      const ctx = await resolveRoomControlSession(request, reply);
+      if (!ctx) return;
+
+      const parsed = connectorRoomLobbySchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const actor = await verifyRequesterTierFromDb(
+        ctx.meeting,
+        extractHeaderRequester(request, parsed.data as Record<string, unknown>),
+      );
+      const result = await controlRoomLobby(ctx.meeting, actor, parsed.data);
+      return reply.code(result.statusCode ?? (result.ok ? 200 : 400)).send(result);
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/room/settings",
+    async (request, reply) => {
+      const ctx = await resolveRoomControlSession(request, reply);
+      if (!ctx) return;
+
+      const parsed = connectorRoomSettingsSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const actor = await verifyRequesterTierFromDb(
+        ctx.meeting,
+        extractHeaderRequester(request, parsed.data as Record<string, unknown>),
+      );
+      const result = await controlRoomSettings(ctx.meeting, actor, parsed.data);
+      return reply.code(result.statusCode ?? (result.ok ? 200 : 400)).send(result);
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/room/invite",
+    async (request, reply) => {
+      const ctx = await resolveRoomControlSession(request, reply);
+      if (!ctx) return;
+
+      const parsed = connectorRoomInviteSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const actor = await verifyRequesterTierFromDb(
+        ctx.meeting,
+        extractHeaderRequester(request, parsed.data as Record<string, unknown>),
+      );
+      const result = await controlRoomInviteColleague(ctx.meeting, actor, parsed.data);
+      return reply.code(result.statusCode ?? (result.ok ? 200 : 400)).send(result);
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/room/end",
+    async (request, reply) => {
+      const ctx = await resolveRoomControlSession(request, reply);
+      if (!ctx) return;
+
+      const parsed = connectorRoomEndSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const actor = await verifyRequesterTierFromDb(
+        ctx.meeting,
+        extractHeaderRequester(request, parsed.data as Record<string, unknown>),
+      );
+      const result = await controlRoomEndMeeting(ctx.meeting, actor, parsed.data);
+      return reply.code(result.statusCode ?? (result.ok ? 200 : 400)).send(result);
+    },
+  );
+
   // Comms Tool: Поиск сотрудников (для создания встреч и назначения задач)
   app.get<{ Querystring: { q?: string } }>(
     "/api/v1/connector/comms/users",
     async (request, reply) => {
       const auth = await requireConnector(request, reply);
       if (!auth) return;
+
+      const reqMeta = extractHeaderRequester(request);
+      if (reqMeta.requesterUserId || reqMeta.requesterIdentity || reqMeta.requesterTier) {
+        const actor = await verifyRequesterTierFromDb({ id: "", createdById: null }, reqMeta);
+        if (actor.tier === "external") {
+          return reply.code(403).send({
+            error: "Внешним участникам недоступен корпоративный каталог сотрудников",
+          });
+        }
+      }
 
       const q = (request.query.q ?? "").trim().toLowerCase();
       const rows = await db
@@ -898,6 +1184,16 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
   app.get("/api/v1/connector/comms/meetings", async (request, reply) => {
     const auth = await requireConnector(request, reply);
     if (!auth) return;
+
+    const reqMeta = extractHeaderRequester(request);
+    if (reqMeta.requesterUserId || reqMeta.requesterIdentity || reqMeta.requesterTier) {
+      const actor = await verifyRequesterTierFromDb({ id: "", createdById: null }, reqMeta);
+      if (actor.tier === "external") {
+        return reply.code(403).send({
+          error: "Внешним участникам недоступен список корпоративных встреч",
+        });
+      }
+    }
 
     const [agentSession] = await db
       .select({ callSessionId: aiAgentSessions.callSessionId })
@@ -970,6 +1266,16 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
   app.post("/api/v1/connector/comms/meetings", async (request, reply) => {
     const auth = await requireConnector(request, reply);
     if (!auth) return;
+
+    const reqMeta = extractHeaderRequester(request);
+    if (reqMeta.requesterUserId || reqMeta.requesterIdentity || reqMeta.requesterTier) {
+      const actor = await verifyRequesterTierFromDb({ id: "", createdById: null }, reqMeta);
+      if (actor.tier === "external") {
+        return reply.code(403).send({
+          error: "Внешним участникам запрещено создавать встречи",
+        });
+      }
+    }
 
     const parsed = connectorCreateMeetingSchema.safeParse(request.body ?? {});
     if (!parsed.success) {

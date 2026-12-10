@@ -164,6 +164,7 @@ function defaultNonSecretConfig(): Omit<
     llmProvider: (process.env.PLUSHKIN_LLM_PROVIDER as AiAgentPublicConfigDTO["llmProvider"]) || "local_heuristic",
     llmBaseUrl: process.env.PLUSHKIN_LLM_BASE_URL || "http://localhost:11434/v1",
     llmModel: process.env.PLUSHKIN_LLM_MODEL || "qwen2.5:7b",
+    llmFastModel: process.env.PLUSHKIN_LLM_FAST_MODEL || "",
     llmFallbackModels: [],
     llmTemperature: 0.3,
     llmCustomHeaders: {},
@@ -185,11 +186,11 @@ function defaultNonSecretConfig(): Omit<
     oauthAccountLabel: "",
 
     clientSttDefault: "auto",
-    clientWhisperModel: "onnx-community/whisper-tiny",
+    clientWhisperModel: "gigaam-v3-e2e-ctc",
     serverSttEngine:
       (process.env.PLUSHKIN_SERVER_STT_ENGINE as AiAgentPublicConfigDTO["serverSttEngine"]) || "auto",
     serverSttUrl: process.env.PLUSHKIN_SERVER_STT_URL || "",
-    serverSttModel: process.env.PLUSHKIN_SERVER_STT_MODEL || "whisper-1",
+    serverSttModel: process.env.PLUSHKIN_SERVER_STT_MODEL || "gigaam-v3-e2e-ctc",
     whisperCppBinPath: process.env.PLUSHKIN_WHISPER_CPP_BIN || "whisper-cli",
     whisperCppModelPath: process.env.PLUSHKIN_WHISPER_CPP_MODEL || "",
 
@@ -197,7 +198,8 @@ function defaultNonSecretConfig(): Omit<
     piperBinPath: process.env.PLUSHKIN_PIPER_BIN || "piper",
     piperModelPath: process.env.PLUSHKIN_PIPER_MODEL || "",
     ttsApiUrl: process.env.PLUSHKIN_TTS_API_URL || "",
-    ttsVoice: process.env.PLUSHKIN_TTS_VOICE || "ru_RU-dmitri-medium",
+    ttsModel: process.env.PLUSHKIN_TTS_MODEL || "gpt-4o-mini-tts",
+    ttsVoice: process.env.PLUSHKIN_TTS_VOICE || "ru_m5",
     ttsSpeed: 1.0,
 
     jiraEnabled: Boolean(process.env.PLUSHKIN_JIRA_URL),

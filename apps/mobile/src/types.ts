@@ -138,6 +138,7 @@ export interface TranscriptUtteranceDTO {
   id: string;
   meetingId: string;
   speakerName: string;
+  speakerTier?: "organizer" | "internal" | "external";
   text: string;
   source: string;
   wakeWordDetected: boolean;
@@ -161,11 +162,151 @@ export interface AgentToolExecutionDTO {
   id: string;
   meetingId: string | null;
   toolName: string;
-  provider: "jira" | "confluence" | "comms";
+  provider: "jira" | "confluence" | "comms" | "room";
   status: "ok" | "error";
   summary: string;
   url: string | null;
   createdAt: string;
+}
+
+export type TtsEngine =
+  | "auto"
+  | "teratts_v2"
+  | "silero_v5"
+  | "edge_neural"
+  | "piper"
+  | "openai_compatible"
+  | "system_os"
+  | "client_browser";
+
+export interface MobileTtsVoicePreset {
+  id: string;
+  engine: "teratts_v2" | "silero_v5" | "piper" | "edge_neural";
+  shortLabel: string;
+  sampleRateHz: number;
+  licenseNote: string;
+}
+
+export const MOBILE_TTS_VOICES: readonly MobileTtsVoicePreset[] = [
+  {
+    id: "ru_m5",
+    engine: "teratts_v2",
+    shortLabel: "TeraTTSv2 · Мужской (ru_m5)",
+    sampleRateHz: 44100,
+    licenseNote: "Open RAIL-M (коммерч. OK с атрибуцией)",
+  },
+  {
+    id: "ru_m1",
+    engine: "teratts_v2",
+    shortLabel: "TeraTTSv2 · Мужской (ru_m1)",
+    sampleRateHz: 44100,
+    licenseNote: "Open RAIL-M (коммерч. OK с атрибуцией)",
+  },
+  {
+    id: "ru_f1",
+    engine: "teratts_v2",
+    shortLabel: "TeraTTSv2 · Женский (ru_f1)",
+    sampleRateHz: 44100,
+    licenseNote: "Open RAIL-M (коммерч. OK с атрибуцией)",
+  },
+  {
+    id: "ru_f2",
+    engine: "teratts_v2",
+    shortLabel: "TeraTTSv2 · Женский (ru_f2)",
+    sampleRateHz: 44100,
+    licenseNote: "Open RAIL-M (коммерч. OK с атрибуцией)",
+  },
+  {
+    id: "eugene",
+    engine: "silero_v5",
+    shortLabel: "Silero v5 · Евгений",
+    sampleRateHz: 48000,
+    licenseNote: "CC-BY-NC (v5_ru, некоммерч.)",
+  },
+  {
+    id: "aidar",
+    engine: "silero_v5",
+    shortLabel: "Silero v5 · Айдар",
+    sampleRateHz: 48000,
+    licenseNote: "CC-BY-NC (v5_ru, некоммерч.)",
+  },
+  {
+    id: "xenia",
+    engine: "silero_v5",
+    shortLabel: "Silero v5 · Ксения",
+    sampleRateHz: 48000,
+    licenseNote: "CC-BY-NC (v5_ru, некоммерч.)",
+  },
+  {
+    id: "baya",
+    engine: "silero_v5",
+    shortLabel: "Silero v5 · Бая",
+    sampleRateHz: 48000,
+    licenseNote: "CC-BY-NC (v5_ru, некоммерч.)",
+  },
+  {
+    id: "kseniya",
+    engine: "silero_v5",
+    shortLabel: "Silero v5 · Ксения 2",
+    sampleRateHz: 48000,
+    licenseNote: "CC-BY-NC (v5_ru, некоммерч.)",
+  },
+  {
+    id: "ru_RU-ruslan-medium",
+    engine: "piper",
+    shortLabel: "Piper · Руслан",
+    sampleRateHz: 22050,
+    licenseNote: "MIT / открытые веса",
+  },
+  {
+    id: "ru_RU-dmitri-medium",
+    engine: "piper",
+    shortLabel: "Piper · Дмитрий",
+    sampleRateHz: 22050,
+    licenseNote: "MIT / открытые веса",
+  },
+  {
+    id: "ru_RU-irina-medium",
+    engine: "piper",
+    shortLabel: "Piper · Ирина",
+    sampleRateHz: 22050,
+    licenseNote: "MIT / открытые веса",
+  },
+  {
+    id: "ru-RU-DmitryNeural",
+    engine: "edge_neural",
+    shortLabel: "Edge · Дмитрий",
+    sampleRateHz: 24000,
+    licenseNote: "Облачный сервис Microsoft",
+  },
+  {
+    id: "ru-RU-SvetlanaNeural",
+    engine: "edge_neural",
+    shortLabel: "Edge · Светлана",
+    sampleRateHz: 24000,
+    licenseNote: "Облачный сервис Microsoft",
+  },
+];
+
+export function findMobileTtsVoicePreset(voice?: string | null): MobileTtsVoicePreset | undefined {
+  const normalized = (voice || "").trim().toLowerCase();
+  if (!normalized) return undefined;
+  return MOBILE_TTS_VOICES.find((item) => item.id.toLowerCase() === normalized);
+}
+
+export function getDefaultMobileVoiceForEngine(engine: TtsEngine): string {
+  switch (engine) {
+    case "silero_v5":
+      return "eugene";
+    case "piper":
+      return "ru_RU-dmitri-medium";
+    case "edge_neural":
+      return "ru-RU-DmitryNeural";
+    case "teratts_v2":
+    case "auto":
+    default:
+      return "ru_m5";
+  }
 }
 
 export interface AgentSpeechEventDTO {
@@ -175,6 +316,9 @@ export interface AgentSpeechEventDTO {
   agentName: string;
   text: string;
   priority: "direct" | "heartbeat";
+  ttsEngine?: string | null;
+  audioBase64?: string | null;
+  audioMimeType?: string | null;
   createdAt: string;
 }
 
@@ -205,6 +349,8 @@ export interface MeetingSummary {
   allowExternalGuests: boolean;
   lobbyEnabled: boolean;
   isOrganizer: boolean;
+  activeRecordingId?: string | null;
+  activeRecordingMode?: "audio_video" | "audio_only" | null;
   createdAt: string;
   activeAgentSession?: ActiveAgentSessionDTO | null;
 }

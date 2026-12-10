@@ -438,6 +438,66 @@ export const mobileApi = {
       token,
     ),
 
+  getAiClientSettings: (baseUrl: string) =>
+    request<{
+      agentName: string;
+      wakeWords: string[];
+      clientSttDefault: string;
+      serverSttEngine?: string;
+      serverSttAvailable?: boolean;
+      ttsEngine?: string;
+      ttsVoice?: string;
+    }>(baseUrl, "/api/v1/ai/client-settings"),
+
+  getAdminAiConfig: (baseUrl: string, token: string) =>
+    request<{
+      config: {
+        ttsEngine: string;
+        ttsVoice: string;
+        ttsSpeed: number;
+      };
+    }>(baseUrl, "/api/v1/admin/ai-config", {}, token),
+
+  updateAdminAiConfig: (
+    baseUrl: string,
+    token: string,
+    body: { ttsEngine?: string; ttsVoice?: string; ttsSpeed?: number },
+  ) =>
+    request<{
+      config: {
+        ttsEngine: string;
+        ttsVoice: string;
+        ttsSpeed: number;
+      };
+    }>(
+      baseUrl,
+      "/api/v1/admin/ai-config",
+      { method: "PUT", body: JSON.stringify(body) },
+      token,
+    ),
+
+  testAdminAiTts: (
+    baseUrl: string,
+    token: string,
+    body: { ttsEngine?: string; ttsVoice?: string; ttsSpeed?: number; text?: string },
+  ) =>
+    request<{
+      ok: boolean;
+      ttsEngine?: string;
+      voiceUsed?: string;
+      voice?: string;
+      latencyMs?: number;
+      spokenText?: string;
+      audioBase64?: string | null;
+      audioMimeType?: string | null;
+      error?: string;
+    }>(
+      baseUrl,
+      "/api/v1/admin/ai-config/test-tts",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
   getMeetingTranscript: (baseUrl: string, token: string, meetingId: string) =>
     request<{
       segments: TranscriptUtteranceDTO[];
@@ -462,6 +522,45 @@ export const mobileApi = {
           source: body.source ?? "client_mobile",
           language: "ru",
           forceDirect: body.forceDirect ?? true,
+        }),
+      },
+      token,
+    ),
+
+  submitTranscriptAudioChunk: (
+    baseUrl: string,
+    token: string,
+    meetingId: string,
+    body: {
+      audioBase64: string;
+      mimeType?: string;
+      language?: string;
+      startedAt?: string;
+      endedAt?: string;
+      source?: "server_stt" | "client_mobile";
+      forceDirect?: boolean;
+    },
+  ) =>
+    request<{
+      utterance: TranscriptUtteranceDTO | null;
+      ignored?: boolean;
+      engine?: string;
+      model?: string;
+      latencyMs?: number;
+    }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/transcript/audio-chunk`,
+      {
+        method: "POST",
+        timeoutMs: 45_000,
+        body: JSON.stringify({
+          audioBase64: body.audioBase64,
+          mimeType: body.mimeType ?? "audio/m4a",
+          language: body.language ?? "ru",
+          startedAt: body.startedAt,
+          endedAt: body.endedAt,
+          source: body.source ?? "client_mobile",
+          forceDirect: body.forceDirect,
         }),
       },
       token,

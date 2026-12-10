@@ -1,8 +1,27 @@
+import type { SpeakerPrivilegeTier } from "@lsm/shared";
+
 export interface CommsSessionContext {
   apiBaseUrl: string;
   bearerToken: string;
   conversationId: string;
   sessionId: string;
+  requesterUserId?: string | null;
+  requesterIdentity?: string | null;
+  requesterName?: string | null;
+  requesterTier?: SpeakerPrivilegeTier;
+}
+
+export function buildRequesterHeaders(ctx: CommsSessionContext): Record<string, string> {
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${ctx.bearerToken}`,
+  };
+  if (ctx.requesterUserId) headers["x-lsm-requester-user-id"] = ctx.requesterUserId;
+  if (ctx.requesterIdentity) headers["x-lsm-requester-identity"] = ctx.requesterIdentity;
+  if (ctx.requesterName) {
+    headers["x-lsm-requester-name"] = encodeURIComponent(ctx.requesterName);
+  }
+  if (ctx.requesterTier) headers["x-lsm-requester-tier"] = ctx.requesterTier;
+  return headers;
 }
 
 export async function commsListUsers(
@@ -11,11 +30,16 @@ export async function commsListUsers(
 ): Promise<{ ok: boolean; summary: string; users?: unknown[]; error?: string }> {
   const qs = args.query ? `?q=${encodeURIComponent(args.query)}` : "";
   const res = await fetch(`${ctx.apiBaseUrl}/comms/users${qs}`, {
-    headers: { authorization: `Bearer ${ctx.bearerToken}` },
+    headers: buildRequesterHeaders(ctx),
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) {
-    return { ok: false, summary: "Не удалось получить список сотрудников", error: `HTTP ${res.status}` };
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    return {
+      ok: false,
+      summary: errBody.error || "Не удалось получить список сотрудников",
+      error: errBody.error || `HTTP ${res.status}`,
+    };
   }
   const data = (await res.json()) as {
     users: Array<{ id: string; displayName: string; email: string | null; tags: string[] }>;
@@ -34,11 +58,16 @@ export async function commsListMeetings(
   ctx: CommsSessionContext,
 ): Promise<{ ok: boolean; summary: string; meetings?: unknown[]; error?: string }> {
   const res = await fetch(`${ctx.apiBaseUrl}/comms/meetings`, {
-    headers: { authorization: `Bearer ${ctx.bearerToken}` },
+    headers: buildRequesterHeaders(ctx),
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) {
-    return { ok: false, summary: "Не удалось получить список встреч", error: `HTTP ${res.status}` };
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    return {
+      ok: false,
+      summary: errBody.error || "Не удалось получить список встреч",
+      error: errBody.error || `HTTP ${res.status}`,
+    };
   }
   const data = (await res.json()) as {
     meetings: Array<{ id: string; title: string; scheduledAt: string | null; url: string }>;
@@ -69,7 +98,7 @@ export async function commsCreateMeeting(
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${ctx.bearerToken}`,
+      ...buildRequesterHeaders(ctx),
     },
     body: JSON.stringify({
       title: args.title.trim().slice(0, 120),

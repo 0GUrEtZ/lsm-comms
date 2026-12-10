@@ -5,6 +5,7 @@ import type {
   AgentWebhookPayload,
   AgentWorkerMeetingDTO,
 } from "@lsm/shared";
+import { getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
 import {
   getActiveSessionsSnapshot,
   handleCallEnded,
@@ -29,6 +30,7 @@ export type SupervisorToWorkerMsg =
   | { type: "session_requested"; reqId: string; payload: AgentSessionRequestedWebhook }
   | { type: "webhook_event"; payload: AgentWebhookPayload }
   | { type: "heartbeat_now"; sessionId: string }
+  | { type: "reload_config" }
   | { type: "drain" }
   | { type: "shutdown" };
 
@@ -111,7 +113,7 @@ process.on("message", async (msg: SupervisorToWorkerMsg) => {
             await handleTranscriptUtterance(payload);
             break;
           case "room.floor_updated":
-            handleFloorUpdated(payload);
+            await handleFloorUpdated(payload);
             break;
           case "agent.mode.changed":
             await handleModeChanged(payload);
@@ -141,6 +143,10 @@ process.on("message", async (msg: SupervisorToWorkerMsg) => {
       }
       case "heartbeat_now":
         triggerManualHeartbeatForSession(msg.sessionId);
+        break;
+      case "reload_config":
+        invalidatePlushkinConfigCache();
+        void getPlushkinConfig(true);
         break;
       case "drain":
         isDraining = true;

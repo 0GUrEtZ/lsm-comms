@@ -1,4 +1,4 @@
-import type { AiAgentRuntimeConfigDTO } from "@lsm/shared";
+import type { AiAgentRuntimeConfigDTO, SpeakerPrivilegeTier } from "@lsm/shared";
 import { persistRefreshedOAuthTokens } from "../config-client.js";
 
 export interface LlmToolDefinition {
@@ -25,6 +25,23 @@ export interface LlmCompletionResult {
   toolCalls: LlmToolCall[];
   providerUsed: string;
   modelUsed: string;
+}
+
+const DEFAULT_VOICE_TIMEOUT_MS = 16_000;
+const RETRYABLE_HTTP_RE = /HTTP (429|500|502|503|504)\b/;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableLlmError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  const msg = err.message;
+  return (
+    RETRYABLE_HTTP_RE.test(msg) ||
+    /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(msg)
+  );
 }
 
 async function ensureFreshOAuthAccessToken(
@@ -93,6 +110,8 @@ async function callOpenAiStyle(input: {
   tools?: LlmToolDefinition[];
   temperature: number;
   jsonMode?: boolean;
+  maxTokens?: number;
+  timeoutMs?: number;
   providerLabel: string;
 }): Promise<LlmCompletionResult> {
   const formattedMessages = input.messages.map((m) => {
@@ -128,6 +147,9 @@ async function callOpenAiStyle(input: {
     messages: formattedMessages,
     temperature: input.temperature,
   };
+  if (typeof input.maxTokens === "number" && input.maxTokens > 0) {
+    payload.max_tokens = input.maxTokens;
+  }
 
   if (input.tools && input.tools.length > 0) {
     payload.tools = input.tools.map((t) => ({
@@ -157,7 +179,7 @@ async function callOpenAiStyle(input: {
     method: "POST",
     headers: reqHeaders,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(45_000),
+    signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -183,7 +205,9 @@ async function callOpenAiStyle(input: {
     .map((tc, idx) => {
       let args: Record<string, unknown> = {};
       try {
-        args = tc.function?.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+        args = tc.function?.arguments
+          ? (JSON.parse(tc.function.arguments) as Record<string, unknown>)
+          : {};
       } catch {
         args = {};
       }
@@ -211,6 +235,8 @@ async function callAnthropicStyle(input: {
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
   temperature: number;
+  maxTokens?: number;
+  timeoutMs?: number;
 }): Promise<LlmCompletionResult> {
   const systemMsg = input.messages
     .filter((m) => m.role === "system")
@@ -257,7 +283,7 @@ async function callAnthropicStyle(input: {
 
   const payload: Record<string, unknown> = {
     model: input.model,
-    max_tokens: 1500,
+    max_tokens: input.maxTokens ?? 1024,
     temperature: input.temperature,
     messages: nonSystem,
   };
@@ -285,7 +311,7 @@ async function callAnthropicStyle(input: {
     method: "POST",
     headers: reqHeaders,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(45_000),
+    signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -331,6 +357,8 @@ async function callGeminiStyle(input: {
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
   temperature: number;
+  maxTokens?: number;
+  timeoutMs?: number;
 }): Promise<LlmCompletionResult> {
   const systemText = input.messages
     .filter((m) => m.role === "system")
@@ -386,9 +414,16 @@ async function callGeminiStyle(input: {
     });
   }
 
+  const generationConfig: Record<string, unknown> = {
+    temperature: input.temperature,
+  };
+  if (typeof input.maxTokens === "number" && input.maxTokens > 0) {
+    generationConfig.maxOutputTokens = input.maxTokens;
+  }
+
   const payload: Record<string, unknown> = {
     contents,
-    generationConfig: { temperature: input.temperature },
+    generationConfig,
   };
   if (systemText) {
     payload.systemInstruction = { parts: [{ text: systemText }] };
@@ -420,7 +455,7 @@ async function callGeminiStyle(input: {
     method: "POST",
     headers: reqHeaders,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(45_000),
+    signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
@@ -459,49 +494,62 @@ async function callGeminiStyle(input: {
   };
 }
 
+function extractTargetNameFromCommand(command: string, triggerPattern: RegExp): string {
+  const after = command.replace(triggerPattern, "").trim();
+  const cleaned = after
+    .replace(/^(участника|пользователя|человека|гостя|коллегу|для|у|по|пожалуйста)\s+/i, "")
+    .replace(/\s+(из комнаты|со встречи|из созвона|пожалуйста|микрофон|камеру|звук).*$/i, "")
+    .replace(/[.!?,;:]+$/g, "")
+    .trim();
+  return cleaned.slice(0, 80);
+}
+
 /**
  * Local deterministic Russian heuristic engine used when llmProvider === "local_heuristic"
- * or as graceful fallback if external LLM is temporarily unavailable.
+ * or as graceful fallback if all configured external LLM models fail.
  */
 function runLocalHeuristic(input: {
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
   jsonMode?: boolean;
+  speakerTier?: SpeakerPrivilegeTier;
+  isExternalFallback?: boolean;
 }): LlmCompletionResult {
   const lastUser = [...input.messages].reverse().find((m) => m.role === "user")?.content ?? "";
   const lastTool = [...input.messages].reverse().find((m) => m.role === "tool");
   const lower = lastUser.toLowerCase();
 
-  // If tool just executed, summarize its output concisely in Russian
+  // Summarize tool execution concisely in natural Russian without repetitive templates
   if (lastTool) {
     try {
       const parsed = JSON.parse(lastTool.content) as {
+        ok?: boolean;
         summary?: string;
         url?: string;
         error?: string;
       };
-      if (parsed.error) {
+      if (parsed.ok === false || parsed.error) {
         return {
-          content: `Попробовал выполнить действие, но возникла ошибка: ${parsed.error}`,
+          content: parsed.summary || `Не получилось выполнить запрос: ${parsed.error}.`,
           toolCalls: [],
           providerUsed: "local_heuristic",
-          modelUsed: "builtin-ru-v1",
+          modelUsed: "builtin-ru-v2",
         };
       }
       return {
         content: parsed.url
-          ? `Готово! ${parsed.summary ?? "Действие выполнено."} Ссылка: ${parsed.url}`
-          : `Готово! ${parsed.summary ?? "Действие выполнено."}`,
+          ? `${parsed.summary ?? "Готово."} Ссылку отправил в чат.`
+          : `${parsed.summary ?? "Готово."}`,
         toolCalls: [],
         providerUsed: "local_heuristic",
-        modelUsed: "builtin-ru-v1",
+        modelUsed: "builtin-ru-v2",
       };
     } catch {
       return {
-        content: `Готово! Результат: ${lastTool.content.slice(0, 300)}`,
+        content: `Готово, выполнил.`,
         toolCalls: [],
         providerUsed: "local_heuristic",
-        modelUsed: "builtin-ru-v1",
+        modelUsed: "builtin-ru-v2",
       };
     }
   }
@@ -514,9 +562,8 @@ function runLocalHeuristic(input: {
       .filter((l) => l.startsWith("[") || l.includes(":"));
     const recentSnippets = lines.slice(-5).map((l) => `- ${l.slice(0, 140)}`).join("\n");
     const summary =
-      recentSnippets || "Обсуждение идёт в штатном режиме, новых явных поручений не зафиксировано.";
+      recentSnippets || "Обсуждение идёт в штатном режиме, явных поручений пока не было.";
 
-    // Check if participants explicitly asked for a doc/ticket/meeting in recent dialog
     const wantsJira = /(заведи|создай|поставь)\s+(задач|тикет|баг).*(jira|джир)/i.test(lastUser);
     const wantsConfluence = /(найди|посмотри|проверь).*(confluence|конфлю|документац|регламент)/i.test(
       lastUser,
@@ -535,16 +582,16 @@ function runLocalHeuristic(input: {
               ? "В обсуждении возник вопрос по документации Confluence"
               : "Участники договорились назначить следующую встречу",
           replyText: wantsJira
-            ? "Коллеги, я зафиксировал задачу и могу оформить её в Jira."
+            ? "Коллеги, я зафиксировал задачу и завёл её в Джира."
             : wantsConfluence
-              ? "Коллеги, я проверю документацию в Confluence и отправлю ссылку в чат."
-              : "Коллеги, я запланирую следующую встречу в LSM.Comms и пришлю ссылку в чат.",
+              ? "Коллеги, сейчас проверю документацию в Конфлюенс и пришлю ссылку в чат."
+              : "Коллеги, запланирую следующую встречу и отправлю ссылку в чат.",
           suggestedAction: wantsJira ? "jira_create" : wantsConfluence ? "confluence_search" : "comms_meeting",
           actionQuery: lines[lines.length - 1] ?? "",
         }),
         toolCalls: [],
         providerUsed: "local_heuristic",
-        modelUsed: "builtin-ru-v1",
+        modelUsed: "builtin-ru-v2",
       };
     }
 
@@ -553,22 +600,202 @@ function runLocalHeuristic(input: {
         updatedSummary: summary,
         decision: "silent",
         confidence: 0.35,
-        reason: "Коллеги ведут рабочее обсуждение, вмешательство не требуется.",
+        reason: "Идёт рабочее обсуждение, вмешательство не требуется.",
         replyText: "",
       }),
       toolCalls: [],
       providerUsed: "local_heuristic",
-      modelUsed: "builtin-ru-v1",
+      modelUsed: "builtin-ru-v2",
     };
   }
 
-  // Direct command with tools — classify ONLY the direct addressee command, not prior context!
   const directMatch = lastUser.match(/К тебе напрямую обратился(?:\(ась\))?[^:]*:\s*"([^"]+)"/i);
   const commandFocus = (directMatch?.[1] ?? lastUser).trim();
   const cmdLower = commandFocus.toLowerCase();
   const availableTools = new Set((input.tools ?? []).map((t) => t.name));
 
-  // 1. Create Jira issue
+  // If external guest asked for restricted room/corporate actions, politely refuse
+  if (
+    input.speakerTier === "external" &&
+    /(запис|замьют|заглуш|микрофон|кик|удали|выгони|впусти|лобби|заверши\s+встреч|jira|джир|confluence|конфлю|позови|сотрудник|назначь\s+встреч)/i.test(
+      cmdLower,
+    )
+  ) {
+    return {
+      content: "Извините, внешним гостям управление комнатой и корпоративными сервисами недоступно.",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  // Room Control Commands (deterministic tool dispatch for local_heuristic / fallback)
+  if (
+    availableTools.has("room_recording") &&
+    /(включи|запусти|поставь|начни|стартуй).*запис/i.test(cmdLower)
+  ) {
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_room_rec_start",
+          name: "room_recording",
+          arguments: { action: "start", reason: `Запрос участника: ${commandFocus}` },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (
+    availableTools.has("room_recording") &&
+    /(останови|выключи|прекрати|стоп).*запис/i.test(cmdLower)
+  ) {
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_room_rec_stop",
+          name: "room_recording",
+          arguments: { action: "stop", reason: `Запрос участника: ${commandFocus}` },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (
+    availableTools.has("room_mute_all") &&
+    /(замьют|выключи\s+микрофон|отключи\s+звук|заглуши).*(всем|всех|остальн)/i.test(cmdLower)
+  ) {
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_room_mute_all",
+          name: "room_mute_all",
+          arguments: { reason: `Запрос участника: ${commandFocus}` },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (
+    availableTools.has("room_kick_participant") &&
+    /(кик|удали|выгони|исключи|отключи\s+от\s+встреч)/i.test(cmdLower)
+  ) {
+    const targetName = extractTargetNameFromCommand(
+      commandFocus,
+      /^.*?(?:кикни|кик|удали|выгони|исключи|отключи\s+от\s+встречи)\s+/i,
+    );
+    if (targetName) {
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "heur_room_kick",
+            name: "room_kick_participant",
+            arguments: { targetName, reason: `Запрос участника: ${commandFocus}` },
+          },
+        ],
+        providerUsed: "local_heuristic",
+        modelUsed: "builtin-ru-v2",
+      };
+    }
+  }
+
+  if (
+    availableTools.has("room_mute_participant") &&
+    /(замьют|выключи\s+микрофон|отключи\s+микрофон|заглуши|выключи\s+звук)/i.test(cmdLower)
+  ) {
+    const targetName = extractTargetNameFromCommand(
+      commandFocus,
+      /^.*?(?:замьють|замьют|выключи\s+микрофон|отключи\s+микрофон|заглуши|выключи\s+звук)\s+/i,
+    );
+    if (targetName) {
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "heur_room_mute",
+            name: "room_mute_participant",
+            arguments: {
+              targetName,
+              kind: "audio",
+              reason: `Запрос участника: ${commandFocus}`,
+            },
+          },
+        ],
+        providerUsed: "local_heuristic",
+        modelUsed: "builtin-ru-v2",
+      };
+    }
+  }
+
+  if (
+    availableTools.has("room_lobby_action") &&
+    /(впусти|пусти|прими|отклони|кто\s+в\s+ожидании|лобби|комнат[аеу]\s+ожидания)/i.test(cmdLower)
+  ) {
+    const isReject = /отклони|не\s+пускай/i.test(cmdLower);
+    const isList = /кто\s+в\s+ожидании|покажи|список/i.test(cmdLower);
+    const isAll = /всех|всю/i.test(cmdLower);
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_room_lobby",
+          name: "room_lobby_action",
+          arguments: {
+            action: isList ? "list" : isReject ? "reject" : isAll ? "admit_all" : "admit",
+            reason: `Запрос участника: ${commandFocus}`,
+          },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (
+    availableTools.has("room_get_state") &&
+    /(кто\s+в\s+комнате|кто\s+на\s+встрече|список\s+участников|статус\s+комнаты)/i.test(cmdLower)
+  ) {
+    return {
+      content: "",
+      toolCalls: [{ id: "heur_room_state", name: "room_get_state", arguments: {} }],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (/(заверши|закрой|закончи)\s+встреч/i.test(cmdLower)) {
+    if (availableTools.has("room_end_meeting")) {
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "heur_room_end",
+            name: "room_end_meeting",
+            arguments: { reason: `Команда организатора: ${commandFocus}` },
+          },
+        ],
+        providerUsed: "local_heuristic",
+        modelUsed: "builtin-ru-v2",
+      };
+    }
+    return {
+      content: "Завершить встречу для всех может только её организатор.",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  // Jira create
   if (
     availableTools.has("jira_create_issue") &&
     /(поставь|создай|заведи|оформи).*(задач|тикет|баг|jira|джир)/i.test(cmdLower)
@@ -585,17 +812,17 @@ function runLocalHeuristic(input: {
           id: "heur_jira_create",
           name: "jira_create_issue",
           arguments: {
-            summary: cleanTitle || "Задача по итогам встречи LSM.Comms",
-            description: `Создано ИИ-агентом Плюшкин по запросу со встречи:\n${commandFocus}`,
+            summary: cleanTitle || "Задача по итогам встречи",
+            description: `Создано Плюшкиным по запросу со встречи:\n${commandFocus}`,
           },
         },
       ],
       providerUsed: "local_heuristic",
-      modelUsed: "builtin-ru-v1",
+      modelUsed: "builtin-ru-v2",
     };
   }
 
-  // 2. Search Jira
+  // Jira search
   if (
     availableTools.has("jira_search_issues") &&
     /(найди|поищи|проверь|статус|какие).*(задач|тикет|jira|джир)/i.test(cmdLower)
@@ -614,11 +841,11 @@ function runLocalHeuristic(input: {
         },
       ],
       providerUsed: "local_heuristic",
-      modelUsed: "builtin-ru-v1",
+      modelUsed: "builtin-ru-v2",
     };
   }
 
-  // 3. Search Confluence
+  // Confluence search
   if (
     availableTools.has("confluence_search") &&
     /(найди|поищи|посмотри|что написано|документац|регламент|инструкц|confluence|конфлю|вики|wiki)/i.test(
@@ -639,11 +866,11 @@ function runLocalHeuristic(input: {
         },
       ],
       providerUsed: "local_heuristic",
-      modelUsed: "builtin-ru-v1",
+      modelUsed: "builtin-ru-v2",
     };
   }
 
-  // 4. Schedule LSM.Comms meeting
+  // Schedule LSM.Comms meeting
   if (
     availableTools.has("comms_create_meeting") &&
     /(назначь|запланируй|создай|поставь).*(встреч|созвон|синк|митинг)/i.test(cmdLower)
@@ -665,11 +892,35 @@ function runLocalHeuristic(input: {
         },
       ],
       providerUsed: "local_heuristic",
-      modelUsed: "builtin-ru-v1",
+      modelUsed: "builtin-ru-v2",
     };
   }
 
-  // 5. Post-meeting summary prompt detection
+  // Chat send
+  if (
+    availableTools.has("comms_send_chat_message") &&
+    /(напиши|отправь|скинь).*(чат|сообщен)/i.test(cmdLower)
+  ) {
+    const msg = commandFocus
+      .replace(/^.*?(?:в\s+чат|чат|сообщение)\s*/i, "")
+      .trim();
+    if (msg) {
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "heur_comms_chat",
+            name: "comms_send_chat_message",
+            arguments: { content: msg },
+          },
+        ],
+        providerUsed: "local_heuristic",
+        modelUsed: "builtin-ru-v2",
+      };
+    }
+  }
+
+  // Post-meeting summary prompt
   if (lower.includes("итоговое саммари встречи") || lower.includes("сформируй саммари")) {
     const transcriptLines = lastUser
       .split("\n")
@@ -682,21 +933,76 @@ function runLocalHeuristic(input: {
         "",
         "**Ключевые тезисы обсуждения:**",
         bullets || "- Зафиксирован транскрипт встречи.",
-        "",
-        "**Рекомендация:** для глубокого нейро-саммари и свободного анализа подключите LLM-провайдер (Ollama, OpenRouter, ModelProxy или OAuth-подписку) в Админ-панели → «ИИ-агент Плюшкин».",
       ].join("\n"),
       toolCalls: [],
       providerUsed: "local_heuristic",
-      modelUsed: "builtin-ru-v1",
+      modelUsed: "builtin-ru-v2",
     };
   }
 
-  // Default helpful conversational response
+  // Conversational human responses (no robotic capability list spam!)
+  if (/^(привет|здравствуй|добрый\s+(день|вечер|утро)|хай)/i.test(cmdLower)) {
+    return {
+      content: "Привет! Я на связи, чем помочь?",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (/(как\s+(твои\s+)?дела|как\s+ты|как\s+жизнь|как\s+настроение)/i.test(cmdLower)) {
+    return {
+      content: "Всё отлично, слушаю встречу и готов помочь. Что нужно сделать?",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (/^(спасибо|благодарю|круто|молодец|супер|отлично)/i.test(cmdLower)) {
+    return {
+      content: "Пожалуйста! Если понадоблюсь, просто позови.",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (/(что\s+(ты\s+)?умеешь|какие\s+функции|чем\s+(можешь\s+)?помочь|расскажи\s+о\s+себе)/i.test(cmdLower)) {
+    return {
+      content:
+        input.speakerTier === "external"
+          ? "Могу ответить на вопросы по встрече и написать сообщение в общий чат."
+          : "Могу включать запись, управлять микрофонами, впускать гостей, звать коллег, заводить задачи в Джира, искать в Конфлюенс и подводить итоги.",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (/(скажи\s+что|ты\s+тут|ты\s+здесь|слышишь\s+меня|проверка)/i.test(cmdLower)) {
+    return {
+      content: "Да, я здесь и всё слышу. Чем помочь?",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (input.isExternalFallback) {
+    return {
+      content: "Извини, языковая модель сейчас подвисла и не ответила. Повтори, пожалуйста, через пару секунд.",
+      toolCalls: [],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
   return {
-    content: `Слушаю вас! Вы сказали: «${commandFocus.slice(0, 160)}». Я могу поставить задачу в Jira, поискать в Confluence, назначить встречу в LSM.Comms или подготовить саммари.`,
+    content: "Я здесь и слушаю. Уточни, пожалуйста, что именно нужно сделать.",
     toolCalls: [],
     providerUsed: "local_heuristic",
-    modelUsed: "builtin-ru-v1",
+    modelUsed: "builtin-ru-v2",
   };
 }
 
@@ -705,145 +1011,203 @@ export async function runLlmCompletion(input: {
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
   jsonMode?: boolean;
+  maxTokens?: number;
+  timeoutMs?: number;
+  preferFastModel?: boolean;
+  speakerTier?: SpeakerPrivilegeTier;
 }): Promise<LlmCompletionResult> {
   const { config: cfg, messages, tools, jsonMode } = input;
 
   if (cfg.llmProvider === "local_heuristic") {
-    return runLocalHeuristic({ messages, tools, jsonMode });
+    return runLocalHeuristic({
+      messages,
+      tools,
+      jsonMode,
+      speakerTier: input.speakerTier,
+      isExternalFallback: false,
+    });
   }
 
-  const modelsToTry = [cfg.llmModel || "gpt-4o-mini", ...(cfg.llmFallbackModels ?? [])].filter(
-    Boolean,
-  );
+  const rawModels: string[] = [];
+  if (input.preferFastModel && cfg.llmFastModel?.trim()) {
+    rawModels.push(cfg.llmFastModel.trim());
+  }
+  rawModels.push(cfg.llmModel || "gpt-4o-mini");
+  for (const fb of cfg.llmFallbackModels ?? []) {
+    if (fb.trim()) rawModels.push(fb.trim());
+  }
+  // Auto-add a fast ModelProxy backup if user didn't configure fallback models manually
+  if (cfg.llmProvider === "modelproxy" && (cfg.llmFallbackModels ?? []).length === 0) {
+    rawModels.push(cfg.llmModel === "gpt-5.6-luna" ? "claude-haiku-4-5" : "gpt-5.6-luna");
+  }
 
+  const modelsToTry = Array.from(new Set(rawModels.filter(Boolean)));
   let lastError: Error | null = null;
 
-  for (const model of modelsToTry) {
-    try {
-      if (cfg.llmProvider === "anthropic") {
-        if (!cfg.llmApiKey) throw new Error("Anthropic API key is missing");
-        return await callAnthropicStyle({
-          baseUrl: cfg.llmBaseUrl || "https://api.anthropic.com/v1",
-          model,
-          token: cfg.llmApiKey,
-          isOAuthBearer: false,
-          headers: cfg.llmCustomHeaders,
-          messages,
-          tools,
-          temperature: cfg.llmTemperature,
-        });
-      }
-
-      if (cfg.llmProvider === "gemini") {
-        if (!cfg.llmApiKey) throw new Error("Gemini API key is missing");
-        return await callGeminiStyle({
-          baseUrl: cfg.llmBaseUrl || "https://generativelanguage.googleapis.com/v1beta",
-          model,
-          token: cfg.llmApiKey,
-          isOAuthBearer: false,
-          headers: cfg.llmCustomHeaders,
-          messages,
-          tools,
-          temperature: cfg.llmTemperature,
-        });
-      }
-
-      if (cfg.llmProvider === "oauth_subscription") {
-        const oauthToken = await ensureFreshOAuthAccessToken(cfg);
-        if (!oauthToken) throw new Error("OAuth subscription token is missing");
-
-        if (cfg.oauthApiProtocol === "anthropic") {
-          return await callAnthropicStyle({
-            baseUrl: cfg.oauthApiBaseUrl || "https://api.anthropic.com/v1",
-            model,
-            token: oauthToken,
-            isOAuthBearer: true,
-            headers: cfg.llmCustomHeaders,
-            messages,
-            tools,
-            temperature: cfg.llmTemperature,
-          });
-        }
-        if (cfg.oauthApiProtocol === "gemini") {
-          return await callGeminiStyle({
-            baseUrl: cfg.oauthApiBaseUrl || "https://generativelanguage.googleapis.com/v1beta",
-            model,
-            token: oauthToken,
-            isOAuthBearer: true,
-            headers: cfg.llmCustomHeaders,
-            messages,
-            tools,
-            temperature: cfg.llmTemperature,
-          });
-        }
-        return await callOpenAiStyle({
-          baseUrl: cfg.oauthApiBaseUrl || cfg.llmBaseUrl || "https://api.openai.com/v1",
-          model,
-          token: oauthToken,
-          headers: cfg.llmCustomHeaders,
-          messages,
-          tools,
-          temperature: cfg.llmTemperature,
-          jsonMode,
-          providerLabel: "oauth_openai",
-        });
-      }
-
-      if (cfg.llmProvider === "openrouter") {
-        const headers: Record<string, string> = { ...cfg.llmCustomHeaders };
-        if (cfg.openRouterSiteUrl) headers["HTTP-Referer"] = cfg.openRouterSiteUrl;
-        if (cfg.openRouterAppName) headers["X-Title"] = cfg.openRouterAppName;
-        return await callOpenAiStyle({
-          baseUrl: cfg.llmBaseUrl || "https://openrouter.ai/api/v1",
-          model,
-          token: cfg.llmApiKey,
-          headers,
-          messages,
-          tools,
-          temperature: cfg.llmTemperature,
-          jsonMode,
-          providerLabel: "openrouter",
-        });
-      }
-
-      if (cfg.llmProvider === "modelproxy") {
-        const headers: Record<string, string> = { ...cfg.llmCustomHeaders };
-        const rawUrl = (cfg.modelProxyUrl || "").trim();
-        const effectiveUrl =
-          !rawUrl || rawUrl === "http://localhost:8090/v1"
-            ? "https://api.modelproxy.org/v1"
-            : rawUrl;
-        return await callOpenAiStyle({
-          baseUrl: effectiveUrl,
-          model,
-          token: cfg.modelProxyApiKey || cfg.llmApiKey,
-          headers,
-          messages,
-          tools,
-          temperature: cfg.llmTemperature,
-          jsonMode,
-          providerLabel: "modelproxy",
-        });
-      }
-
-      // Default: openai_compatible (Ollama, vLLM, llama.cpp, OpenAI, etc.)
-      return await callOpenAiStyle({
-        baseUrl: cfg.llmBaseUrl || "http://localhost:11434/v1",
+  const invokeModel = async (model: string): Promise<LlmCompletionResult> => {
+    if (cfg.llmProvider === "anthropic") {
+      if (!cfg.llmApiKey) throw new Error("Anthropic API key is missing");
+      return await callAnthropicStyle({
+        baseUrl: cfg.llmBaseUrl || "https://api.anthropic.com/v1",
         model,
         token: cfg.llmApiKey,
+        isOAuthBearer: false,
+        headers: cfg.llmCustomHeaders,
+        messages,
+        tools,
+        temperature: cfg.llmTemperature,
+        maxTokens: input.maxTokens,
+        timeoutMs: input.timeoutMs,
+      });
+    }
+
+    if (cfg.llmProvider === "gemini") {
+      if (!cfg.llmApiKey) throw new Error("Gemini API key is missing");
+      return await callGeminiStyle({
+        baseUrl: cfg.llmBaseUrl || "https://generativelanguage.googleapis.com/v1beta",
+        model,
+        token: cfg.llmApiKey,
+        isOAuthBearer: false,
+        headers: cfg.llmCustomHeaders,
+        messages,
+        tools,
+        temperature: cfg.llmTemperature,
+        maxTokens: input.maxTokens,
+        timeoutMs: input.timeoutMs,
+      });
+    }
+
+    if (cfg.llmProvider === "oauth_subscription") {
+      const oauthToken = await ensureFreshOAuthAccessToken(cfg);
+      if (!oauthToken) throw new Error("OAuth subscription token is missing");
+
+      if (cfg.oauthApiProtocol === "anthropic") {
+        return await callAnthropicStyle({
+          baseUrl: cfg.oauthApiBaseUrl || "https://api.anthropic.com/v1",
+          model,
+          token: oauthToken,
+          isOAuthBearer: true,
+          headers: cfg.llmCustomHeaders,
+          messages,
+          tools,
+          temperature: cfg.llmTemperature,
+          maxTokens: input.maxTokens,
+          timeoutMs: input.timeoutMs,
+        });
+      }
+      if (cfg.oauthApiProtocol === "gemini") {
+        return await callGeminiStyle({
+          baseUrl: cfg.oauthApiBaseUrl || "https://generativelanguage.googleapis.com/v1beta",
+          model,
+          token: oauthToken,
+          isOAuthBearer: true,
+          headers: cfg.llmCustomHeaders,
+          messages,
+          tools,
+          temperature: cfg.llmTemperature,
+          maxTokens: input.maxTokens,
+          timeoutMs: input.timeoutMs,
+        });
+      }
+      return await callOpenAiStyle({
+        baseUrl: cfg.oauthApiBaseUrl || cfg.llmBaseUrl || "https://api.openai.com/v1",
+        model,
+        token: oauthToken,
         headers: cfg.llmCustomHeaders,
         messages,
         tools,
         temperature: cfg.llmTemperature,
         jsonMode,
-        providerLabel: "openai_compatible",
+        maxTokens: input.maxTokens,
+        timeoutMs: input.timeoutMs,
+        providerLabel: "oauth_openai",
       });
+    }
+
+    if (cfg.llmProvider === "openrouter") {
+      const headers: Record<string, string> = { ...cfg.llmCustomHeaders };
+      if (cfg.openRouterSiteUrl) headers["HTTP-Referer"] = cfg.openRouterSiteUrl;
+      if (cfg.openRouterAppName) headers["X-Title"] = cfg.openRouterAppName;
+      return await callOpenAiStyle({
+        baseUrl: cfg.llmBaseUrl || "https://openrouter.ai/api/v1",
+        model,
+        token: cfg.llmApiKey,
+        headers,
+        messages,
+        tools,
+        temperature: cfg.llmTemperature,
+        jsonMode,
+        maxTokens: input.maxTokens,
+        timeoutMs: input.timeoutMs,
+        providerLabel: "openrouter",
+      });
+    }
+
+    if (cfg.llmProvider === "modelproxy") {
+      const headers: Record<string, string> = { ...cfg.llmCustomHeaders };
+      const rawUrl = (cfg.modelProxyUrl || "").trim();
+      const effectiveUrl =
+        !rawUrl || rawUrl === "http://localhost:8090/v1"
+          ? "https://api.modelproxy.org/v1"
+          : rawUrl;
+      return await callOpenAiStyle({
+        baseUrl: effectiveUrl,
+        model,
+        token: cfg.modelProxyApiKey || cfg.llmApiKey,
+        headers,
+        messages,
+        tools,
+        temperature: cfg.llmTemperature,
+        jsonMode,
+        maxTokens: input.maxTokens,
+        timeoutMs: input.timeoutMs,
+        providerLabel: "modelproxy",
+      });
+    }
+
+    // Default: openai_compatible (Ollama, vLLM, llama.cpp, OpenAI, etc.)
+    return await callOpenAiStyle({
+      baseUrl: cfg.llmBaseUrl || "http://localhost:11434/v1",
+      model,
+      token: cfg.llmApiKey,
+      headers: cfg.llmCustomHeaders,
+      messages,
+      tools,
+      temperature: cfg.llmTemperature,
+      jsonMode,
+      maxTokens: input.maxTokens,
+      timeoutMs: input.timeoutMs,
+      providerLabel: "openai_compatible",
+    });
+  };
+
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const model = modelsToTry[i]!;
+    const attemptStart = Date.now();
+    try {
+      return await invokeModel(model);
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
+      const elapsed = Date.now() - attemptStart;
+      const isLastModel = i === modelsToTry.length - 1;
+      // Do one quick retry on the same model only if it failed fast (< 2.5s) or has no fallback models left
+      if (isRetryableLlmError(err) && (isLastModel || elapsed < 2_500)) {
+        await sleep(250);
+        try {
+          return await invokeModel(model);
+        } catch (retryErr) {
+          lastError = retryErr instanceof Error ? retryErr : new Error(String(retryErr));
+        }
+      }
     }
   }
 
-  // Graceful fallback to local heuristic if all configured LLM models fail
   console.warn("[plushkin:llm] Falling back to local_heuristic after error:", lastError?.message);
-  return runLocalHeuristic({ messages, tools, jsonMode });
+  return runLocalHeuristic({
+    messages,
+    tools,
+    jsonMode,
+    speakerTier: input.speakerTier,
+    isExternalFallback: true,
+  });
 }

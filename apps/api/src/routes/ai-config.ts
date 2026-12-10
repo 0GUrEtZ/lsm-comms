@@ -108,7 +108,7 @@ async function fetchWithOptionalInsecureTls(
   });
 }
 
-async function resolvePlushkinControl(): Promise<{ baseUrl: string; secret: string } | null> {
+export async function resolvePlushkinControl(): Promise<{ baseUrl: string; secret: string } | null> {
   const [agent] = await db
     .select({
       webhookUrl: aiAgents.webhookUrl,
@@ -154,11 +154,15 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
     return reply.send({
       agentName: cfg.agentName,
       wakeWords: cfg.wakeWords,
-      clientSttDefault: cfg.clientSttDefault,
+      clientSttDefault:
+        cfg.clientSttDefault === "whisper_local" ? "server_vad" : cfg.clientSttDefault,
       clientWhisperModel: cfg.clientWhisperModel,
+      serverSttEngine: cfg.serverSttEngine,
+      serverSttAvailable: cfg.serverSttEngine !== "none",
       heartbeatIntervalSec: cfg.heartbeatIntervalSec,
       silenceWaitMs: cfg.silenceWaitMs,
       ttsEngine: cfg.ttsEngine,
+      ttsVoice: cfg.ttsVoice,
     });
   });
 
@@ -234,6 +238,7 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
         jiraEnabled: updated.jiraEnabled,
         confluenceEnabled: updated.confluenceEnabled,
         ttsEngine: updated.ttsEngine,
+        ttsVoice: updated.ttsVoice,
         clientSttDefault: updated.clientSttDefault,
       },
       ipAddress: request.ip,
@@ -773,6 +778,145 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       return reply.code(502).send({
         ok: false,
         error: err instanceof Error ? err.message : "Ошибка соединения с LLM",
+      });
+    }
+  });
+
+  // Проверка подключения TTS (синтез тестовой фразы через локальный движок Плюшкина)
+  app.post("/api/v1/admin/ai-config/test-tts", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const ctrl = await resolvePlushkinControl();
+    if (!ctrl) {
+      return reply.code(502).send({
+        ok: false,
+        error: "Сервис агента «Плюшкин» не зарегистрирован",
+      });
+    }
+
+    const cfg = await getRuntimeAiConfig();
+    const body = (request.body ?? {}) as {
+      ttsEngine?: string;
+      ttsVoice?: string;
+      ttsSpeed?: number;
+      ttsApiUrl?: string;
+      ttsApiKey?: string;
+      ttsModel?: string;
+      piperModelPath?: string;
+      text?: string;
+    };
+
+    try {
+      const res = await fetch(`${ctrl.baseUrl}/tts/preview`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-lsm-agent-secret": ctrl.secret,
+        },
+        body: JSON.stringify({
+          ttsEngine: body.ttsEngine || cfg.ttsEngine,
+          ttsVoice: body.ttsVoice || cfg.ttsVoice,
+          ttsSpeed: typeof body.ttsSpeed === "number" ? body.ttsSpeed : cfg.ttsSpeed,
+          ttsApiUrl: body.ttsApiUrl !== undefined ? body.ttsApiUrl : cfg.ttsApiUrl,
+          ttsApiKey: body.ttsApiKey?.trim() || cfg.ttsApiKey,
+          ttsModel: body.ttsModel || cfg.ttsModel,
+          piperModelPath:
+            body.piperModelPath !== undefined ? body.piperModelPath : cfg.piperModelPath,
+          text:
+            body.text?.trim() ||
+            "Привет! Я Плюшкин. Голос настроен, задержки снижены, готов помочь на встрече.",
+        }),
+        signal: AbortSignal.timeout(45_000),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        return reply.code(502).send({
+          ok: false,
+          error: (data.error as string) || `TTS preview HTTP ${res.status}`,
+        });
+      }
+      return reply.send({
+        ...data,
+        voiceUsed: (data.voiceUsed as string | undefined) ?? (data.voice as string | undefined),
+        spokenText: (data.spokenText as string | undefined) ?? (data.text as string | undefined),
+      });
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : "Сервис Плюшкина недоступен для проверки голоса",
+      });
+    }
+  });
+
+  // Проверка подключения серверного STT (GigaAM ONNX / OpenAI-compatible Whisper API / whisper.cpp)
+  app.post("/api/v1/admin/ai-config/test-stt", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const ctrl = await resolvePlushkinControl();
+    if (!ctrl) {
+      return reply.code(502).send({
+        ok: false,
+        error: "Сервис агента «Плюшкин» не зарегистрирован",
+      });
+    }
+
+    const cfg = await getRuntimeAiConfig();
+    const body = (request.body ?? {}) as {
+      serverSttEngine?: string;
+      serverSttUrl?: string;
+      serverSttApiKey?: string;
+      serverSttModel?: string;
+      whisperCppBinPath?: string;
+      whisperCppModelPath?: string;
+    };
+
+    try {
+      const res = await fetch(`${ctrl.baseUrl}/stt/test`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-lsm-agent-secret": ctrl.secret,
+        },
+        body: JSON.stringify({
+          serverSttEngine: body.serverSttEngine || cfg.serverSttEngine,
+          serverSttUrl: body.serverSttUrl !== undefined ? body.serverSttUrl : cfg.serverSttUrl,
+          serverSttApiKey: body.serverSttApiKey?.trim() || cfg.serverSttApiKey,
+          serverSttModel: body.serverSttModel || cfg.serverSttModel,
+          whisperCppBinPath:
+            body.whisperCppBinPath !== undefined ? body.whisperCppBinPath : cfg.whisperCppBinPath,
+          whisperCppModelPath:
+            body.whisperCppModelPath !== undefined
+              ? body.whisperCppModelPath
+              : cfg.whisperCppModelPath,
+        }),
+        signal: AbortSignal.timeout(95_000),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        return reply.code(502).send({
+          ok: false,
+          ...data,
+          error: (data.error as string) || `STT test HTTP ${res.status}`,
+        });
+      }
+      return reply.send(data);
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Сервис Плюшкина недоступен для проверки серверного STT",
       });
     }
   });

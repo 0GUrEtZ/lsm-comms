@@ -28,6 +28,7 @@ import { RoomEvent, Track } from "livekit-client";
 import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
 import { mobileApi, resolveLivekitUrlForDevice } from "../api";
+import { MobileAgentAudioPlayer } from "../agentAudio";
 import { attachMobileAppStateRecovery, setMobileKeepScreenOn } from "../callResilience";
 import {
   buildMobileAudioCaptureOptions,
@@ -51,7 +52,7 @@ import type {
   UserRole,
 } from "../types";
 import { joinMobileConversationRoom } from "../socket";
-import { PlushkinModal } from "../components/PlushkinModal";
+import { PlushkinModal, type MobileAudioChunkInput } from "../components/PlushkinModal";
 import { ChatDetailScreen } from "./ChatDetailScreen";
 
 interface MeetingRoomScreenProps {
@@ -102,6 +103,7 @@ const INVITE_STATUS_LABELS: Record<CallInviteDTO["status"], string> = {
 
 function RoomContent({
   title,
+  recordingActive = false,
   directCallRinging,
   startedAt,
   initialAudio,
@@ -124,6 +126,7 @@ function RoomContent({
   onChangeNoiseMode,
 }: {
   title: string;
+  recordingActive?: boolean;
   directCallRinging: boolean;
   startedAt: number;
   initialAudio: boolean;
@@ -479,6 +482,11 @@ function RoomContent({
               <>
                 <CallDurationText startedAt={startedAt} style={styles.roomSubtitle} />
                 <Text style={styles.roomSubtitle}>• Участников: {participants.length}</Text>
+                {recordingActive && (
+                  <Text style={[styles.roomSubtitle, { color: "#f87171", fontWeight: "700" }]}>
+                    • REC
+                  </Text>
+                )}
               </>
             )}
           </View>
@@ -881,15 +889,46 @@ export function MeetingRoomScreen({
   const [latestHeartbeat, setLatestHeartbeat] = useState<AgentHeartbeatEventDTO | null>(null);
   const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
   const [lastSpeechBanner, setLastSpeechBanner] = useState<AgentSpeechEventDTO | null>(null);
+  const [meetingTitle, setMeetingTitle] = useState(callState.session.meeting.title);
+  const [recordingActive, setRecordingActive] = useState(
+    Boolean(callState.session.meeting.activeRecordingId),
+  );
+  const [agentVoiceMuted, setAgentVoiceMuted] = useState(false);
+  const [serverSttAvailable, setServerSttAvailable] = useState(true);
+  const [plushkinTtsEngine, setPlushkinTtsEngine] = useState("auto");
+  const [plushkinTtsVoice, setPlushkinTtsVoice] = useState("ru_m5");
+  const [plushkinVoiceChanging, setPlushkinVoiceChanging] = useState(false);
+  const agentVoiceMutedRef = useRef(agentVoiceMuted);
+  agentVoiceMutedRef.current = agentVoiceMuted;
+  const mobileAudioPlayerRef = useRef<MobileAgentAudioPlayer | null>(null);
+  const onLeaveRef = useRef(onLeave);
+  onLeaveRef.current = onLeave;
   const startedAtRef = useRef(Date.now());
   const activeAgentRef = useRef(activeAgent);
   activeAgentRef.current = activeAgent;
+
+  useEffect(() => {
+    setMeetingTitle(callState.session.meeting.title);
+    setRecordingActive(Boolean(callState.session.meeting.activeRecordingId));
+  }, [callState.session.meeting.activeRecordingId, callState.session.meeting.title]);
+
+  useEffect(() => {
+    mobileAudioPlayerRef.current?.setMuted(agentVoiceMuted);
+  }, [agentVoiceMuted]);
 
   const callSessionId = callState.session.meeting.id;
   const conversationId = callState.session.meeting.conversationId;
   const isHost = callState.session.meeting.isOrganizer;
 
   useEffect(() => {
+    void mobileApi
+      .getAiClientSettings(serverUrl)
+      .then((s) => {
+        setServerSttAvailable(s.serverSttAvailable ?? s.serverSttEngine !== "none");
+        if (s.ttsEngine) setPlushkinTtsEngine(s.ttsEngine);
+        if (s.ttsVoice) setPlushkinTtsVoice(s.ttsVoice);
+      })
+      .catch(() => {});
     void mobileApi
       .listAgents(serverUrl, token)
       .then((res) => setAgents(res.agents))
@@ -907,6 +946,9 @@ export function MeetingRoomScreen({
   useEffect(() => {
     if (!socket) return;
     let speechBannerTimer: ReturnType<typeof setTimeout> | null = null;
+    const player = new MobileAgentAudioPlayer();
+    player.setMuted(agentVoiceMutedRef.current);
+    mobileAudioPlayerRef.current = player;
     const leaveRoom = joinMobileConversationRoom(socket, conversationId);
 
     const onConnect = () => {
@@ -959,6 +1001,7 @@ export function MeetingRoomScreen({
     };
     const onSpeech = (sp: AgentSpeechEventDTO) => {
       if (sp.meetingId !== callSessionId) return;
+      player.play(sp);
       setLastSpeechBanner(sp);
       if (speechBannerTimer) clearTimeout(speechBannerTimer);
       speechBannerTimer = setTimeout(() => {
@@ -968,11 +1011,36 @@ export function MeetingRoomScreen({
     };
     const onSpeechCancel = (ev: { meetingId: string }) => {
       if (ev.meetingId !== callSessionId) return;
+      player.stop();
       if (speechBannerTimer) {
         clearTimeout(speechBannerTimer);
         speechBannerTimer = null;
       }
       setLastSpeechBanner(null);
+    };
+    const onRecording = (ev: {
+      meetingId: string;
+      recordingId: string | null;
+      status: string;
+    }) => {
+      if (ev.meetingId !== callSessionId) return;
+      setRecordingActive(ev.status === "active");
+    };
+    const onRoomUpdated = (ev: {
+      meetingId: string;
+      title: string;
+      status: "ringing" | "active" | "ended";
+    }) => {
+      if (ev.meetingId !== callSessionId) return;
+      if (ev.title) setMeetingTitle(ev.title);
+      if (ev.status === "ended") {
+        leavingRef.current = true;
+        if (externalReconnectTimerRef.current) {
+          clearTimeout(externalReconnectTimerRef.current);
+          externalReconnectTimerRef.current = null;
+        }
+        onLeaveRef.current();
+      }
     };
 
     socket.on("connect", onConnect);
@@ -982,9 +1050,13 @@ export function MeetingRoomScreen({
     socket.on("meeting:agent_tool_log", onToolLog);
     socket.on("meeting:agent_speech", onSpeech);
     socket.on("meeting:agent_speech_cancel", onSpeechCancel);
+    socket.on("meeting:recording", onRecording);
+    socket.on("meeting:room_updated", onRoomUpdated);
 
     return () => {
       if (speechBannerTimer) clearTimeout(speechBannerTimer);
+      player.stop();
+      mobileAudioPlayerRef.current = null;
       leaveRoom();
       socket.off("connect", onConnect);
       socket.off("meeting:agent_status", onAgentStatus);
@@ -993,6 +1065,8 @@ export function MeetingRoomScreen({
       socket.off("meeting:agent_tool_log", onToolLog);
       socket.off("meeting:agent_speech", onSpeech);
       socket.off("meeting:agent_speech_cancel", onSpeechCancel);
+      socket.off("meeting:recording", onRecording);
+      socket.off("meeting:room_updated", onRoomUpdated);
     };
   }, [callSessionId, conversationId, serverUrl, socket, token]);
 
@@ -1057,6 +1131,7 @@ export function MeetingRoomScreen({
     try {
       await mobileApi.disconnectAgent(serverUrl, token, callSessionId, activeAgent.sessionId);
       setActiveAgent(null);
+      mobileAudioPlayerRef.current?.stop();
     } catch {
       // Ignore transient disconnect error
     } finally {
@@ -1065,6 +1140,7 @@ export function MeetingRoomScreen({
   }, [activeAgent, agentBusy, callSessionId, serverUrl, token]);
 
   const handleStopAgentSpeech = useCallback(() => {
+    mobileAudioPlayerRef.current?.stop();
     setLastSpeechBanner(null);
     void mobileApi.stopAgentSpeech(serverUrl, token, callSessionId).catch(() => {});
   }, [callSessionId, serverUrl, token]);
@@ -1078,6 +1154,49 @@ export function MeetingRoomScreen({
       });
     },
     [callSessionId, serverUrl, token],
+  );
+
+  const handleSendMobileAudioChunk = useCallback(
+    async (chunk: MobileAudioChunkInput) => {
+      const res = await mobileApi.submitTranscriptAudioChunk(serverUrl, token, callSessionId, {
+        audioBase64: chunk.audioBase64,
+        mimeType: chunk.mimeType,
+        startedAt: chunk.startedAt,
+        endedAt: chunk.endedAt,
+        source: "server_stt",
+      });
+      if (res.utterance) {
+        const seg = res.utterance;
+        setTranscriptSegments((prev) =>
+          prev.some((s) => s.id === seg.id) ? prev : [...prev.slice(-149), seg],
+        );
+      }
+      return {
+        utterance: res.utterance,
+        ignored: res.ignored,
+        engine: res.engine,
+        latencyMs: res.latencyMs,
+      };
+    },
+    [callSessionId, serverUrl, token],
+  );
+
+  const handleChangePlushkinVoice = useCallback(
+    async (engine: string, voice: string) => {
+      if (currentUserRole !== "admin") return;
+      setPlushkinVoiceChanging(true);
+      try {
+        const res = await mobileApi.updateAdminAiConfig(serverUrl, token, {
+          ttsEngine: engine,
+          ttsVoice: voice,
+        });
+        setPlushkinTtsEngine(res.config.ttsEngine);
+        setPlushkinTtsVoice(res.config.ttsVoice);
+      } finally {
+        setPlushkinVoiceChanging(false);
+      }
+    },
+    [currentUserRole, serverUrl, token],
   );
 
   const refreshInvites = useCallback(() => {
@@ -1346,7 +1465,7 @@ export function MeetingRoomScreen({
   const meetingConv = {
     id: callState.session.meeting.conversationId,
     type: "meeting" as const,
-    title: callState.session.meeting.title,
+    title: meetingTitle,
     description: null,
     isBroadcast: false,
     isPublic: false,
@@ -1425,7 +1544,8 @@ export function MeetingRoomScreen({
           </View>
         )}
         <RoomContent
-          title={callState.session.meeting.title}
+          title={meetingTitle}
+          recordingActive={recordingActive}
           directCallRinging={callState.directCallRinging}
           startedAt={startedAtRef.current}
           initialAudio={callState.initialAudio}
@@ -1484,10 +1604,19 @@ export function MeetingRoomScreen({
         onSwitchMode={(mode) => void handleSwitchAgentMode(mode)}
         onDisconnect={() => void handleDisconnectAgent()}
         onStopSpeech={handleStopAgentSpeech}
+        voiceMuted={agentVoiceMuted}
+        onToggleVoiceMuted={() => setAgentVoiceMuted((prev) => !prev)}
+        serverSttAvailable={serverSttAvailable}
         segments={transcriptSegments}
         latestHeartbeat={latestHeartbeat}
         toolLogs={toolLogs}
         onSendUtterance={handleSendMobileUtterance}
+        onSendAudioChunk={handleSendMobileAudioChunk}
+        ttsEngine={plushkinTtsEngine}
+        ttsVoice={plushkinTtsVoice}
+        canChangeVoice={currentUserRole === "admin"}
+        voiceChanging={plushkinVoiceChanging}
+        onChangeVoice={handleChangePlushkinVoice}
       />
 
       <Modal visible={!minimized && inviteOpen} animationType="slide">

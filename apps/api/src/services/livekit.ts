@@ -5,6 +5,7 @@ import {
   EncodedFileType,
   RoomServiceClient,
   S3Upload,
+  TrackSource,
   TrackType,
   WebhookReceiver,
 } from "livekit-server-sdk";
@@ -133,16 +134,129 @@ export async function muteLivekitParticipantAudio(
   }
 }
 
+export interface LivekitRoomParticipantDTO {
+  identity: string;
+  name: string;
+  isExternal: boolean;
+  isAiAgent: boolean;
+  audioMuted: boolean;
+  videoMuted: boolean;
+  hasAudioTrack: boolean;
+  hasVideoTrack: boolean;
+  hasScreenShare: boolean;
+  canPublish: boolean;
+}
+
+export async function listLivekitParticipants(
+  roomName: string,
+): Promise<LivekitRoomParticipantDTO[]> {
+  try {
+    const participants = await roomService.listParticipants(roomName);
+    return participants.map((p) => {
+      let meta: { isExternal?: boolean; isAiAgent?: boolean } = {};
+      if (p.metadata) {
+        try {
+          meta = JSON.parse(p.metadata) as typeof meta;
+        } catch {
+          meta = {};
+        }
+      }
+      const audioTracks = p.tracks.filter((t) => t.type === TrackType.AUDIO);
+      const videoTracks = p.tracks.filter((t) => t.type === TrackType.VIDEO);
+      const hasScreenShare = videoTracks.some((t) => t.source === TrackSource.SCREEN_SHARE);
+
+      return {
+        identity: p.identity,
+        name: p.name || p.identity,
+        isExternal: Boolean(meta.isExternal) || p.identity.startsWith("guest:"),
+        isAiAgent: Boolean(meta.isAiAgent) || p.identity.startsWith("agent:"),
+        audioMuted: audioTracks.length === 0 || audioTracks.every((t) => t.muted),
+        videoMuted: videoTracks.length === 0 || videoTracks.every((t) => t.muted),
+        hasAudioTrack: audioTracks.length > 0,
+        hasVideoTrack: videoTracks.length > 0,
+        hasScreenShare,
+        canPublish: p.permission?.canPublish ?? true,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function muteLivekitParticipantVideo(
+  roomName: string,
+  identity: string,
+): Promise<boolean> {
+  try {
+    const participant = await roomService.getParticipant(roomName, identity);
+    let mutedAny = false;
+    for (const track of participant.tracks) {
+      if (track.type === TrackType.VIDEO && !track.muted) {
+        try {
+          await roomService.mutePublishedTrack(roomName, identity, track.sid, true);
+          mutedAny = true;
+        } catch {
+          // Трек мог быть уже отпубликован
+        }
+      }
+    }
+    return mutedAny;
+  } catch {
+    return false;
+  }
+}
+
+export async function updateLivekitParticipantPermissions(
+  roomName: string,
+  identity: string,
+  permissions: { canPublish?: boolean; canPublishData?: boolean },
+): Promise<boolean> {
+  try {
+    const participant = await roomService.getParticipant(roomName, identity);
+    const current = participant.permission;
+    await roomService.updateParticipant(roomName, identity, {
+      permission: {
+        canSubscribe: current?.canSubscribe ?? true,
+        canPublish: permissions.canPublish ?? current?.canPublish ?? true,
+        canPublishData: permissions.canPublishData ?? current?.canPublishData ?? true,
+        canPublishSources: current?.canPublishSources ?? [],
+        hidden: current?.hidden ?? false,
+        recorder: current?.recorder ?? false,
+        canUpdateMetadata: current?.canUpdateMetadata ?? false,
+        agent: current?.agent ?? false,
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteLivekitRoom(roomName: string): Promise<void> {
+  try {
+    await roomService.deleteRoom(roomName);
+  } catch {
+    // Комната может быть уже закрыта
+  }
+}
+
 export async function muteAllLivekitAudio(
   roomName: string,
-  exceptIdentity?: string,
+  exceptIdentities?: string | string[],
 ): Promise<number> {
+  const skipSet = new Set<string>(
+    Array.isArray(exceptIdentities)
+      ? exceptIdentities.filter(Boolean)
+      : exceptIdentities
+        ? [exceptIdentities]
+        : [],
+  );
   try {
     const participants = await roomService.listParticipants(roomName);
     let mutedParticipants = 0;
 
     for (const participant of participants) {
-      if (exceptIdentity && participant.identity === exceptIdentity) {
+      if (skipSet.has(participant.identity) || participant.identity.startsWith("agent:")) {
         continue;
       }
       let mutedAny = false;

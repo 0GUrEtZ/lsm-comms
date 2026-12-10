@@ -6,6 +6,11 @@ const CACHE_TTL_MS = 10_000;
 let cachedConfig: AiAgentRuntimeConfigDTO | null = null;
 let cacheExpiresAt = 0;
 
+export function invalidatePlushkinConfigCache(): void {
+  cachedConfig = null;
+  cacheExpiresAt = 0;
+}
+
 export function getAgentSecret(): string {
   if (process.env.PLUSHKIN_WEBHOOK_SECRET && process.env.PLUSHKIN_WEBHOOK_SECRET.length >= 16) {
     return process.env.PLUSHKIN_WEBHOOK_SECRET;
@@ -38,6 +43,7 @@ function buildFallbackConfig(): AiAgentRuntimeConfigDTO {
       "local_heuristic",
     llmBaseUrl: process.env.PLUSHKIN_LLM_BASE_URL || "http://localhost:11434/v1",
     llmModel: process.env.PLUSHKIN_LLM_MODEL || "qwen2.5:7b",
+    llmFastModel: process.env.PLUSHKIN_LLM_FAST_MODEL || "",
     llmFallbackModels: [],
     hasLlmApiKey: Boolean(process.env.PLUSHKIN_LLM_API_KEY),
     llmApiKey: process.env.PLUSHKIN_LLM_API_KEY || null,
@@ -76,7 +82,7 @@ function buildFallbackConfig(): AiAgentRuntimeConfigDTO {
     serverSttUrl: process.env.PLUSHKIN_SERVER_STT_URL || "",
     hasServerSttApiKey: Boolean(process.env.PLUSHKIN_SERVER_STT_API_KEY),
     serverSttApiKey: process.env.PLUSHKIN_SERVER_STT_API_KEY || null,
-    serverSttModel: process.env.PLUSHKIN_SERVER_STT_MODEL || "whisper-1",
+    serverSttModel: process.env.PLUSHKIN_SERVER_STT_MODEL || "gigaam-v3-e2e-ctc",
     whisperCppBinPath: process.env.PLUSHKIN_WHISPER_CPP_BIN || "whisper-cli",
     whisperCppModelPath: process.env.PLUSHKIN_WHISPER_CPP_MODEL || "",
 
@@ -86,7 +92,8 @@ function buildFallbackConfig(): AiAgentRuntimeConfigDTO {
     ttsApiUrl: process.env.PLUSHKIN_TTS_API_URL || "",
     hasTtsApiKey: Boolean(process.env.PLUSHKIN_TTS_API_KEY),
     ttsApiKey: process.env.PLUSHKIN_TTS_API_KEY || null,
-    ttsVoice: process.env.PLUSHKIN_TTS_VOICE || "ru_RU-dmitri-medium",
+    ttsModel: process.env.PLUSHKIN_TTS_MODEL || "gpt-4o-mini-tts",
+    ttsVoice: process.env.PLUSHKIN_TTS_VOICE || "ru_m5",
     ttsSpeed: 1.0,
 
     jiraEnabled: Boolean(process.env.PLUSHKIN_JIRA_URL),

@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import { MobileAgentAudioPlayer } from "../agentAudio";
 import { mobileApi } from "../api";
 import {
   DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
@@ -9,7 +10,14 @@ import {
   type MobileNoiseSuppressionMode,
 } from "../storage";
 import { COLORS, getAvatarColor, getInitials } from "../theme";
-import type { AgentPoolStatusDTO, PublicUser } from "../types";
+import {
+  findMobileTtsVoicePreset,
+  getDefaultMobileVoiceForEngine,
+  MOBILE_TTS_VOICES,
+  type AgentPoolStatusDTO,
+  type PublicUser,
+  type TtsEngine,
+} from "../types";
 import { getAppVersionInfo, type MobileUpdateCheckResult } from "../updater";
 
 interface SettingsScreenProps {
@@ -41,6 +49,11 @@ export function SettingsScreen({
   const [busy, setBusy] = useState(false);
   const [aiPool, setAiPool] = useState<AgentPoolStatusDTO | null>(null);
   const [poolBusy, setPoolBusy] = useState(false);
+  const [ttsEngine, setTtsEngine] = useState<TtsEngine>("auto");
+  const [ttsVoice, setTtsVoice] = useState<string>("ru_m5");
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [ttsMsg, setTtsMsg] = useState<string | null>(null);
+  const previewPlayerRef = useRef<MobileAgentAudioPlayer | null>(null);
 
   useEffect(() => {
     void getAppVersionInfo().then((info) => {
@@ -49,6 +62,9 @@ export function SettingsScreen({
     void getNoiseSuppressionMode().then((mode) => {
       setNoiseMode(mode);
     });
+    return () => {
+      previewPlayerRef.current?.stop();
+    };
   }, []);
 
   const handleSelectNoiseMode = async (mode: MobileNoiseSuppressionMode) => {
@@ -62,7 +78,69 @@ export function SettingsScreen({
       .getAdminAiPool(serverUrl, token)
       .then((res) => setAiPool(res.pool))
       .catch(() => {});
+    void mobileApi
+      .getAdminAiConfig(serverUrl, token)
+      .then((res) => {
+        if (res.config?.ttsEngine) setTtsEngine(res.config.ttsEngine as TtsEngine);
+        if (res.config?.ttsVoice) setTtsVoice(res.config.ttsVoice);
+      })
+      .catch(() => {});
   }, [serverUrl, token, user.role]);
+
+  const handleSaveTtsVoice = async () => {
+    setTtsBusy(true);
+    setTtsMsg(null);
+    try {
+      const res = await mobileApi.updateAdminAiConfig(serverUrl, token, {
+        ttsEngine,
+        ttsVoice,
+      });
+      setTtsEngine(res.config.ttsEngine as TtsEngine);
+      setTtsVoice(res.config.ttsVoice);
+      setTtsMsg("Голос Плюшкина сохранён.");
+    } catch (err) {
+      setTtsMsg(err instanceof Error ? err.message : "Ошибка сохранения голоса");
+    } finally {
+      setTtsBusy(false);
+    }
+  };
+
+  const handlePreviewTtsVoice = async () => {
+    setTtsBusy(true);
+    setTtsMsg("Синтез тестовой фразы...");
+    try {
+      const res = await mobileApi.testAdminAiTts(serverUrl, token, {
+        ttsEngine,
+        ttsVoice,
+      });
+      if (!res.ok) {
+        setTtsMsg(res.error || "Ошибка синтеза TTS");
+        return;
+      }
+      if (!previewPlayerRef.current) {
+        previewPlayerRef.current = new MobileAgentAudioPlayer();
+      }
+      previewPlayerRef.current.play({
+        meetingId: "preview",
+        sessionId: "preview",
+        speechId: `preview-${Date.now()}`,
+        agentName: "Плюшкин",
+        text: res.spokenText || "Привет! Я Плюшкин. Голос настроен и работает без задержек.",
+        priority: "direct",
+        ttsEngine: res.ttsEngine ?? ttsEngine,
+        audioBase64: res.audioBase64 ?? null,
+        audioMimeType: res.audioMimeType ?? null,
+        createdAt: new Date().toISOString(),
+      });
+      setTtsMsg(
+        `Готово (${res.ttsEngine || ttsEngine} · ${res.voiceUsed || res.voice || ttsVoice} · ${res.latencyMs ?? 0} мс)`,
+      );
+    } catch (err) {
+      setTtsMsg(err instanceof Error ? err.message : "Не удалось прослушать голос");
+    } finally {
+      setTtsBusy(false);
+    }
+  };
 
   const handleScalePool = async (action: "scale_up" | "scale_down") => {
     setPoolBusy(true);
@@ -237,13 +315,146 @@ export function SettingsScreen({
         {statusMsg && <Text style={styles.statusMsg}>{statusMsg}</Text>}
       </View>
 
+      {user.role === "admin" && (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Голос Плюшкина (TTS)</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {(
+              [
+                { id: "auto", label: "Авто" },
+                { id: "teratts_v2", label: "TeraTTSv2" },
+                { id: "silero_v5", label: "Silero v5" },
+                { id: "piper", label: "Piper" },
+                { id: "edge_neural", label: "Edge" },
+              ] as const
+            ).map((eng) => {
+              const active = ttsEngine === eng.id;
+              return (
+                <Pressable
+                  key={eng.id}
+                  testID={`settings-tts-engine-${eng.id}`}
+                  style={[
+                    styles.secondaryBtn,
+                    {
+                      paddingVertical: 7,
+                      paddingHorizontal: 10,
+                      backgroundColor: active ? "rgba(124,58,237,0.28)" : COLORS.bg,
+                      borderWidth: 1,
+                      borderColor: active ? "#a78bfa" : COLORS.surfaceBorder,
+                    },
+                  ]}
+                  onPress={() => {
+                    const nextEng = eng.id as TtsEngine;
+                    setTtsEngine(nextEng);
+                    const cur = findMobileTtsVoicePreset(ttsVoice);
+                    if (
+                      nextEng !== "auto" &&
+                      cur &&
+                      cur.engine !== nextEng
+                    ) {
+                      setTtsVoice(getDefaultMobileVoiceForEngine(nextEng));
+                    }
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.secondaryBtnText,
+                      { fontSize: 11.5, color: active ? "#ede9fe" : COLORS.text },
+                    ]}
+                  >
+                    {eng.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {MOBILE_TTS_VOICES.filter((v) =>
+              ttsEngine === "auto"
+                ? v.engine === "teratts_v2" || v.engine === "silero_v5"
+                : v.engine === ttsEngine,
+            ).map((v) => {
+              const selected = ttsVoice.toLowerCase() === v.id.toLowerCase();
+              return (
+                <Pressable
+                  key={v.id}
+                  testID={`settings-tts-voice-${v.id}`}
+                  style={[
+                    styles.secondaryBtn,
+                    {
+                      paddingVertical: 7,
+                      paddingHorizontal: 10,
+                      backgroundColor: selected ? "rgba(16,185,129,0.2)" : COLORS.bg,
+                      borderWidth: 1,
+                      borderColor: selected ? "rgba(52,211,153,0.65)" : COLORS.surfaceBorder,
+                    },
+                  ]}
+                  onPress={() => setTtsVoice(v.id)}
+                >
+                  <Text
+                    style={[
+                      styles.secondaryBtnText,
+                      { fontSize: 11.5, color: selected ? "#a7f3d0" : COLORS.text },
+                    ]}
+                  >
+                    {v.shortLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {(() => {
+            const preset = findMobileTtsVoicePreset(ttsVoice);
+            if (!preset) return null;
+            return (
+              <Text style={styles.metaText}>
+                {Math.round(preset.sampleRateHz / 100) / 10} кГц · {preset.licenseNote}
+              </Text>
+            );
+          })()}
+
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <Pressable
+              style={[styles.secondaryBtn, { flex: 1 }, ttsBusy && { opacity: 0.5 }]}
+              disabled={ttsBusy}
+              onPress={() => void handlePreviewTtsVoice()}
+            >
+              <Ionicons name="volume-high-outline" size={17} color="#c4b5fd" />
+              <Text style={styles.secondaryBtnText}>Прослушать</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.primaryBtn, { flex: 1 }, ttsBusy && { opacity: 0.5 }]}
+              disabled={ttsBusy}
+              onPress={() => void handleSaveTtsVoice()}
+            >
+              <Text style={styles.primaryBtnText}>Сохранить голос</Text>
+            </Pressable>
+          </View>
+          {ttsMsg && <Text style={styles.statusMsg}>{ttsMsg}</Text>}
+        </View>
+      )}
+
       {user.role === "admin" && aiPool && (
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Пул ИИ-агента «Плюшкин»</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={styles.sectionTitle}>Пул ИИ-агента «Плюшкин»</Text>
+            <View
+              style={[
+                styles.connBadge,
+                !aiPool.available && styles.connBadgeOff,
+              ]}
+            >
+              <Text style={styles.connText}>
+                {aiPool.available ? "Онлайн" : "Оффлайн"}
+              </Text>
+            </View>
+          </View>
           <Text style={styles.metaText}>
             {aiPool.available
               ? `Воркеров: ${aiPool.activeWorkers}/${aiPool.maxWorkers} • Встреч: ${aiPool.totalActiveSessions}/${aiPool.totalCapacity} (${aiPool.utilizationPct}%) • ${aiPool.totalMemoryRssMb} МБ RAM`
-              : `Оффлайн${aiPool.error ? `: ${aiPool.error}` : ""}`}
+              : `Сервис воркеров недоступен${aiPool.error ? `: ${aiPool.error}` : ""}`}
           </Text>
           {aiPool.available && (
             <View style={{ flexDirection: "row", gap: 8 }}>

@@ -11,7 +11,7 @@ import type {
   AgentWorkerStatusDTO,
   ScaleAgentPoolInput,
 } from "@lsm/shared";
-import { getPlushkinConfig } from "./config-client.js";
+import { getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
 import type { SupervisorToWorkerMsg, WorkerToSupervisorMsg } from "./worker.js";
 
 interface ManagedWorker {
@@ -518,6 +518,14 @@ export class PlushkinPoolSupervisor {
 
   private async reconcilePoolOnce(forceConfigRefresh = false): Promise<void> {
     if (this.isShuttingDown) return;
+    if (forceConfigRefresh) {
+      invalidatePlushkinConfigCache();
+      for (const w of this.workers.values()) {
+        if (w.child.connected) {
+          w.child.send({ type: "reload_config" } satisfies SupervisorToWorkerMsg);
+        }
+      }
+    }
     await this.syncPolicyFromConfig(forceConfigRefresh);
 
     const activeWorkers = this.getNonDrainingWorkers();

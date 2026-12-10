@@ -422,8 +422,12 @@ export const agentCapabilitySchema = z.enum([
   "chat_read",
   "chat_write",
   "recording_read",
+  "room_control",
 ]);
 export type AgentCapability = z.infer<typeof agentCapabilitySchema>;
+
+export const speakerPrivilegeTierSchema = z.enum(["organizer", "internal", "external"]);
+export type SpeakerPrivilegeTier = z.infer<typeof speakerPrivilegeTierSchema>;
 
 export const agentModeSchema = z.enum(["passive_notetaker", "active_voice"]);
 export type AgentMode = z.infer<typeof agentModeSchema>;
@@ -525,6 +529,7 @@ export interface AgentTranscriptUtteranceWebhook {
   meetingId: string;
   conversationId: string;
   priority: "direct" | "normal";
+  speakerTier?: SpeakerPrivilegeTier;
   utterance: TranscriptUtteranceDTO;
 }
 
@@ -599,6 +604,13 @@ export interface ServerToClientEvents {
   }) => void;
   "meeting:agent_heartbeat": (payload: AgentHeartbeatEventDTO) => void;
   "meeting:agent_tool_log": (payload: AgentToolExecutionDTO) => void;
+  "meeting:room_updated": (payload: {
+    meetingId: string;
+    title: string;
+    lobbyEnabled: boolean;
+    allowExternalGuests: boolean;
+    status: "ringing" | "active" | "ended";
+  }) => void;
   "meeting:lobby_request": (payload: LobbyRequestDTO) => void;
   "meeting:lobby_resolved": (payload: {
     meetingId: string;
@@ -1534,6 +1546,7 @@ export interface LatestClientReleasesDTO {
 // --- Phase 4: AI Agent «Плюшкин» (Client-Localized STT, Heartbeat, TTS, LLM Router & Tools) ---
 
 export const transcriptSourceSchema = z.enum([
+  "server_stt",
   "client_whisper",
   "client_webspeech",
   "client_mobile",
@@ -1541,6 +1554,22 @@ export const transcriptSourceSchema = z.enum([
   "manual",
 ]);
 export type TranscriptSource = z.infer<typeof transcriptSourceSchema>;
+
+export const submitTranscriptAudioChunkSchema = z.object({
+  audioBase64: z.string().min(64).max(3_200_000),
+  mimeType: z
+    .string()
+    .trim()
+    .min(3)
+    .max(64)
+    .default("audio/wav"),
+  language: z.string().trim().min(2).max(16).default("ru"),
+  startedAt: z.string().datetime().optional(),
+  endedAt: z.string().datetime().optional(),
+  source: z.enum(["server_stt", "client_mobile"]).default("server_stt"),
+  forceDirect: z.boolean().optional(),
+});
+export type SubmitTranscriptAudioChunkInput = z.infer<typeof submitTranscriptAudioChunkSchema>;
 
 export const submitTranscriptUtteranceSchema = z.object({
   text: z.string().trim().min(1).max(4000),
@@ -1562,6 +1591,7 @@ export interface TranscriptUtteranceDTO {
   speakerId: string | null;
   speakerIdentity: string;
   speakerName: string;
+  speakerTier?: SpeakerPrivilegeTier;
   text: string;
   isFinal: boolean;
   source: TranscriptSource;
@@ -1587,6 +1617,9 @@ export type SwitchAgentModeInput = z.infer<typeof switchAgentModeSchema>;
 
 export const ttsEngineSchema = z.enum([
   "auto",
+  "teratts_v2",
+  "silero_v5",
+  "edge_neural",
   "piper",
   "openai_compatible",
   "system_os",
@@ -1625,7 +1658,7 @@ export interface AgentSpeechEventDTO {
   createdAt: string;
 }
 
-export const agentToolProviderSchema = z.enum(["jira", "confluence", "comms"]);
+export const agentToolProviderSchema = z.enum(["jira", "confluence", "comms", "room"]);
 export type AgentToolProvider = z.infer<typeof agentToolProviderSchema>;
 
 export const agentToolExecutionSchema = z.object({
@@ -1711,10 +1744,22 @@ export const oauthProviderPresetSchema = z.enum([
 ]);
 export type OAuthProviderPreset = z.infer<typeof oauthProviderPresetSchema>;
 
-export const clientSttModeSchema = z.enum(["auto", "whisper_local", "web_speech", "off"]);
+export const clientSttModeSchema = z.enum([
+  "auto",
+  "server_vad",
+  "web_speech",
+  "off",
+  "whisper_local",
+]);
 export type ClientSttMode = z.infer<typeof clientSttModeSchema>;
 
-export const serverSttEngineSchema = z.enum(["auto", "whisper_cpp", "openai_compatible", "none"]);
+export const serverSttEngineSchema = z.enum([
+  "auto",
+  "gigaam_onnx",
+  "openai_compatible",
+  "whisper_cpp",
+  "none",
+]);
 export type ServerSttEngine = z.infer<typeof serverSttEngineSchema>;
 
 export const atlassianDeploymentSchema = z.enum(["server_dc", "cloud"]);
@@ -1801,6 +1846,7 @@ export const updateAiAgentConfigSchema = z.object({
   llmProvider: llmProviderTypeSchema.optional(),
   llmBaseUrl: z.string().trim().max(500).optional(),
   llmModel: z.string().trim().max(200).optional(),
+  llmFastModel: z.string().trim().max(200).optional(),
   llmFallbackModels: z.array(z.string().trim().min(1).max(200)).max(10).optional(),
   llmApiKey: z.string().max(1000).nullable().optional(),
   llmTemperature: z.number().min(0).max(2).optional(),
@@ -1842,6 +1888,7 @@ export const updateAiAgentConfigSchema = z.object({
   piperModelPath: z.string().trim().max(500).optional(),
   ttsApiUrl: z.string().trim().max(500).optional(),
   ttsApiKey: z.string().max(1000).nullable().optional(),
+  ttsModel: z.string().trim().max(120).optional(),
   ttsVoice: z.string().trim().max(120).optional(),
   ttsSpeed: z.number().min(0.5).max(2.0).optional(),
 
@@ -1891,6 +1938,7 @@ export interface AiAgentPublicConfigDTO {
   llmProvider: LlmProviderType;
   llmBaseUrl: string;
   llmModel: string;
+  llmFastModel: string;
   llmFallbackModels: string[];
   hasLlmApiKey: boolean;
   llmTemperature: number;
@@ -1930,6 +1978,7 @@ export interface AiAgentPublicConfigDTO {
   piperModelPath: string;
   ttsApiUrl: string;
   hasTtsApiKey: boolean;
+  ttsModel: string;
   ttsVoice: string;
   ttsSpeed: number;
 
@@ -1994,3 +2043,62 @@ export const connectorCreateMeetingSchema = z.object({
   participantIds: z.array(z.string().uuid()).max(100).default([]),
 });
 export type ConnectorCreateMeetingInput = z.infer<typeof connectorCreateMeetingSchema>;
+
+const connectorRequesterMetaFields = {
+  requesterUserId: z.string().uuid().nullable().optional(),
+  requesterIdentity: z.string().trim().max(160).nullable().optional(),
+  requesterName: z.string().trim().max(160).nullable().optional(),
+  requesterTier: speakerPrivilegeTierSchema.optional(),
+  reason: z.string().trim().max(500).optional(),
+};
+
+export const connectorRoomRecordingSchema = z.object({
+  ...connectorRequesterMetaFields,
+  action: z.enum(["start", "stop"]),
+  mode: recordingModeSchema.optional(),
+});
+export type ConnectorRoomRecordingInput = z.infer<typeof connectorRoomRecordingSchema>;
+
+export const connectorRoomModerateSchema = z.object({
+  ...connectorRequesterMetaFields,
+  action: z.enum([
+    "mute_audio",
+    "mute_video",
+    "mute_all",
+    "kick",
+    "restrict_publish",
+    "allow_publish",
+  ]),
+  targetIdentity: z.string().trim().max(160).optional(),
+  targetName: z.string().trim().max(160).optional(),
+});
+export type ConnectorRoomModerateInput = z.infer<typeof connectorRoomModerateSchema>;
+
+export const connectorRoomLobbySchema = z.object({
+  ...connectorRequesterMetaFields,
+  action: z.enum(["list", "admit", "reject", "admit_all"]),
+  requestId: z.string().uuid().optional(),
+  guestName: z.string().trim().max(160).optional(),
+});
+export type ConnectorRoomLobbyInput = z.infer<typeof connectorRoomLobbySchema>;
+
+export const connectorRoomSettingsSchema = z.object({
+  ...connectorRequesterMetaFields,
+  title: z.string().trim().min(1).max(120).optional(),
+  lobbyEnabled: z.boolean().optional(),
+  allowExternalGuests: z.boolean().optional(),
+});
+export type ConnectorRoomSettingsInput = z.infer<typeof connectorRoomSettingsSchema>;
+
+export const connectorRoomInviteSchema = z.object({
+  ...connectorRequesterMetaFields,
+  userId: z.string().uuid().optional(),
+  query: z.string().trim().max(160).optional(),
+  withVideo: z.boolean().default(true),
+});
+export type ConnectorRoomInviteInput = z.infer<typeof connectorRoomInviteSchema>;
+
+export const connectorRoomEndSchema = z.object({
+  ...connectorRequesterMetaFields,
+});
+export type ConnectorRoomEndInput = z.infer<typeof connectorRoomEndSchema>;

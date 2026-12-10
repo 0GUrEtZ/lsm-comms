@@ -31,6 +31,8 @@ if (process.env.LSM_TEST_USER_DATA_DIR) {
   app.setPath("userData", process.env.LSM_TEST_USER_DATA_DIR);
 }
 
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
 app.setName("LSM.Comms");
 if (process.platform === "win32") {
   app.setAppUserModelId("dev.countryclub.lsmcomms.desktop");

@@ -30,6 +30,24 @@ interface BrowserSpeechRecognition {
 
 type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
+export type ClientSttActiveEngine = "server_vad" | "web_speech" | "off";
+
+export interface ServerSttAudioChunkPayload {
+  audioBase64: string;
+  mimeType: "audio/wav";
+  language: string;
+  startedAt: string;
+  endedAt: string;
+}
+
+export interface ServerSttChunkResponse {
+  text?: string | null;
+  engine?: string;
+  model?: string;
+  latencyMs?: number;
+  ignored?: boolean;
+}
+
 export interface LocalSttCallbacks {
   onInterim: (text: string, wakeDetected: boolean) => void;
   onFinal: (utterance: {
@@ -41,9 +59,11 @@ export interface LocalSttCallbacks {
     startedAt: string;
     endedAt: string;
   }) => void;
+  onAudioChunk?: (chunk: ServerSttAudioChunkPayload) => Promise<ServerSttChunkResponse | void>;
+  shouldSuppressCapture?: () => boolean;
   onStatusChange: (status: {
     state: "idle" | "loading_model" | "listening" | "error";
-    engine: "whisper_local" | "web_speech" | "off";
+    engine: ClientSttActiveEngine;
     detail?: string;
     progress?: number;
   }) => void;
@@ -62,39 +82,98 @@ export function isWebSpeechSupported(): boolean {
   return getBrowserSpeechCtor() !== null;
 }
 
+function computeTextSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen === 0) return 1;
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+  return prefix / maxLen;
+}
+
 /**
- * Client-localized per-user real-time STT controller.
- * Runs ONLY on the current user's local microphone so:
- *  - backend spends ZERO CPU on real-time STT
- *  - speaker attribution is 100% accurate (no server diarization needed)
- * Supports:
- *  1) Web Speech API (instant, ultra-lightweight, ru-RU)
- *  2) Local Whisper ONNX/WASM via AudioContext + RMS VAD chunking (100% self-hosted)
+ * Encodes 16kHz mono Float32 PCM samples directly into a 16-bit PCM WAV Base64 string.
+ * Fast in-memory encoding (<1ms for 5s speech) so the server decodes it with zero ffmpeg overhead.
+ */
+export function encodePcm16WavBase64(samples: Float32Array, sampleRate = 16_000): string {
+  const numSamples = samples.length;
+  const dataSize = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // 16-bit
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]!));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunkSize, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Client VAD → Server STT controller (Architecture Variant 1).
+ * Runs lightweight RMS-VAD ONLY on the current user's active local microphone:
+ *  - ZERO backend CPU during silence (only real speech phrases are sent)
+ *  - 100% accurate speaker attribution (authenticated user/guest JWT)
+ *  - High-accuracy Russian recognition via server GigaAM ONNX / OpenAI-compatible Whisper API
+ *  - Optional Web Speech API mode / fallback on compatible browsers
  */
 export class ClientLocalSttController {
   private mode: ClientSttMode = "off";
   private wakeWords: readonly string[] = DEFAULT_WAKE_WORDS;
-  private whisperModel = "onnx-community/whisper-tiny";
+  private serverSttAvailable = true;
   private callbacks: LocalSttCallbacks;
 
   private running = false;
   private runId = 0;
   private recognition: BrowserSpeechRecognition | null = null;
   private restartTimer: number | null = null;
-  private initTimeout: number | null = null;
+  private interimCommitTimer: number | null = null;
   private utteranceStartedAt: string | null = null;
   private lastMicTrack: MediaStreamTrack | null = null;
 
-  // Local Whisper WASM/ONNX pipeline state
-  private whisperWorker: Worker | null = null;
+  // Client VAD → Server STT pipeline state
   private audioCtx: AudioContext | null = null;
   private mediaStream: MediaStream | null = null;
   private ownsMediaStream = false;
   private processorNode: ScriptProcessorNode | null = null;
+  private preRollChunks: Float32Array[] = [];
   private pcmChunks: Float32Array[] = [];
   private isSpeechActive = false;
   private lastVoiceMs = 0;
   private speechStartMs = 0;
+  private inFlightChunks = 0;
+  private consecutiveServerErrors = 0;
+  private noiseFloorRms = 0.004;
 
   constructor(callbacks: LocalSttCallbacks) {
     this.callbacks = callbacks;
@@ -104,47 +183,57 @@ export class ClientLocalSttController {
     this.wakeWords = words.length > 0 ? words : DEFAULT_WAKE_WORDS;
   }
 
-  public setWhisperModel(model: string): void {
-    if (model) this.whisperModel = model;
+  public setServerSttAvailable(available: boolean): void {
+    this.serverSttAvailable = available;
   }
 
   public async start(mode: ClientSttMode, existingMicTrack?: MediaStreamTrack | null): Promise<void> {
     this.stop();
-    this.mode = mode;
+    const normalizedMode: ClientSttMode = mode === "whisper_local" ? "server_vad" : mode;
+    this.mode = normalizedMode;
     this.lastMicTrack = existingMicTrack ?? null;
-    if (mode === "off") {
-      this.callbacks.onStatusChange({ state: "idle", engine: "off", detail: "Локальная STT выключена" });
+    if (normalizedMode === "off") {
+      this.callbacks.onStatusChange({ state: "idle", engine: "off", detail: "Распознавание речи выключено" });
       return;
     }
 
     const currentRunId = ++this.runId;
     this.running = true;
 
-    if (mode === "whisper_local") {
-      await this.startWhisperLocal(existingMicTrack, currentRunId);
+    if (normalizedMode === "server_vad") {
+      await this.startServerVad(existingMicTrack, currentRunId);
       return;
     }
 
-    if (mode === "web_speech") {
+    if (normalizedMode === "web_speech") {
       if (!this.startWebSpeech(currentRunId)) {
         this.callbacks.onStatusChange({
           state: "error",
           engine: "off",
-          detail: "Браузерный SpeechRecognition не поддерживается — выберите «Whisper ONNX» или текстовый ввод",
+          detail: "Браузерный SpeechRecognition не поддерживается — выберите «Серверный STT (VAD)»",
         });
       }
       return;
     }
 
-    // auto: в Electron Chromium webkitSpeechRecognition не имеет Google API ключей и падает с "network",
-    // поэтому в Desktop сразу запускаем локальный Whisper ONNX.
+    // auto: приоритет — Серверный STT (единое качество для Web и Desktop Electron, 100% self-hosted)
+    if (this.serverSttAvailable && this.callbacks.onAudioChunk) {
+      await this.startServerVad(existingMicTrack, currentRunId);
+      return;
+    }
+
     const isDesktop =
       typeof window !== "undefined" &&
       Boolean((window as unknown as { lsmDesktop?: { isDesktop?: boolean } }).lsmDesktop?.isDesktop);
     if (!isDesktop && this.startWebSpeech(currentRunId)) {
       return;
     }
-    await this.startWhisperLocal(existingMicTrack, currentRunId);
+
+    this.callbacks.onStatusChange({
+      state: "error",
+      engine: "off",
+      detail: "Серверный STT отключён в Админ-панели. Включите его или используйте текстовый ввод.",
+    });
   }
 
   public stop(): void {
@@ -154,9 +243,9 @@ export class ClientLocalSttController {
       window.clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
-    if (this.initTimeout !== null) {
-      window.clearTimeout(this.initTimeout);
-      this.initTimeout = null;
+    if (this.interimCommitTimer !== null) {
+      window.clearTimeout(this.interimCommitTimer);
+      this.interimCommitTimer = null;
     }
     if (this.recognition) {
       try {
@@ -169,8 +258,15 @@ export class ClientLocalSttController {
       }
       this.recognition = null;
     }
+    this.teardownAudioPipeline();
+    this.callbacks.onInterim("", false);
+    this.callbacks.onStatusChange({ state: "idle", engine: "off" });
+  }
+
+  private teardownAudioPipeline(): void {
     if (this.processorNode) {
       try {
+        this.processorNode.onaudioprocess = null;
         this.processorNode.disconnect();
       } catch {
         // ignore
@@ -186,16 +282,12 @@ export class ClientLocalSttController {
     }
     this.mediaStream = null;
     this.ownsMediaStream = false;
+    this.preRollChunks = [];
     this.pcmChunks = [];
     this.isSpeechActive = false;
-
-    if (this.whisperWorker) {
-      this.whisperWorker.terminate();
-      this.whisperWorker = null;
-    }
-
-    this.callbacks.onInterim("", false);
-    this.callbacks.onStatusChange({ state: "idle", engine: "off" });
+    this.inFlightChunks = 0;
+    this.consecutiveServerErrors = 0;
+    this.noiseFloorRms = 0.004;
   }
 
   private startWebSpeech(runId: number): boolean {
@@ -210,8 +302,59 @@ export class ClientLocalSttController {
 
       let quickErrorCount = 0;
       let lastStartMs = Date.now();
+      let lastInterimText = "";
+      let lastCommittedText = "";
+      let lastCommittedAt = 0;
+
+      const clearInterimTimer = () => {
+        if (this.interimCommitTimer !== null) {
+          window.clearTimeout(this.interimCommitTimer);
+          this.interimCommitTimer = null;
+        }
+      };
+
+      const isDuplicateCommit = (text: string): boolean => {
+        if (!lastCommittedText || Date.now() - lastCommittedAt > 3_500) return false;
+        const normNew = text.trim().toLowerCase().replace(/ё/g, "е");
+        const normPrev = lastCommittedText.trim().toLowerCase().replace(/ё/g, "е");
+        if (normNew === normPrev) return true;
+        if (normPrev.startsWith(normNew)) return true;
+        if (normNew.startsWith(normPrev) && normNew.length - normPrev.length <= 3) return true;
+        return computeTextSimilarity(normPrev, normNew) >= 0.9 && Math.abs(normNew.length - normPrev.length) <= 8;
+      };
+
+      const commitTranscript = (rawText: string, confidence: number | null) => {
+        const text = rawText.trim();
+        if (text.length < 2) return;
+        clearInterimTimer();
+        lastInterimText = "";
+        this.callbacks.onInterim("", false);
+
+        if (isDuplicateCommit(text)) {
+          this.utteranceStartedAt = null;
+          return;
+        }
+
+        const wake = detectWakeWord(text, this.wakeWords);
+        const endedAt = new Date().toISOString();
+        const startedAt = this.utteranceStartedAt ?? endedAt;
+        this.utteranceStartedAt = null;
+        lastCommittedText = text;
+        lastCommittedAt = Date.now();
+
+        this.callbacks.onFinal({
+          text,
+          source: "client_webspeech",
+          confidence,
+          wakeWordDetected: wake.matched,
+          wakeCommand: wake.matched ? wake.command : null,
+          startedAt,
+          endedAt,
+        });
+      };
 
       const detachRecognition = () => {
+        clearInterimTimer();
         try {
           rec.onend = null;
           rec.onerror = null;
@@ -240,27 +383,28 @@ export class ClientLocalSttController {
           }
 
           if (res.isFinal) {
-            const wake = detectWakeWord(transcript, this.wakeWords);
-            const endedAt = new Date().toISOString();
-            const startedAt = this.utteranceStartedAt ?? endedAt;
-            this.utteranceStartedAt = null;
-            this.callbacks.onInterim("", false);
-            this.callbacks.onFinal({
-              text: transcript,
-              source: "client_webspeech",
-              confidence: typeof res[0].confidence === "number" ? res[0].confidence : null,
-              wakeWordDetected: wake.matched,
-              wakeCommand: wake.matched ? wake.command : null,
-              startedAt,
-              endedAt,
-            });
+            const conf = typeof res[0].confidence === "number" ? res[0].confidence : null;
+            commitTranscript(transcript, conf);
           } else {
             interim += (interim ? " " : "") + transcript;
           }
         }
+
         if (interim) {
+          lastInterimText = interim;
           const wake = detectWakeWord(interim, this.wakeWords);
           this.callbacks.onInterim(interim, wake.matched);
+
+          clearInterimTimer();
+          if (wake.matched) {
+            this.interimCommitTimer = window.setTimeout(() => {
+              this.interimCommitTimer = null;
+              if (!this.running || runId !== this.runId) return;
+              if (lastInterimText.trim().length >= 2) {
+                commitTranscript(lastInterimText, null);
+              }
+            }, 950);
+          }
         }
       };
 
@@ -272,14 +416,14 @@ export class ClientLocalSttController {
           this.callbacks.onStatusChange({
             state: "error",
             engine: "web_speech",
-            detail: "Нет доступа к микрофону для локальной транскрибации",
+            detail: "Нет доступа к микрофону для распознавания речи",
           });
           return;
         }
         if (ev.error === "network" || ev.error === "audio-capture") {
           detachRecognition();
-          if (this.mode === "auto") {
-            void this.startWhisperLocal(this.lastMicTrack, runId, true);
+          if (this.mode === "auto" && this.serverSttAvailable && this.callbacks.onAudioChunk) {
+            void this.startServerVad(this.lastMicTrack, runId);
           } else {
             this.running = false;
             this.callbacks.onStatusChange({
@@ -287,7 +431,7 @@ export class ClientLocalSttController {
               engine: "web_speech",
               detail:
                 ev.error === "network"
-                  ? "Браузерный STT недоступен (network). Переключитесь на «Whisper ONNX»."
+                  ? "Браузерный STT недоступен (network). Выберите «Серверный STT (VAD)»."
                   : "Не удалось захватить микрофон для браузерного STT.",
             });
           }
@@ -300,16 +444,19 @@ export class ClientLocalSttController {
 
       rec.onend = () => {
         if (!this.running || runId !== this.runId) return;
+        if (lastInterimText.trim().length >= 2) {
+          commitTranscript(lastInterimText, null);
+        }
         if (quickErrorCount >= 4) {
           detachRecognition();
-          if (this.mode === "auto") {
-            void this.startWhisperLocal(this.lastMicTrack, runId, true);
+          if (this.mode === "auto" && this.serverSttAvailable && this.callbacks.onAudioChunk) {
+            void this.startServerVad(this.lastMicTrack, runId);
           } else {
             this.running = false;
             this.callbacks.onStatusChange({
               state: "error",
               engine: "web_speech",
-              detail: "Браузерный STT циклически прерывается. Переключитесь на «Whisper ONNX».",
+              detail: "Браузерный STT прерывается. Выберите «Серверный STT (VAD)».",
             });
           }
           return;
@@ -324,19 +471,15 @@ export class ClientLocalSttController {
             quickErrorCount++;
             if (quickErrorCount >= 4) {
               detachRecognition();
-              if (this.mode === "auto") {
-                void this.startWhisperLocal(this.lastMicTrack, runId, true);
-              } else {
-                this.running = false;
-                this.callbacks.onStatusChange({
-                  state: "error",
-                  engine: "web_speech",
-                  detail: "Не удалось перезапустить браузерный STT.",
-                });
-              }
+              this.running = false;
+              this.callbacks.onStatusChange({
+                state: "error",
+                engine: "web_speech",
+                detail: "Не удалось перезапустить браузерный STT.",
+              });
             }
           }
-        }, 350);
+        }, 300);
       };
 
       this.recognition = rec;
@@ -352,140 +495,20 @@ export class ClientLocalSttController {
     }
   }
 
-  private async startWhisperLocal(
+  private async startServerVad(
     existingMicTrack: MediaStreamTrack | null | undefined,
     runId: number,
-    fromWebSpeechFallback = false,
   ): Promise<void> {
-    this.callbacks.onStatusChange({
-      state: "loading_model",
-      engine: "whisper_local",
-      detail: `Инициализация локального Whisper (${this.whisperModel})...`,
-      progress: 5,
-    });
-
-    let worker: Worker | null = null;
-    try {
-      // Spawn inline module worker that dynamically loads @huggingface/transformers ONNX runtime in browser
-      const workerCode = `
-        let transcriber = null;
-        self.onmessage = async (e) => {
-          const msg = e.data;
-          if (msg.type === "init") {
-            try {
-              const mod = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.4.0/+esm");
-              mod.env.allowLocalModels = false;
-              transcriber = await mod.pipeline("automatic-speech-recognition", msg.model, {
-                dtype: "q8",
-                progress_callback: (p) => {
-                  if (typeof p.progress === "number") {
-                    self.postMessage({ type: "progress", progress: Math.round(p.progress) });
-                  }
-                }
-              });
-              self.postMessage({ type: "ready" });
-            } catch (err) {
-              self.postMessage({ type: "error", error: String(err && err.message ? err.message : err) });
-            }
-          } else if (msg.type === "transcribe" && transcriber) {
-            try {
-              const out = await transcriber(msg.audio, {
-                language: "russian",
-                task: "transcribe",
-                chunk_length_s: 20,
-              });
-              const text = (out && out.text ? String(out.text) : "").trim();
-              self.postMessage({
-                type: "result",
-                text,
-                startedAt: msg.startedAt,
-                endedAt: msg.endedAt,
-              });
-            } catch (err) {
-              self.postMessage({ type: "error", error: String(err && err.message ? err.message : err) });
-            }
-          }
-        };
-      `;
-
-      const blob = new Blob([workerCode], { type: "application/javascript" });
-      const workerUrl = URL.createObjectURL(blob);
-      worker = new Worker(workerUrl, { type: "module" });
-      const currentWorker = worker;
-      URL.revokeObjectURL(workerUrl);
-      this.whisperWorker = currentWorker;
-
-      await new Promise<void>((resolve, reject) => {
-        let initialized = false;
-        this.initTimeout = window.setTimeout(() => {
-          this.initTimeout = null;
-          reject(new Error("Таймаут загрузки Whisper ONNX"));
-        }, 45_000);
-        const clearInitTimer = () => {
-          if (this.initTimeout !== null) {
-            window.clearTimeout(this.initTimeout);
-            this.initTimeout = null;
-          }
-        };
-        currentWorker.onerror = (errEv) => {
-          clearInitTimer();
-          if (!initialized) {
-            reject(new Error(errEv.message || "Ошибка запуска WebWorker Whisper ONNX"));
-          } else if (this.running && runId === this.runId) {
-            this.callbacks.onInterim("", false);
-          }
-        };
-        currentWorker.onmessage = (ev) => {
-          if (!this.running || runId !== this.runId) return;
-          const data = ev.data as {
-            type: string;
-            progress?: number;
-            text?: string;
-            startedAt?: string;
-            endedAt?: string;
-            error?: string;
-          };
-          if (data.type === "progress") {
-            this.callbacks.onStatusChange({
-              state: "loading_model",
-              engine: "whisper_local",
-              detail: `Загрузка модели Whisper ONNX (${data.progress ?? 0}%)...`,
-              progress: data.progress,
-            });
-          } else if (data.type === "ready") {
-            initialized = true;
-            clearInitTimer();
-            resolve();
-          } else if (data.type === "error") {
-            clearInitTimer();
-            if (!initialized) {
-              reject(new Error(data.error || "Ошибка Whisper ONNX"));
-            } else {
-              this.callbacks.onInterim("", false);
-            }
-          } else if (data.type === "result" && data.text) {
-            const clean = data.text.replace(/\[.*?\]|\(.*?\)/g, "").trim();
-            if (clean.length >= 2) {
-              const wake = detectWakeWord(clean, this.wakeWords);
-              this.callbacks.onInterim("", false);
-              this.callbacks.onFinal({
-                text: clean,
-                source: "client_whisper",
-                confidence: 0.9,
-                wakeWordDetected: wake.matched,
-                wakeCommand: wake.matched ? wake.command : null,
-                startedAt: data.startedAt ?? new Date().toISOString(),
-                endedAt: data.endedAt ?? new Date().toISOString(),
-              });
-            }
-          }
-        };
-        currentWorker.postMessage({ type: "init", model: this.whisperModel });
+    if (!this.callbacks.onAudioChunk) {
+      this.callbacks.onStatusChange({
+        state: "error",
+        engine: "server_vad",
+        detail: "Обработчик отправки аудио на сервер не подключён",
       });
+      return;
+    }
 
-      if (!this.running || runId !== this.runId) return;
-
-      // Capture local mic stream with lightweight RMS VAD -> 16kHz Float32 PCM
+    try {
       let capturedStream: MediaStream;
       let ownsStream = false;
       if (existingMicTrack && existingMicTrack.readyState === "live") {
@@ -506,9 +529,12 @@ export class ClientLocalSttController {
       this.mediaStream = capturedStream;
       this.ownsMediaStream = ownsStream;
 
-      // Используем системный sampleRate (совместимо с Firefox) и ресемплим до 16 kHz в JS
       const audioCtx = new AudioContext();
       this.audioCtx = audioCtx;
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume().catch(() => {});
+      }
+
       const source = audioCtx.createMediaStreamSource(this.mediaStream);
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       this.processorNode = processor;
@@ -530,12 +556,110 @@ export class ClientLocalSttController {
         return out;
       };
 
-      const SILENCE_HANGOVER_MS = 950;
+      const SILENCE_HANGOVER_MS = 650;
       const MAX_CHUNK_MS = 12_000;
-      const RMS_THRESHOLD = 0.015;
+      const MIN_SPEECH_SEC = 0.4;
+      const MIN_RMS_THRESHOLD = 0.011;
+      const PRE_ROLL_MAX_CHUNKS = 3; // ~250ms ring buffer so word onset ("Плюшкин...") is never clipped
+
+      const flushChunk = (endedAtMs: number) => {
+        const chunks = this.pcmChunks;
+        const speechStart = this.speechStartMs;
+        this.pcmChunks = [];
+        this.isSpeechActive = false;
+
+        if (chunks.length === 0) {
+          this.callbacks.onInterim("", false);
+          return;
+        }
+
+        const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
+        if (totalLen < TARGET_SAMPLE_RATE * MIN_SPEECH_SEC) {
+          this.callbacks.onInterim("", false);
+          return;
+        }
+
+        if (this.inFlightChunks >= 2 || this.callbacks.shouldSuppressCapture?.()) {
+          this.callbacks.onInterim("", false);
+          return;
+        }
+
+        const merged = new Float32Array(totalLen);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.length;
+        }
+
+        const audioBase64 = encodePcm16WavBase64(merged, TARGET_SAMPLE_RATE);
+        const startedAt = new Date(speechStart).toISOString();
+        const endedAt = new Date(endedAtMs).toISOString();
+
+        this.inFlightChunks++;
+        this.callbacks.onInterim("Распознавание на сервере...", false);
+
+        void this.callbacks
+          .onAudioChunk?.({
+            audioBase64,
+            mimeType: "audio/wav",
+            language: "ru",
+            startedAt,
+            endedAt,
+          })
+          .then((res) => {
+            if (!this.running || runId !== this.runId) return;
+            this.consecutiveServerErrors = 0;
+            this.callbacks.onInterim("", false);
+            if (res && res.engine) {
+              const msLabel = typeof res.latencyMs === "number" ? ` · ${res.latencyMs} мс` : "";
+              this.callbacks.onStatusChange({
+                state: "listening",
+                engine: "server_vad",
+                detail: `Серверный STT (${res.engine}${msLabel})`,
+              });
+            }
+          })
+          .catch((err) => {
+            if (!this.running || runId !== this.runId) return;
+            this.consecutiveServerErrors++;
+            this.callbacks.onInterim("", false);
+            const msg = err instanceof Error ? err.message : "Ошибка серверного STT";
+            if (this.consecutiveServerErrors >= 3) {
+              const isDesktop =
+                typeof window !== "undefined" &&
+                Boolean(
+                  (window as unknown as { lsmDesktop?: { isDesktop?: boolean } }).lsmDesktop
+                    ?.isDesktop,
+                );
+              if (this.mode === "auto" && !isDesktop && isWebSpeechSupported()) {
+                this.teardownAudioPipeline();
+                if (this.startWebSpeech(runId)) return;
+              }
+              this.callbacks.onStatusChange({
+                state: "error",
+                engine: "server_vad",
+                detail: `Серверный STT недоступен: ${msg}`,
+              });
+            }
+          })
+          .finally(() => {
+            this.inFlightChunks = Math.max(0, this.inFlightChunks - 1);
+          });
+      };
 
       processor.onaudioprocess = (ev) => {
-        if (!this.running || runId !== this.runId || !this.whisperWorker) return;
+        if (!this.running || runId !== this.runId) return;
+
+        // Не записываем и сбрасываем буфер во время озвучки Плюшкина (защита от эха)
+        if (this.callbacks.shouldSuppressCapture?.()) {
+          if (this.isSpeechActive) {
+            this.pcmChunks = [];
+            this.isSpeechActive = false;
+            this.callbacks.onInterim("", false);
+          }
+          return;
+        }
+
         const input = ev.inputBuffer.getChannelData(0);
         let sumSq = 0;
         for (let i = 0; i < input.length; i++) {
@@ -543,78 +667,67 @@ export class ClientLocalSttController {
         }
         const rms = Math.sqrt(sumSq / input.length);
         const now = Date.now();
+        const frame16k = downsampleTo16k(input);
 
-        if (rms >= RMS_THRESHOLD) {
+        // Адаптивный порог речи относительно фонового шума комнаты
+        const dynamicThreshold = Math.max(MIN_RMS_THRESHOLD, this.noiseFloorRms * 2.4);
+
+        if (rms >= dynamicThreshold) {
           if (!this.isSpeechActive) {
             this.isSpeechActive = true;
             this.speechStartMs = now;
-            this.callbacks.onInterim("Распознавание речи (Whisper)...", false);
+            if (this.preRollChunks.length > 0) {
+              this.pcmChunks.push(...this.preRollChunks);
+              this.preRollChunks = [];
+            }
+            this.callbacks.onInterim("Слушаю фразу (VAD)...", false);
           }
           this.lastVoiceMs = now;
+        } else if (!this.isSpeechActive) {
+          // Медленно подстраиваем оценку фонового шума в тишине
+          this.noiseFloorRms = this.noiseFloorRms * 0.96 + Math.min(rms, 0.025) * 0.04;
+          this.preRollChunks.push(frame16k);
+          if (this.preRollChunks.length > PRE_ROLL_MAX_CHUNKS) {
+            this.preRollChunks.shift();
+          }
         }
 
         if (this.isSpeechActive) {
-          this.pcmChunks.push(downsampleTo16k(input));
+          this.pcmChunks.push(frame16k);
           const silentTooLong = now - this.lastVoiceMs >= SILENCE_HANGOVER_MS;
           const chunkTooLong = now - this.speechStartMs >= MAX_CHUNK_MS;
-
           if (silentTooLong || chunkTooLong) {
-            const totalLen = this.pcmChunks.reduce((acc, c) => acc + c.length, 0);
-            if (totalLen >= TARGET_SAMPLE_RATE * 0.45) {
-              const merged = new Float32Array(totalLen);
-              let offset = 0;
-              for (const c of this.pcmChunks) {
-                merged.set(c, offset);
-                offset += c.length;
-              }
-              this.whisperWorker.postMessage(
-                {
-                  type: "transcribe",
-                  audio: merged,
-                  startedAt: new Date(this.speechStartMs).toISOString(),
-                  endedAt: new Date(now).toISOString(),
-                },
-                [merged.buffer],
-              );
-            }
-            this.pcmChunks = [];
-            this.isSpeechActive = false;
+            flushChunk(now);
           }
         }
       };
 
+      // Подключаем через нулевой GainNode, чтобы локальный микрофон никогда не воспроизводился в динамики
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
       source.connect(processor);
-      processor.connect(audioCtx.destination);
+      processor.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
 
       this.callbacks.onStatusChange({
         state: "listening",
-        engine: "whisper_local",
-        detail: "Локальный Whisper ONNX (16kHz VAD) активен",
+        engine: "server_vad",
+        detail: "Серверный STT активен (VAD · 0% в тишине)",
       });
     } catch (err) {
-      if (worker) {
-        try {
-          worker.terminate();
-        } catch {
-          // ignore
-        }
-        if (this.whisperWorker === worker) {
-          this.whisperWorker = null;
-        }
-      }
+      this.teardownAudioPipeline();
       if (!this.running || runId !== this.runId) return;
-      const msg = err instanceof Error ? err.message : "Не удалось запустить Whisper ONNX";
+      const msg = err instanceof Error ? err.message : "Не удалось запустить захват микрофона";
       const isDesktop =
         typeof window !== "undefined" &&
         Boolean((window as unknown as { lsmDesktop?: { isDesktop?: boolean } }).lsmDesktop?.isDesktop);
-      // Fallback to Web Speech if auto mode (outside Electron and not already fallen back from Web Speech)
-      if (this.mode === "auto" && !isDesktop && !fromWebSpeechFallback && this.startWebSpeech(runId)) {
+      if (this.mode === "auto" && !isDesktop && this.startWebSpeech(runId)) {
         return;
       }
       this.callbacks.onStatusChange({
         state: "error",
-        engine: "whisper_local",
-        detail: `${msg}. Используйте «Браузерный STT» или текстовый ввод.`,
+        engine: "server_vad",
+        detail: `${msg}. Попробуйте «Браузерный STT» или текстовый ввод.`,
       });
     }
   }

@@ -4,12 +4,16 @@ import path from "node:path";
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import {
   scaleAgentPoolSchema,
+  serverSttEngineSchema,
+  ttsEngineSchema,
   type AgentSessionRequestedWebhook,
   type AgentWebhookPayload,
 } from "@lsm/shared";
 import { LSM_SIGNATURE_HEADER, verifyWebhookSignature } from "@lsm/shared/crypto";
-import { getAgentSecret } from "./config-client.js";
+import { getAgentSecret, getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
 import { PlushkinPoolSupervisor } from "./pool-supervisor.js";
+import { testServerStt, transcribeAudioChunk } from "./stt/transcriber.js";
+import { synthesizeLocalSpeech } from "./tts/synthesizer.js";
 
 config({ path: path.resolve(import.meta.dirname, "../../../.env") });
 
@@ -32,7 +36,7 @@ function verifyAdminHeader(request: FastifyRequest, reply: FastifyReply): boolea
 }
 
 async function main() {
-  const app = Fastify({ logger: true });
+  const app = Fastify({ logger: true, bodyLimit: 4 * 1024 * 1024 });
   const supervisor = new PlushkinPoolSupervisor();
 
   // Сохраняем rawBody для строгой проверки HMAC-SHA256 подписи
@@ -76,9 +80,148 @@ async function main() {
 
   app.post("/pool/reload-config", async (request, reply) => {
     if (!verifyAdminHeader(request, reply)) return;
+    invalidatePlushkinConfigCache();
     supervisor.clearManualOverride();
     await supervisor.reconcilePool(true);
     return reply.send({ ok: true, pool: supervisor.getStatus() });
+  });
+
+  app.post("/tts/preview", async (request, reply) => {
+    if (!verifyAdminHeader(request, reply)) return;
+    let bodyObj: {
+      ttsEngine?: string;
+      ttsVoice?: string;
+      ttsSpeed?: number;
+      ttsApiUrl?: string;
+      ttsApiKey?: string;
+      ttsModel?: string;
+      piperModelPath?: string;
+      text?: string;
+    } = {};
+    try {
+      bodyObj = typeof request.body === "string" && request.body ? JSON.parse(request.body) : {};
+    } catch {
+      return reply.code(400).send({ ok: false, error: "Invalid JSON body" });
+    }
+
+    const baseCfg = await getPlushkinConfig(true);
+    const parsedEngine = bodyObj.ttsEngine ? ttsEngineSchema.safeParse(bodyObj.ttsEngine) : null;
+    const effectiveCfg = {
+      ...baseCfg,
+      ttsEngine: parsedEngine?.success ? parsedEngine.data : baseCfg.ttsEngine,
+      ttsVoice: bodyObj.ttsVoice?.trim() || baseCfg.ttsVoice,
+      ttsSpeed: typeof bodyObj.ttsSpeed === "number" ? bodyObj.ttsSpeed : baseCfg.ttsSpeed,
+      ttsApiUrl: bodyObj.ttsApiUrl !== undefined ? bodyObj.ttsApiUrl : baseCfg.ttsApiUrl,
+      ttsApiKey: bodyObj.ttsApiKey !== undefined ? bodyObj.ttsApiKey : baseCfg.ttsApiKey,
+      ttsModel: bodyObj.ttsModel?.trim() || baseCfg.ttsModel,
+      piperModelPath:
+        bodyObj.piperModelPath !== undefined ? bodyObj.piperModelPath : baseCfg.piperModelPath,
+    };
+
+    const previewText =
+      bodyObj.text?.trim() ||
+      "Привет! Я Плюшкин. Голос настроен, задержки снижены, готов помочь на встрече.";
+    const synth = await synthesizeLocalSpeech(effectiveCfg, previewText);
+
+    const resolvedVoice = synth.voiceUsed ?? effectiveCfg.ttsVoice;
+    return reply.send({
+      ok: true,
+      ttsEngine: synth.ttsEngine,
+      voice: resolvedVoice,
+      voiceUsed: resolvedVoice,
+      latencyMs: synth.latencyMs,
+      text: synth.spokenText,
+      spokenText: synth.spokenText,
+      audioBase64: synth.audioBase64,
+      audioMimeType: synth.audioMimeType,
+    });
+  });
+
+  app.post("/stt/transcribe", async (request, reply) => {
+    if (!verifyAdminHeader(request, reply)) return;
+    let bodyObj: {
+      audioBase64?: string;
+      mimeType?: string;
+      language?: string;
+    } = {};
+    try {
+      bodyObj = typeof request.body === "string" && request.body ? JSON.parse(request.body) : {};
+    } catch {
+      return reply.code(400).send({ ok: false, error: "Invalid JSON body" });
+    }
+
+    if (!bodyObj.audioBase64 || typeof bodyObj.audioBase64 !== "string") {
+      return reply.code(400).send({ ok: false, error: "Missing audioBase64" });
+    }
+
+    const cfg = await getPlushkinConfig();
+    const res = await transcribeAudioChunk(cfg, {
+      audioBase64: bodyObj.audioBase64,
+      mimeType: bodyObj.mimeType || "audio/wav",
+      language: bodyObj.language || "ru",
+    });
+
+    if (res.error) {
+      return reply.code(502).send({
+        ok: false,
+        text: null,
+        engine: res.engineUsed,
+        model: res.modelUsed,
+        latencyMs: res.latencyMs,
+        error: res.error,
+      });
+    }
+
+    return reply.send({
+      ok: true,
+      text: res.text,
+      engine: res.engineUsed,
+      model: res.modelUsed,
+      latencyMs: res.latencyMs,
+      confidence: res.confidence,
+    });
+  });
+
+  app.post("/stt/test", async (request, reply) => {
+    if (!verifyAdminHeader(request, reply)) return;
+    let bodyObj: {
+      serverSttEngine?: string;
+      serverSttUrl?: string;
+      serverSttApiKey?: string;
+      serverSttModel?: string;
+      whisperCppBinPath?: string;
+      whisperCppModelPath?: string;
+    } = {};
+    try {
+      bodyObj = typeof request.body === "string" && request.body ? JSON.parse(request.body) : {};
+    } catch {
+      return reply.code(400).send({ ok: false, error: "Invalid JSON body" });
+    }
+
+    const baseCfg = await getPlushkinConfig(true);
+    const parsedEngine = bodyObj.serverSttEngine
+      ? serverSttEngineSchema.safeParse(bodyObj.serverSttEngine)
+      : null;
+    const effectiveCfg = {
+      ...baseCfg,
+      serverSttEngine: parsedEngine?.success ? parsedEngine.data : baseCfg.serverSttEngine,
+      serverSttUrl:
+        bodyObj.serverSttUrl !== undefined ? bodyObj.serverSttUrl : baseCfg.serverSttUrl,
+      serverSttApiKey:
+        bodyObj.serverSttApiKey !== undefined ? bodyObj.serverSttApiKey : baseCfg.serverSttApiKey,
+      serverSttModel: bodyObj.serverSttModel?.trim() || baseCfg.serverSttModel,
+      whisperCppBinPath:
+        bodyObj.whisperCppBinPath !== undefined
+          ? bodyObj.whisperCppBinPath
+          : baseCfg.whisperCppBinPath,
+      whisperCppModelPath:
+        bodyObj.whisperCppModelPath !== undefined
+          ? bodyObj.whisperCppModelPath
+          : baseCfg.whisperCppModelPath,
+    };
+
+    const result = await testServerStt(effectiveCfg);
+    return reply.code(result.ok ? 200 : 502).send(result);
   });
 
   app.get("/debug/sessions", async (request, reply) => {

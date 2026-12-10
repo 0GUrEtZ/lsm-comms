@@ -66,6 +66,8 @@ import type {
   RoomFloorUpdateInput,
   ScaleAgentPoolInput,
   SendExchangeMailInput,
+  ServerSttEngine,
+  SubmitTranscriptAudioChunkInput,
   SubmitTranscriptUtteranceInput,
   SystemSettingsDTO,
   TranscriptUtteranceDTO,
@@ -97,9 +99,12 @@ export interface AiClientSettingsDTO {
   wakeWords: string[];
   clientSttDefault: ClientSttMode;
   clientWhisperModel: string;
+  serverSttEngine?: ServerSttEngine;
+  serverSttAvailable?: boolean;
   heartbeatIntervalSec: number;
   silenceWaitMs: number;
   ttsEngine: TtsEngine;
+  ttsVoice?: string;
 }
 
 export interface RegisteredAgentDTO {
@@ -1217,6 +1222,23 @@ export const api = {
       token,
     ),
 
+  submitTranscriptAudioChunk: (
+    token: string,
+    meetingId: string,
+    body: SubmitTranscriptAudioChunkInput,
+  ) =>
+    request<{
+      utterance: TranscriptUtteranceDTO | null;
+      ignored?: boolean;
+      engine?: string;
+      model?: string;
+      latencyMs?: number;
+    }>(
+      `/api/v1/meetings/${meetingId}/transcript/audio-chunk`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
   getMeetingTranscript: (token: string, meetingId: string) =>
     request<{
       segments: TranscriptUtteranceDTO[];
@@ -1265,6 +1287,58 @@ export const api = {
   ) =>
     request<{ ok: boolean; provider?: string; model?: string; detail?: string; error?: string }>(
       "/api/v1/admin/ai-config/test-llm",
+      { method: "POST", body: JSON.stringify(body ?? {}) },
+      token,
+    ),
+
+  testAdminAiTts: (
+    token: string,
+    body?: {
+      ttsEngine?: string;
+      ttsVoice?: string;
+      ttsSpeed?: number;
+      ttsApiUrl?: string;
+      ttsApiKey?: string;
+      ttsModel?: string;
+      piperModelPath?: string;
+      text?: string;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      ttsEngine?: string;
+      voiceUsed?: string;
+      latencyMs?: number;
+      spokenText?: string;
+      audioBase64?: string | null;
+      audioMimeType?: string | null;
+      error?: string;
+    }>(
+      "/api/v1/admin/ai-config/test-tts",
+      { method: "POST", body: JSON.stringify(body ?? {}) },
+      token,
+    ),
+
+  testAdminAiStt: (
+    token: string,
+    body?: {
+      serverSttEngine?: string;
+      serverSttUrl?: string;
+      serverSttApiKey?: string;
+      serverSttModel?: string;
+      whisperCppBinPath?: string;
+      whisperCppModelPath?: string;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      engine?: string;
+      model?: string;
+      latencyMs?: number;
+      detail?: string;
+      error?: string;
+    }>(
+      "/api/v1/admin/ai-config/test-stt",
       { method: "POST", body: JSON.stringify(body ?? {}) },
       token,
     ),
