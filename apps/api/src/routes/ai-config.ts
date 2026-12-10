@@ -1,0 +1,819 @@
+import type { FastifyInstance } from "fastify";
+import { desc, eq } from "drizzle-orm";
+import {
+  oauthExchangeSchema,
+  scaleAgentPoolSchema,
+  updateAiAgentConfigSchema,
+  type AgentPoolStatusDTO,
+  type AgentToolExecutionDTO,
+} from "@lsm/shared";
+import { db } from "../db/index.js";
+import { aiAgents, aiAgentToolLogs } from "../db/schema.js";
+import { env } from "../env.js";
+import {
+  OAUTH_PROVIDER_PRESETS,
+  clearOAuthTokens,
+  consumeOAuthPkceSession,
+  createOAuthPkceStart,
+  getPublicAiConfig,
+  getRuntimeAiConfig,
+  saveOAuthTokens,
+  updateAiConfig,
+} from "../services/ai-config.js";
+import { recordAuditLog } from "../services/audit.js";
+import { validateOutboundUrl } from "../services/url-guard.js";
+import { requireUser } from "./auth.js";
+
+async function fetchWithOptionalInsecureTls(
+  url: string,
+  init: RequestInit,
+  allowSelfSignedTls: boolean,
+): Promise<Response> {
+  if (!allowSelfSignedTls) {
+    return fetch(url, init);
+  }
+  const prev = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+  try {
+    return await fetch(url, init);
+  } finally {
+    if (prev === undefined) {
+      delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    } else {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = prev;
+    }
+  }
+}
+
+async function resolvePlushkinControl(): Promise<{ baseUrl: string; secret: string } | null> {
+  const [agent] = await db
+    .select({
+      webhookUrl: aiAgents.webhookUrl,
+      webhookSecret: aiAgents.webhookSecret,
+      enabled: aiAgents.enabled,
+    })
+    .from(aiAgents)
+    .where(eq(aiAgents.slug, "plushkin"))
+    .limit(1);
+
+  if (agent && agent.enabled) {
+    const baseUrl = agent.webhookUrl.replace(/\/v1\/lsm-hook\/?$/, "").replace(/\/+$/, "");
+    return { baseUrl, secret: agent.webhookSecret };
+  }
+
+  if (env.PLUSHKIN_WEBHOOK_URL && env.PLUSHKIN_WEBHOOK_SECRET) {
+    return {
+      baseUrl: env.PLUSHKIN_WEBHOOK_URL.replace(/\/v1\/lsm-hook\/?$/, "").replace(/\/+$/, ""),
+      secret: env.PLUSHKIN_WEBHOOK_SECRET,
+    };
+  }
+  return null;
+}
+
+async function notifyPlushkinReloadConfig(): Promise<void> {
+  const ctrl = await resolvePlushkinControl();
+  if (!ctrl) return;
+  try {
+    await fetch(`${ctrl.baseUrl}/pool/reload-config`, {
+      method: "POST",
+      headers: { "x-lsm-agent-secret": ctrl.secret },
+      signal: AbortSignal.timeout(4_000),
+    });
+  } catch {
+    // Non-fatal if ai-agent is temporarily offline
+  }
+}
+
+export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void> {
+  // Публичные несекретные настройки клиентского STT и wake-word для участников встреч
+  app.get("/api/v1/ai/client-settings", async (_request, reply) => {
+    const cfg = await getPublicAiConfig();
+    return reply.send({
+      agentName: cfg.agentName,
+      wakeWords: cfg.wakeWords,
+      clientSttDefault: cfg.clientSttDefault,
+      clientWhisperModel: cfg.clientWhisperModel,
+      heartbeatIntervalSec: cfg.heartbeatIntervalSec,
+      silenceWaitMs: cfg.silenceWaitMs,
+      ttsEngine: cfg.ttsEngine,
+    });
+  });
+
+  // --- Администрирование конфигурации ИИ-агента «Плюшкин» ---
+
+  app.get("/api/v1/admin/ai-config", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const config = await getPublicAiConfig();
+    return reply.send({
+      config,
+      oauthPresets: OAUTH_PROVIDER_PRESETS,
+    });
+  });
+
+  app.put("/api/v1/admin/ai-config", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const parsed = updateAiAgentConfigSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "Некорректные параметры конфигурации ИИ-агента",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    const urlFields = [
+      ["llmBaseUrl", parsed.data.llmBaseUrl],
+      ["modelProxyUrl", parsed.data.modelProxyUrl],
+      ["oauthAuthorizeUrl", parsed.data.oauthAuthorizeUrl],
+      ["oauthTokenUrl", parsed.data.oauthTokenUrl],
+      ["oauthApiBaseUrl", parsed.data.oauthApiBaseUrl],
+      ["serverSttUrl", parsed.data.serverSttUrl],
+      ["ttsApiUrl", parsed.data.ttsApiUrl],
+      ["jiraBaseUrl", parsed.data.jiraBaseUrl],
+      ["confluenceBaseUrl", parsed.data.confluenceBaseUrl],
+    ] as const;
+
+    for (const [label, value] of urlFields) {
+      if (value && value.trim().length > 0) {
+        const check = await validateOutboundUrl(value.trim(), {
+          requireHttps: false,
+          allowPrivateNetwork: true,
+        });
+        if (!check.ok) {
+          return reply.code(400).send({ error: `Недопустимый URL (${label}): ${check.error}` });
+        }
+      }
+    }
+
+    const updated = await updateAiConfig(parsed.data, auth.sub);
+    void notifyPlushkinReloadConfig();
+
+    void recordAuditLog({
+      actorId: auth.sub,
+      actorName: auth.displayName,
+      actorRole: auth.role,
+      action: "admin.ai_config_updated",
+      targetType: "ai_agent_config",
+      targetId: "default",
+      summary: `Обновлены настройки ИИ-агента «${updated.agentName}» (LLM: ${updated.llmProvider}/${updated.llmModel})`,
+      metadata: {
+        llmProvider: updated.llmProvider,
+        llmModel: updated.llmModel,
+        jiraEnabled: updated.jiraEnabled,
+        confluenceEnabled: updated.confluenceEnabled,
+        ttsEngine: updated.ttsEngine,
+        clientSttDefault: updated.clientSttDefault,
+      },
+      ipAddress: request.ip,
+    });
+
+    return reply.send({ config: updated });
+  });
+
+  // OAuth 2.0 + PKCE старт для подписки любого LLM-провайдера
+  app.post("/api/v1/admin/ai-config/oauth/start", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const runtime = await getRuntimeAiConfig();
+    const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === runtime.oauthPreset);
+    const authorizeUrl = runtime.oauthAuthorizeUrl || preset?.authorizeUrl || "";
+    if (!authorizeUrl) {
+      return reply.code(400).send({
+        error: "Сначала укажите OAuth Authorize URL или выберите пресет провайдера",
+      });
+    }
+
+    const redirectUri = `${env.API_PUBLIC_URL.replace(/\/+$/, "")}/api/v1/admin/ai-config/oauth/callback`;
+    const started = createOAuthPkceStart({
+      authorizeUrl,
+      clientId: runtime.oauthClientId,
+      scopes: runtime.oauthScopes || preset?.defaultScopes || "",
+      redirectUri,
+      preset: runtime.oauthPreset,
+    });
+
+    return reply.send(started);
+  });
+
+  // OAuth 2.0 callback (обменивает code на access/refresh token)
+  app.get<{ Querystring: { code?: string; state?: string; error?: string; error_description?: string } }>(
+    "/api/v1/admin/ai-config/oauth/callback",
+    async (request, reply) => {
+      const { code, state, error, error_description } = request.query;
+      if (error) {
+        return reply
+          .type("text/html; charset=utf-8")
+          .code(400)
+          .send(
+            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fff;padding:24px"><h2>Ошибка OAuth авторизации</h2><p>${String(error)}: ${String(error_description ?? "")}</p></body></html>`,
+          );
+      }
+      if (!code || !state) {
+        return reply
+          .type("text/html; charset=utf-8")
+          .code(400)
+          .send(
+            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fff;padding:24px"><h2>Отсутствует code или state</h2></body></html>`,
+          );
+      }
+
+      const pkce = consumeOAuthPkceSession(state);
+      if (!pkce) {
+        return reply
+          .type("text/html; charset=utf-8")
+          .code(400)
+          .send(
+            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fff;padding:24px"><h2>Сессия OAuth истекла</h2><p>Запустите подключение OAuth повторно из Админ-панели.</p></body></html>`,
+          );
+      }
+
+      const runtime = await getRuntimeAiConfig();
+      const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === runtime.oauthPreset);
+      const tokenUrl = runtime.oauthTokenUrl || preset?.tokenUrl || "";
+      if (!tokenUrl) {
+        return reply.code(400).send({ error: "Не указан OAuth Token URL" });
+      }
+
+      try {
+        let accessToken = "";
+        let refreshToken: string | null = null;
+        let expiresAt: Date | null = null;
+
+        if (runtime.oauthPreset === "openrouter_oauth") {
+          const res = await fetch(tokenUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              code,
+              code_verifier: pkce.codeVerifier,
+              code_challenge_method: "S256",
+            }),
+            signal: AbortSignal.timeout(15_000),
+          });
+          const data = (await res.json()) as { key?: string; error?: string };
+          if (!res.ok || !data.key) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+          }
+          accessToken = data.key;
+        } else {
+          const body = new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            redirect_uri: pkce.redirectUri,
+            code_verifier: pkce.codeVerifier,
+          });
+          if (runtime.oauthClientId) body.set("client_id", runtime.oauthClientId);
+          if (runtime.oauthClientSecret) body.set("client_secret", runtime.oauthClientSecret);
+
+          const res = await fetch(tokenUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/x-www-form-urlencoded",
+              accept: "application/json",
+            },
+            body: body.toString(),
+            signal: AbortSignal.timeout(15_000),
+          });
+          const data = (await res.json()) as {
+            access_token?: string;
+            refresh_token?: string;
+            expires_in?: number;
+            error_description?: string;
+            error?: string;
+          };
+          if (!res.ok || !data.access_token) {
+            throw new Error(data.error_description || data.error || `HTTP ${res.status}`);
+          }
+          accessToken = data.access_token;
+          refreshToken = data.refresh_token ?? null;
+          if (typeof data.expires_in === "number" && data.expires_in > 0) {
+            expiresAt = new Date(Date.now() + data.expires_in * 1000);
+          }
+        }
+
+        await saveOAuthTokens({
+          accessToken,
+          refreshToken,
+          expiresAt,
+        });
+
+        return reply.type("text/html; charset=utf-8").send(
+          `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#e2e8f0;padding:32px;text-align:center">
+            <h2 style="color:#34d399">OAuth подписка успешно подключена!</h2>
+            <p>Токен зашифрован (AES-256-GCM) и сохранён в LSM.Comms. Это окно можно закрыть.</p>
+            <script>
+              try { window.opener && window.opener.postMessage({ type: "lsm:ai-oauth-connected" }, "*"); } catch {}
+              setTimeout(() => window.close(), 1200);
+            </script>
+          </body></html>`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "OAuth exchange failed";
+        return reply
+          .type("text/html; charset=utf-8")
+          .code(502)
+          .send(
+            `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#fda4af;padding:24px"><h2>Не удалось обменять OAuth-код</h2><p>${msg}</p></body></html>`,
+          );
+      }
+    },
+  );
+
+  // Ручной обмен кода или прямая вставка OAuth-токена подписки (для CLI / headless / air-gap)
+  app.post("/api/v1/admin/ai-config/oauth/exchange", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const parsed = oauthExchangeSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Некорректные данные OAuth", details: parsed.error.flatten() });
+    }
+
+    if (parsed.data.directAccessToken) {
+      const expiresAt = parsed.data.expiresInSec
+        ? new Date(Date.now() + parsed.data.expiresInSec * 1000)
+        : null;
+      const updated = await saveOAuthTokens({
+        accessToken: parsed.data.directAccessToken,
+        refreshToken: parsed.data.directRefreshToken ?? null,
+        expiresAt,
+        accountLabel: parsed.data.accountLabel,
+        updatedById: auth.sub,
+      });
+      return reply.send({ ok: true, config: updated });
+    }
+
+    if (!parsed.data.code || !parsed.data.state) {
+      return reply
+        .code(400)
+        .send({ error: "Укажите либо directAccessToken, либо пару code + state" });
+    }
+
+    const pkce = consumeOAuthPkceSession(parsed.data.state);
+    if (!pkce) {
+      return reply.code(400).send({ error: "PKCE state не найден или истёк" });
+    }
+
+    const runtime = await getRuntimeAiConfig();
+    const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === runtime.oauthPreset);
+    const tokenUrl = runtime.oauthTokenUrl || preset?.tokenUrl || "";
+    if (!tokenUrl) {
+      return reply.code(400).send({ error: "Не указан OAuth Token URL" });
+    }
+
+    const body = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: parsed.data.code,
+      redirect_uri: pkce.redirectUri,
+      code_verifier: pkce.codeVerifier,
+    });
+    if (runtime.oauthClientId) body.set("client_id", runtime.oauthClientId);
+    if (runtime.oauthClientSecret) body.set("client_secret", runtime.oauthClientSecret);
+
+    const res = await fetch(tokenUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      error_description?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.access_token) {
+      return reply.code(502).send({
+        error: data.error_description || data.error || `OAuth token endpoint HTTP ${res.status}`,
+      });
+    }
+
+    const updated = await saveOAuthTokens({
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token ?? null,
+      expiresAt:
+        typeof data.expires_in === "number" ? new Date(Date.now() + data.expires_in * 1000) : null,
+      accountLabel: parsed.data.accountLabel,
+      updatedById: auth.sub,
+    });
+    return reply.send({ ok: true, config: updated });
+  });
+
+  app.post("/api/v1/admin/ai-config/oauth/disconnect", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+    const updated = await clearOAuthTokens(auth.sub);
+    return reply.send({ ok: true, config: updated });
+  });
+
+  // Проверка подключения LLM (поддерживает все 7 режимов: OpenAI-compat, OpenRouter, ModelProxy, OAuth, Anthropic, Gemini, local_heuristic)
+  app.post("/api/v1/admin/ai-config/test-llm", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const cfg = await getRuntimeAiConfig();
+    if (cfg.llmProvider === "local_heuristic") {
+      return reply.send({
+        ok: true,
+        provider: "local_heuristic",
+        model: "builtin-russian-heuristic-v1",
+        detail: "Локальный эвристический режим активен (внешний LLM не требуется).",
+      });
+    }
+
+    try {
+      if (cfg.llmProvider === "anthropic") {
+        if (!cfg.llmApiKey) {
+          return reply.code(400).send({ ok: false, error: "Не задан API-ключ Anthropic" });
+        }
+        const base = (cfg.llmBaseUrl || "https://api.anthropic.com/v1").replace(/\/+$/, "");
+        const res = await fetch(`${base}/messages`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": cfg.llmApiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: cfg.llmModel || "claude-sonnet-4-20250514",
+            max_tokens: 16,
+            messages: [{ role: "user", content: "Ответь словом OK" }],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          return reply.code(502).send({ ok: false, error: `Anthropic HTTP ${res.status}: ${text.slice(0, 200)}` });
+        }
+        return reply.send({ ok: true, provider: "anthropic", model: cfg.llmModel, detail: "Anthropic API доступен" });
+      }
+
+      if (cfg.llmProvider === "gemini") {
+        if (!cfg.llmApiKey) {
+          return reply.code(400).send({ ok: false, error: "Не задан API-ключ Google Gemini" });
+        }
+        const base = (cfg.llmBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
+        const model = cfg.llmModel || "gemini-2.5-flash";
+        const res = await fetch(
+          `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.llmApiKey)}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: "OK" }] }],
+            }),
+            signal: AbortSignal.timeout(15_000),
+          },
+        );
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          return reply.code(502).send({ ok: false, error: `Gemini HTTP ${res.status}: ${text.slice(0, 200)}` });
+        }
+        return reply.send({ ok: true, provider: "gemini", model, detail: "Gemini API доступен" });
+      }
+
+      // OpenAI-compatible / OpenRouter / ModelProxy / OAuth Subscription
+      let baseUrl = cfg.llmBaseUrl;
+      let token = cfg.llmApiKey;
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...cfg.llmCustomHeaders,
+      };
+
+      if (cfg.llmProvider === "openrouter") {
+        baseUrl = cfg.llmBaseUrl || "https://openrouter.ai/api/v1";
+        if (cfg.openRouterSiteUrl) headers["HTTP-Referer"] = cfg.openRouterSiteUrl;
+        if (cfg.openRouterAppName) headers["X-Title"] = cfg.openRouterAppName;
+      } else if (cfg.llmProvider === "modelproxy") {
+        baseUrl = cfg.modelProxyUrl || "http://localhost:8090/v1";
+        token = cfg.modelProxyApiKey || cfg.llmApiKey;
+        if (cfg.modelProxyProfile) headers["X-ModelProxy-Profile"] = cfg.modelProxyProfile;
+        if (cfg.modelProxyProviderHeader) {
+          headers["X-ModelProxy-Provider"] = cfg.modelProxyProviderHeader;
+        }
+      } else if (cfg.llmProvider === "oauth_subscription") {
+        const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === cfg.oauthPreset);
+        baseUrl = cfg.oauthApiBaseUrl || preset?.apiBaseUrl || cfg.llmBaseUrl;
+        token = cfg.oauthAccessToken;
+        if (!token) {
+          return reply.code(400).send({
+            ok: false,
+            error: "OAuth-подписка не подключена (выполните авторизацию OAuth или вставьте токен)",
+          });
+        }
+      }
+
+      if (token) {
+        headers.authorization = `Bearer ${token}`;
+      }
+
+      const normalizedBase = baseUrl.replace(/\/+$/, "");
+      const res = await fetch(`${normalizedBase}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: cfg.llmModel || "gpt-4o-mini",
+          max_tokens: 16,
+          temperature: 0,
+          messages: [{ role: "user", content: "Reply with OK" }],
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        return reply.code(502).send({
+          ok: false,
+          error: `${cfg.llmProvider} HTTP ${res.status}: ${text.slice(0, 240)}`,
+        });
+      }
+
+      return reply.send({
+        ok: true,
+        provider: cfg.llmProvider,
+        model: cfg.llmModel,
+        detail: `Успешный ответ от ${cfg.llmProvider} (${normalizedBase})`,
+      });
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : "Ошибка соединения с LLM",
+      });
+    }
+  });
+
+  // Проверка подключения Jira (Server/DC и Cloud)
+  app.post("/api/v1/admin/ai-config/test-jira", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const cfg = await getRuntimeAiConfig();
+    if (!cfg.jiraBaseUrl) {
+      return reply.code(400).send({ ok: false, error: "Не указан Jira Base URL" });
+    }
+
+    const base = cfg.jiraBaseUrl.replace(/\/+$/, "");
+    const apiVersion = cfg.jiraDeployment === "cloud" ? "3" : "2";
+    const headers: Record<string, string> = { accept: "application/json" };
+
+    if (cfg.jiraAuthType === "pat" && cfg.jiraToken) {
+      headers.authorization = `Bearer ${cfg.jiraToken}`;
+    } else if (cfg.jiraEmailOrUsername && cfg.jiraToken) {
+      headers.authorization = `Basic ${Buffer.from(`${cfg.jiraEmailOrUsername}:${cfg.jiraToken}`).toString("base64")}`;
+    }
+
+    try {
+      const res = await fetchWithOptionalInsecureTls(
+        `${base}/rest/api/${apiVersion}/myself`,
+        { headers, signal: AbortSignal.timeout(12_000) },
+        cfg.jiraAllowSelfSignedTls,
+      );
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        return reply.code(502).send({ ok: false, error: `Jira HTTP ${res.status}: ${text.slice(0, 200)}` });
+      }
+      const data = (await res.json()) as { displayName?: string; name?: string; emailAddress?: string };
+      return reply.send({
+        ok: true,
+        deployment: cfg.jiraDeployment,
+        account: data.displayName || data.name || data.emailAddress || "Jira User",
+        detail: `Подключено к Jira (${cfg.jiraDeployment}) как ${data.displayName || data.name || "OK"}`,
+      });
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : "Не удалось подключиться к Jira",
+      });
+    }
+  });
+
+  // Проверка подключения Confluence (Server/DC и Cloud)
+  app.post("/api/v1/admin/ai-config/test-confluence", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const cfg = await getRuntimeAiConfig();
+    if (!cfg.confluenceBaseUrl) {
+      return reply.code(400).send({ ok: false, error: "Не указан Confluence Base URL" });
+    }
+
+    const base = cfg.confluenceBaseUrl.replace(/\/+$/, "");
+    const apiPrefix =
+      cfg.confluenceDeployment === "cloud" && !base.endsWith("/wiki") ? "/wiki/rest/api" : "/rest/api";
+    const headers: Record<string, string> = { accept: "application/json" };
+
+    if (cfg.confluenceAuthType === "pat" && cfg.confluenceToken) {
+      headers.authorization = `Bearer ${cfg.confluenceToken}`;
+    } else if (cfg.confluenceEmailOrUsername && cfg.confluenceToken) {
+      headers.authorization = `Basic ${Buffer.from(`${cfg.confluenceEmailOrUsername}:${cfg.confluenceToken}`).toString("base64")}`;
+    }
+
+    try {
+      const res = await fetchWithOptionalInsecureTls(
+        `${base}${apiPrefix}/space?limit=1`,
+        { headers, signal: AbortSignal.timeout(12_000) },
+        cfg.confluenceAllowSelfSignedTls,
+      );
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        return reply
+          .code(502)
+          .send({ ok: false, error: `Confluence HTTP ${res.status}: ${text.slice(0, 200)}` });
+      }
+      return reply.send({
+        ok: true,
+        deployment: cfg.confluenceDeployment,
+        detail: `Подключено к Confluence (${cfg.confluenceDeployment})`,
+      });
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : "Не удалось подключиться к Confluence",
+      });
+    }
+  });
+
+  // Журнал действий Плюшкина (Jira / Confluence / Comms)
+  app.get("/api/v1/admin/ai-config/tool-logs", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const rows = await db
+      .select()
+      .from(aiAgentToolLogs)
+      .orderBy(desc(aiAgentToolLogs.createdAt))
+      .limit(100);
+
+    const logs: AgentToolExecutionDTO[] = rows.map((r) => ({
+      id: r.id,
+      meetingId: r.callSessionId,
+      sessionId: r.agentSessionId,
+      toolName: r.toolName,
+      provider: r.provider,
+      status: r.status,
+      summary: r.summary,
+      url: r.url,
+      createdAt: r.createdAt.toISOString(),
+    }));
+
+    return reply.send({ logs });
+  });
+
+  // --- Динамический пул воркеров «Плюшкина» и масштабирование ---
+
+  app.get("/api/v1/admin/ai-config/pool", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const cfg = await getPublicAiConfig();
+    const ctrl = await resolvePlushkinControl();
+
+    const makeOfflineStatus = (error: string): AgentPoolStatusDTO => ({
+      available: false,
+      service: "lsm-plushkin-pool-supervisor",
+      poolMode: cfg.poolMode,
+      minWorkers: cfg.poolMinWorkers,
+      maxWorkers: cfg.poolMaxWorkers,
+      desiredWorkers: cfg.poolDesiredWorkers,
+      maxSessionsPerWorker: cfg.poolMaxSessionsPerWorker,
+      scaleUpUtilizationPct: cfg.poolScaleUpUtilizationPct,
+      scaleDownIdleSec: cfg.poolScaleDownIdleSec,
+      maxConcurrentPostProcess: cfg.poolMaxConcurrentPostProcess,
+      activeWorkers: 0,
+      totalActiveSessions: 0,
+      totalCapacity: 0,
+      utilizationPct: 0,
+      totalMemoryRssMb: 0,
+      activePostProcessJobs: 0,
+      workers: [],
+      recentEvents: [],
+      error,
+    });
+
+    if (!ctrl) {
+      return reply.send({ pool: makeOfflineStatus("Агент «Плюшкин» не зарегистрирован") });
+    }
+
+    try {
+      const res = await fetch(`${ctrl.baseUrl}/pool/status`, {
+        headers: { "x-lsm-agent-secret": ctrl.secret },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) {
+        return reply.send({
+          pool: makeOfflineStatus(`Супервизор пула вернул HTTP ${res.status}`),
+        });
+      }
+      const data = (await res.json()) as { pool: AgentPoolStatusDTO };
+      return reply.send({ pool: data.pool });
+    } catch (err) {
+      return reply.send({
+        pool: makeOfflineStatus(
+          err instanceof Error ? `Сервис ai-agent недоступен: ${err.message}` : "Сервис ai-agent недоступен",
+        ),
+      });
+    }
+  });
+
+  app.post("/api/v1/admin/ai-config/pool/scale", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const parsed = scaleAgentPoolSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Некорректные параметры масштабирования" });
+    }
+
+    const ctrl = await resolvePlushkinControl();
+    if (!ctrl) {
+      return reply.code(404).send({ error: "Сервис агента «Плюшкин» не зарегистрирован" });
+    }
+
+    try {
+      const res = await fetch(`${ctrl.baseUrl}/pool/scale`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-lsm-agent-secret": ctrl.secret,
+        },
+        body: JSON.stringify(parsed.data),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        return reply.code(502).send({ error: `Ошибка масштабирования HTTP ${res.status}: ${text.slice(0, 180)}` });
+      }
+      const data = (await res.json()) as { ok: boolean; pool: AgentPoolStatusDTO };
+
+      if (parsed.data.action === "set_desired" && typeof parsed.data.desiredWorkers === "number") {
+        await updateAiConfig({ poolDesiredWorkers: parsed.data.desiredWorkers }, auth.sub);
+      } else if (parsed.data.action === "scale_up" || parsed.data.action === "scale_down") {
+        await updateAiConfig({ poolDesiredWorkers: Math.max(1, data.pool.activeWorkers) }, auth.sub);
+      }
+
+      void recordAuditLog({
+        actorId: auth.sub,
+        actorName: auth.displayName,
+        actorRole: auth.role,
+        action: "admin.ai_pool_scaled",
+        targetType: "ai_agent_pool",
+        targetId: "plushkin",
+        summary: `Масштабирование пула «Плюшкин» (${parsed.data.action}) → активных воркеров: ${data.pool.activeWorkers}`,
+        metadata: {
+          action: parsed.data.action,
+          desiredWorkers: parsed.data.desiredWorkers ?? null,
+          workerId: parsed.data.workerId ?? null,
+          activeWorkers: data.pool.activeWorkers,
+        },
+        ipAddress: request.ip,
+      });
+
+      return reply.send({ ok: true, pool: data.pool });
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "Не удалось выполнить масштабирование пула",
+      });
+    }
+  });
+}

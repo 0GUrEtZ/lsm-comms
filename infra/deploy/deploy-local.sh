@@ -7,6 +7,7 @@ COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-lsm-comms}"
 HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
 API_CONTAINER="${API_CONTAINER:-lsm-prod-api}"
 WEB_CONTAINER="${WEB_CONTAINER:-lsm-prod-web}"
+AI_AGENT_CONTAINER="${AI_AGENT_CONTAINER:-lsm-prod-ai-agent}"
 
 log() {
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] deploy: $*"
@@ -74,8 +75,27 @@ if docker image inspect "$web_image" >/dev/null 2>&1; then
   has_prev_web=true
 fi
 
+has_ai_agent=false
+has_prev_ai=false
+if [[ -f "$DEPLOY_DIR/Dockerfile.ai-agent" ]]; then
+  has_ai_agent=true
+  ai_image=$(docker inspect --format '{{.Config.Image}}' "$AI_AGENT_CONTAINER" 2>/dev/null || true)
+  ai_image="${ai_image:-${COMPOSE_PROJECT_NAME}-ai-agent:latest}"
+  ai_repo=$(extract_image_repo "$ai_image")
+  ai_latest="${ai_repo}:latest"
+  ai_prev="${ai_repo}:prev"
+  if docker image inspect "$ai_image" >/dev/null 2>&1; then
+    docker tag "$ai_image" "$ai_prev"
+    has_prev_ai=true
+  fi
+fi
+
 log "Starting build for revision '$revision' (project=$COMPOSE_PROJECT_NAME, web_port=$web_port)"
-compose build api web
+if [[ "$has_ai_agent" == true ]]; then
+  compose build api web ai-agent
+else
+  compose build api web
+fi
 
 log "Applying additive DB schema updates (db:push) before container swap"
 compose run --rm --no-deps api sh -c 'pnpm --filter @lsm/api db:push < /dev/null'
@@ -135,6 +155,31 @@ if [[ "$web_ready" != true ]]; then
     compose up -d --no-deps --no-build --force-recreate web || true
   fi
   fail "Web failed to pass local health/proxy check for revision '$revision'"
+fi
+
+if [[ "$has_ai_agent" == true ]]; then
+  log "Recreating ai-agent (Plushkin Pool Supervisor) container"
+  compose up -d --no-deps --force-recreate ai-agent
+  ai_ready=false
+  for _ in $(seq 1 20); do
+    ai_health=$(docker exec "$AI_AGENT_CONTAINER" wget -qO- http://127.0.0.1:4150/health 2>/dev/null || true)
+    if [[ "$ai_health" == *'"status":"ok"'* ]]; then
+      ai_ready=true
+      break
+    fi
+    sleep 2
+  done
+  if [[ "$ai_ready" != true ]]; then
+    log "ai-agent failed health check; dumping last 60 log lines"
+    docker logs --tail 60 "$AI_AGENT_CONTAINER" >&2 || true
+    if [[ "$has_prev_ai" == true ]]; then
+      log "Rolling back ai-agent image to $ai_prev"
+      docker tag "$ai_prev" "$ai_latest"
+      compose up -d --no-deps --no-build --force-recreate ai-agent || true
+    fi
+    fail "ai-agent failed health check for revision '$revision'"
+  fi
+  log "ai-agent (Plushkin) is healthy"
 fi
 
 if [[ -n "$HEALTHCHECK_URL" ]]; then

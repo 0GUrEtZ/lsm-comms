@@ -2,8 +2,14 @@ import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { mobileApi } from "../api";
+import {
+  DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
+  getNoiseSuppressionMode,
+  saveNoiseSuppressionMode,
+  type MobileNoiseSuppressionMode,
+} from "../storage";
 import { COLORS, getAvatarColor, getInitials } from "../theme";
-import type { PublicUser } from "../types";
+import type { AgentPoolStatusDTO, PublicUser } from "../types";
 import { getAppVersionInfo, type MobileUpdateCheckResult } from "../updater";
 
 interface SettingsScreenProps {
@@ -29,13 +35,46 @@ export function SettingsScreen({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
   const [appVersionLabel, setAppVersionLabel] = useState("v0.1.0 (build 1)");
+  const [noiseMode, setNoiseMode] = useState<MobileNoiseSuppressionMode>(
+    DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
+  );
   const [busy, setBusy] = useState(false);
+  const [aiPool, setAiPool] = useState<AgentPoolStatusDTO | null>(null);
+  const [poolBusy, setPoolBusy] = useState(false);
 
   useEffect(() => {
     void getAppVersionInfo().then((info) => {
       setAppVersionLabel(`v${info.versionName} (build ${info.versionCode})`);
     });
+    void getNoiseSuppressionMode().then((mode) => {
+      setNoiseMode(mode);
+    });
   }, []);
+
+  const handleSelectNoiseMode = async (mode: MobileNoiseSuppressionMode) => {
+    setNoiseMode(mode);
+    await saveNoiseSuppressionMode(mode);
+  };
+
+  useEffect(() => {
+    if (user.role !== "admin") return;
+    void mobileApi
+      .getAdminAiPool(serverUrl, token)
+      .then((res) => setAiPool(res.pool))
+      .catch(() => {});
+  }, [serverUrl, token, user.role]);
+
+  const handleScalePool = async (action: "scale_up" | "scale_down") => {
+    setPoolBusy(true);
+    try {
+      const res = await mobileApi.scaleAdminAiPool(serverUrl, token, action);
+      setAiPool(res.pool);
+    } catch {
+      // ignore transient
+    } finally {
+      setPoolBusy(false);
+    }
+  };
 
   const appVersion = appVersionLabel;
 
@@ -138,6 +177,54 @@ export function SettingsScreen({
       </View>
 
       <View style={styles.section}>
+        <Text style={styles.sectionTitle}>Микрофон и шумоподавление</Text>
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          {(
+            [
+              { id: "off", label: "Выкл" },
+              { id: "standard", label: "Стандарт" },
+              { id: "enhanced", label: "Усиленный" },
+            ] as const
+          ).map((item) => {
+            const active = noiseMode === item.id;
+            return (
+              <Pressable
+                key={item.id}
+                testID={`settings-ns-${item.id}`}
+                style={[
+                  styles.secondaryBtn,
+                  {
+                    flex: 1,
+                    paddingVertical: 9,
+                    paddingHorizontal: 6,
+                    backgroundColor: active ? "rgba(16,185,129,0.2)" : COLORS.bg,
+                    borderColor: active ? "rgba(52,211,153,0.65)" : COLORS.surfaceBorder,
+                  },
+                ]}
+                onPress={() => void handleSelectNoiseMode(item.id)}
+              >
+                <Text
+                  style={[
+                    styles.secondaryBtnText,
+                    { fontSize: 12, color: active ? "#6ee7b7" : COLORS.text },
+                  ]}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <Text style={styles.metaText}>
+          {noiseMode === "off"
+            ? "Без фильтрации — чистый сигнал микрофона."
+            : noiseMode === "standard"
+              ? "Встроенное шумоподавление WebRTC для повседневных звонков."
+              : "Аппаратная изоляция голоса ОС (Voice Isolation + режим голосовой связи)."}
+        </Text>
+      </View>
+
+      <View style={styles.section}>
         <Text style={styles.sectionTitle}>Устройство и уведомления</Text>
         <Pressable
           style={styles.secondaryBtn}
@@ -149,6 +236,36 @@ export function SettingsScreen({
         </Pressable>
         {statusMsg && <Text style={styles.statusMsg}>{statusMsg}</Text>}
       </View>
+
+      {user.role === "admin" && aiPool && (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Пул ИИ-агента «Плюшкин»</Text>
+          <Text style={styles.metaText}>
+            {aiPool.available
+              ? `Воркеров: ${aiPool.activeWorkers}/${aiPool.maxWorkers} • Встреч: ${aiPool.totalActiveSessions}/${aiPool.totalCapacity} (${aiPool.utilizationPct}%) • ${aiPool.totalMemoryRssMb} МБ RAM`
+              : `Оффлайн${aiPool.error ? `: ${aiPool.error}` : ""}`}
+          </Text>
+          {aiPool.available && (
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <Pressable
+                style={[styles.secondaryBtn, { flex: 1 }, poolBusy && { opacity: 0.5 }]}
+                disabled={poolBusy || aiPool.activeWorkers <= aiPool.minWorkers}
+                onPress={() => void handleScalePool("scale_down")}
+              >
+                <Ionicons name="remove-circle-outline" size={18} color={COLORS.text} />
+                <Text style={styles.secondaryBtnText}>-1 воркер</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.primaryBtn, { flex: 1 }, poolBusy && { opacity: 0.5 }]}
+                disabled={poolBusy || aiPool.activeWorkers >= aiPool.maxWorkers}
+                onPress={() => void handleScalePool("scale_up")}
+              >
+                <Text style={styles.primaryBtnText}>+1 Плюшкин</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      )}
 
       <View style={styles.section}>
         <Text style={styles.metaText}>Версия приложения: LSM.Comms Mobile {appVersion}</Text>

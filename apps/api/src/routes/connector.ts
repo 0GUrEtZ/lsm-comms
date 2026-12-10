@@ -1,23 +1,41 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { and, asc, eq, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gte, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentStatusUpdateSchema,
+  agentToolExecutionSchema,
+  connectorCreateMeetingSchema,
+  connectorHeartbeatSchema,
+  connectorSpeechSchema,
   registerAgentSchema,
+  type AgentHeartbeatEventDTO,
+  type AgentSpeechEventDTO,
+  type AgentToolExecutionDTO,
   type ChatMessageDTO,
+  type TranscriptUtteranceDTO,
 } from "@lsm/shared";
 import { db } from "../db/index.js";
 import {
   aiAgents,
   aiAgentSessions,
+  aiAgentToolLogs,
   callSessions,
   conversationMembers,
+  conversations,
   meetingParticipants,
+  meetingTranscriptSegments,
   messages,
   recordings,
   users,
 } from "../db/schema.js";
+import { env } from "../env.js";
 import { getSocketServer } from "../realtime/socket.js";
+import {
+  getRuntimeAiConfig,
+  saveOAuthTokens,
+  setLatestMeetingHeartbeat,
+} from "../services/ai-config.js";
 import {
   dispatchCallEndedWebhooks,
   dispatchRecordingReadyWebhooks,
@@ -80,6 +98,94 @@ async function requireConnector(
   }
 
   return auth;
+}
+
+async function requireAgentSecret(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<typeof aiAgents.$inferSelect | null> {
+  const raw = request.headers["x-lsm-agent-secret"];
+  const secret = Array.isArray(raw) ? raw[0] : raw;
+  if (!secret || secret.length < 16) {
+    await reply.code(401).send({ error: "Missing agent secret" });
+    return null;
+  }
+
+  const enabledAgents = await db
+    .select()
+    .from(aiAgents)
+    .where(eq(aiAgents.enabled, true));
+
+  const secretBuf = Buffer.from(secret, "utf8");
+  for (const agent of enabledAgents) {
+    const candidateBuf = Buffer.from(agent.webhookSecret, "utf8");
+    if (candidateBuf.length === secretBuf.length && timingSafeEqual(candidateBuf, secretBuf)) {
+      return agent;
+    }
+  }
+
+  await reply.code(401).send({ error: "Invalid agent secret" });
+  return null;
+}
+
+async function emitAiSummaryRespectingPolicy(
+  conversationId: string,
+  dto: ChatMessageDTO,
+): Promise<void> {
+  const io = getSocketServer();
+  if (!io) return;
+
+  const [meeting] = await db
+    .select()
+    .from(callSessions)
+    .where(
+      and(
+        eq(callSessions.conversationId, conversationId),
+        eq(callSessions.kind, "meeting"),
+      ),
+    )
+    .limit(1);
+
+  if (!meeting) return;
+
+  const allowedUserIds = new Set<string>();
+  if (meeting.createdById) allowedUserIds.add(meeting.createdById);
+
+  const adminRows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.role, "admin"));
+  for (const a of adminRows) allowedUserIds.add(a.id);
+
+  if (meeting.transcriptAccess === "all_employees") {
+    const empRows = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(ne(users.role, "guest"));
+    for (const e of empRows) allowedUserIds.add(e.id);
+  } else if (meeting.transcriptAccess === "participants") {
+    const [partRows, memberRows] = await Promise.all([
+      db
+        .select({ userId: meetingParticipants.userId })
+        .from(meetingParticipants)
+        .where(eq(meetingParticipants.callSessionId, meeting.id)),
+      db
+        .select({ userId: conversationMembers.userId })
+        .from(conversationMembers)
+        .where(eq(conversationMembers.conversationId, meeting.conversationId)),
+    ]);
+    for (const p of partRows) allowedUserIds.add(p.userId);
+    for (const m of memberRows) allowedUserIds.add(m.userId);
+  } else if (meeting.transcriptAccess === "selected_users") {
+    for (const uid of meeting.transcriptAccessUserIds ?? []) {
+      allowedUserIds.add(uid);
+    }
+  }
+
+  const rooms = Array.from(allowedUserIds).map((uid) => `user:${uid}`);
+  if (rooms.length > 0) {
+    io.to(rooms).emit("message:new", dto);
+  }
 }
 
 export async function registerConnectorRoutes(app: FastifyInstance): Promise<void> {
@@ -360,12 +466,556 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
           displayName: auth.agentName,
           mode: updated.mode,
           status: updated.status,
+          detail: parsed.data.detail ?? null,
         });
       }
 
       return reply.send({ ok: true, status: updated.status });
     },
   );
+
+  // --- Connector v2: Runtime Config, Speech, Heartbeat, Tool Logs, Post-Summary & Comms Tools ---
+
+  app.get("/api/v1/connector/config", async (request, reply) => {
+    const agent = await requireAgentSecret(request, reply);
+    if (!agent) return;
+    const config = await getRuntimeAiConfig();
+    return reply.send({ config });
+  });
+
+  app.post("/api/v1/connector/oauth/tokens", async (request, reply) => {
+    const agent = await requireAgentSecret(request, reply);
+    if (!agent) return;
+
+    const schema = z.object({
+      accessToken: z.string().min(4).max(4000),
+      refreshToken: z.string().max(4000).nullable().optional(),
+      expiresAt: z.string().datetime().nullable().optional(),
+    });
+    const parsed = schema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Invalid token payload" });
+    }
+
+    await saveOAuthTokens({
+      accessToken: parsed.data.accessToken,
+      refreshToken: parsed.data.refreshToken,
+      expiresAt: parsed.data.expiresAt ? new Date(parsed.data.expiresAt) : null,
+    });
+    return reply.send({ ok: true });
+  });
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/speech",
+    async (request, reply) => {
+      const auth = await requireConnector(request, reply);
+      if (!auth) return;
+      if (auth.sessionId !== request.params.sessionId) {
+        return reply.code(403).send({ error: "Session mismatch" });
+      }
+
+      const parsed = connectorSpeechSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [session] = await db
+        .select()
+        .from(aiAgentSessions)
+        .where(eq(aiAgentSessions.id, auth.sessionId))
+        .limit(1);
+      if (!session) return reply.code(404).send({ error: "Session not found" });
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, session.callSessionId))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Meeting not found" });
+
+      let chatMessageId: string | null = null;
+      if (parsed.data.alsoPostToChat && auth.capabilities.includes("chat_write")) {
+        const [inserted] = await db
+          .insert(messages)
+          .values({
+            conversationId: meeting.conversationId,
+            senderId: null,
+            senderName: auth.agentName,
+            senderRole: "ai_agent",
+            type: "text",
+            content: parsed.data.chatText ?? parsed.data.text,
+          })
+          .returning();
+
+        if (inserted) {
+          chatMessageId = inserted.id;
+          const dto: ChatMessageDTO = {
+            id: inserted.id,
+            conversationId: inserted.conversationId,
+            senderId: inserted.senderId,
+            senderName: inserted.senderName,
+            senderRole: inserted.senderRole,
+            type: inserted.type,
+            content: inserted.content,
+            replyToId: inserted.replyToId,
+            pinnedAt: inserted.pinnedAt?.toISOString() ?? null,
+            createdAt: inserted.createdAt.toISOString(),
+          };
+          getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("message:new", dto);
+        }
+      }
+
+      const speechEvent: AgentSpeechEventDTO = {
+        meetingId: meeting.id,
+        sessionId: session.id,
+        speechId: parsed.data.speechId || `sp_${randomBytes(6).toString("hex")}`,
+        agentName: auth.agentName,
+        text: parsed.data.text,
+        chatMessageId,
+        priority: parsed.data.priority,
+        ttsEngine: parsed.data.ttsEngine,
+        audioBase64: parsed.data.audioBase64 ?? null,
+        audioMimeType: parsed.data.audioMimeType ?? null,
+        replyToSpeaker: parsed.data.replyToSpeaker ?? null,
+        createdAt: new Date().toISOString(),
+      };
+
+      getSocketServer()
+        ?.to(`conversation:${meeting.conversationId}`)
+        .emit("meeting:agent_speech", speechEvent);
+
+      return reply.code(201).send({ ok: true, speech: speechEvent });
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/heartbeat",
+    async (request, reply) => {
+      const auth = await requireConnector(request, reply);
+      if (!auth) return;
+      if (auth.sessionId !== request.params.sessionId) {
+        return reply.code(403).send({ error: "Session mismatch" });
+      }
+
+      const parsed = connectorHeartbeatSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [session] = await db
+        .select()
+        .from(aiAgentSessions)
+        .where(eq(aiAgentSessions.id, auth.sessionId))
+        .limit(1);
+      if (!session) return reply.code(404).send({ error: "Session not found" });
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, session.callSessionId))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Meeting not found" });
+
+      const hbEvent: AgentHeartbeatEventDTO = {
+        meetingId: meeting.id,
+        sessionId: session.id,
+        agentName: auth.agentName,
+        tickNumber: parsed.data.tickNumber,
+        summary: parsed.data.summary,
+        decision: parsed.data.decision,
+        confidence: parsed.data.confidence,
+        reason: parsed.data.reason,
+        activeSpeakers: parsed.data.activeSpeakers,
+        utteranceCount: parsed.data.utteranceCount,
+        toolCallsCount: parsed.data.toolCallsCount,
+        timestamp: new Date().toISOString(),
+      };
+
+      setLatestMeetingHeartbeat(hbEvent);
+      getSocketServer()
+        ?.to(`conversation:${meeting.conversationId}`)
+        .emit("meeting:agent_heartbeat", hbEvent);
+
+      return reply.send({ ok: true, heartbeat: hbEvent });
+    },
+  );
+
+  app.post<{ Params: { sessionId: string } }>(
+    "/api/v1/connector/sessions/:sessionId/tool-log",
+    async (request, reply) => {
+      const auth = await requireConnector(request, reply, { allowRecentDisconnectMs: 120_000 });
+      if (!auth) return;
+      if (auth.sessionId !== request.params.sessionId) {
+        return reply.code(403).send({ error: "Session mismatch" });
+      }
+
+      const parsed = agentToolExecutionSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [session] = await db
+        .select()
+        .from(aiAgentSessions)
+        .where(eq(aiAgentSessions.id, auth.sessionId))
+        .limit(1);
+      if (!session) return reply.code(404).send({ error: "Session not found" });
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, session.callSessionId))
+        .limit(1);
+
+      const [inserted] = await db
+        .insert(aiAgentToolLogs)
+        .values({
+          callSessionId: session.callSessionId,
+          agentSessionId: session.id,
+          agentId: auth.agentId,
+          toolName: parsed.data.toolName,
+          provider: parsed.data.provider,
+          status: parsed.data.status,
+          summary: parsed.data.summary,
+          url: parsed.data.url ?? null,
+          inputJson: parsed.data.input ?? {},
+          outputJson: parsed.data.output ?? {},
+        })
+        .returning();
+
+      const dto: AgentToolExecutionDTO = {
+        id: inserted!.id,
+        meetingId: inserted!.callSessionId,
+        sessionId: inserted!.agentSessionId,
+        toolName: inserted!.toolName,
+        provider: inserted!.provider,
+        status: inserted!.status,
+        summary: inserted!.summary,
+        url: inserted!.url,
+        createdAt: inserted!.createdAt.toISOString(),
+      };
+
+      if (meeting) {
+        getSocketServer()
+          ?.to(`conversation:${meeting.conversationId}`)
+          .emit("meeting:agent_tool_log", dto);
+      }
+
+      void recordAuditLog({
+        actorName: auth.agentName,
+        actorRole: "ai_agent",
+        action: `ai_agent.tool.${parsed.data.provider}`,
+        targetType: "meeting",
+        targetId: session.callSessionId,
+        summary: `${auth.agentName}: ${parsed.data.summary}`,
+        metadata: {
+          toolName: parsed.data.toolName,
+          provider: parsed.data.provider,
+          status: parsed.data.status,
+          url: parsed.data.url ?? null,
+        },
+      });
+
+      return reply.code(201).send({ log: dto });
+    },
+  );
+
+  // Получить транскрипт встречи (для реконнекта агента или постобработки)
+  app.get<{ Params: { meetingId: string } }>(
+    "/api/v1/connector/meetings/:meetingId/transcript",
+    async (request, reply) => {
+      const hasAgentSecret = Boolean(request.headers["x-lsm-agent-secret"]);
+      if (hasAgentSecret) {
+        const agent = await requireAgentSecret(request, reply);
+        if (!agent) return;
+      } else {
+        const auth = await requireConnector(request, reply, { allowRecentDisconnectMs: 600_000 });
+        if (!auth) return;
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.meetingId))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Meeting not found" });
+
+      const rows = await db
+        .select()
+        .from(meetingTranscriptSegments)
+        .where(eq(meetingTranscriptSegments.callSessionId, meeting.id))
+        .orderBy(asc(meetingTranscriptSegments.createdAt))
+        .limit(2000);
+
+      const segments: TranscriptUtteranceDTO[] = rows.map((r) => ({
+        id: r.id,
+        meetingId: r.callSessionId,
+        conversationId: meeting.conversationId,
+        speakerId: r.speakerUserId,
+        speakerIdentity: r.speakerIdentity,
+        speakerName: r.speakerName,
+        text: r.text,
+        isFinal: r.isFinal,
+        source: r.source,
+        language: r.language,
+        confidence: r.confidence !== null ? r.confidence / 10000 : null,
+        wakeWordDetected: r.wakeWordDetected,
+        wakeCommand: r.wakeCommand,
+        startedAt: r.startedAt.toISOString(),
+        endedAt: r.endedAt.toISOString(),
+        createdAt: r.createdAt.toISOString(),
+      }));
+
+      return reply.send({
+        meeting: {
+          id: meeting.id,
+          title: meeting.title,
+          description: meeting.description,
+          conversationId: meeting.conversationId,
+          status: meeting.status,
+          createdAt: meeting.createdAt.toISOString(),
+        },
+        segments,
+      });
+    },
+  );
+
+  // Постобработка: публикация итогового ai_summary после recording.ready / call.ended (работает и после закрытия сессии!)
+  app.post<{ Params: { meetingId: string } }>(
+    "/api/v1/connector/meetings/:meetingId/summary",
+    async (request, reply) => {
+      const agent = await requireAgentSecret(request, reply);
+      if (!agent) return;
+
+      const bodySchema = z.object({
+        content: z.string().trim().min(1).max(16000),
+        transcriptText: z.string().max(100_000).optional(),
+        source: z.enum(["recording_postprocess", "transcript_summary"]).default("recording_postprocess"),
+      });
+      const parsed = bodySchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Invalid summary payload" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.meetingId))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Meeting not found" });
+
+      // Если пришёл серверный транскрипт из записи — сохраняем его как сегмент для полноты истории
+      if (parsed.data.transcriptText && parsed.data.transcriptText.trim().length > 0) {
+        await db.insert(meetingTranscriptSegments).values({
+          callSessionId: meeting.id,
+          speakerUserId: null,
+          speakerIdentity: "server:whisper",
+          speakerName: "Транскрипт записи (локальный STT)",
+          text: parsed.data.transcriptText.trim().slice(0, 12000),
+          source: "server_whisper",
+          language: "ru",
+          isFinal: true,
+          wakeWordDetected: false,
+        });
+      }
+
+      const [inserted] = await db
+        .insert(messages)
+        .values({
+          conversationId: meeting.conversationId,
+          senderId: null,
+          senderName: agent.displayName,
+          senderRole: "ai_agent",
+          type: "ai_summary",
+          content: parsed.data.content,
+        })
+        .returning();
+
+      const dto: ChatMessageDTO = {
+        id: inserted!.id,
+        conversationId: inserted!.conversationId,
+        senderId: inserted!.senderId,
+        senderName: inserted!.senderName,
+        senderRole: inserted!.senderRole,
+        type: inserted!.type,
+        content: inserted!.content,
+        replyToId: inserted!.replyToId,
+        pinnedAt: inserted!.pinnedAt?.toISOString() ?? null,
+        createdAt: inserted!.createdAt.toISOString(),
+      };
+
+      await emitAiSummaryRespectingPolicy(meeting.conversationId, dto);
+      return reply.code(201).send({ message: dto });
+    },
+  );
+
+  // Comms Tool: Поиск сотрудников (для создания встреч и назначения задач)
+  app.get<{ Querystring: { q?: string } }>(
+    "/api/v1/connector/comms/users",
+    async (request, reply) => {
+      const auth = await requireConnector(request, reply);
+      if (!auth) return;
+
+      const q = (request.query.q ?? "").trim().toLowerCase();
+      const rows = await db
+        .select({
+          id: users.id,
+          displayName: users.displayName,
+          email: users.email,
+          role: users.role,
+          tags: users.tags,
+        })
+        .from(users)
+        .where(and(ne(users.role, "guest"), eq(users.isBlocked, false)))
+        .limit(200);
+
+      const filtered = q
+        ? rows.filter(
+            (u) =>
+              u.displayName.toLowerCase().includes(q) ||
+              (u.email ?? "").toLowerCase().includes(q) ||
+              u.tags.some((t) => t.toLowerCase().includes(q)),
+          )
+        : rows;
+
+      return reply.send({ users: filtered.slice(0, 50) });
+    },
+  );
+
+  // Comms Tool: Список ближайших встреч (для проверки расписания)
+  app.get("/api/v1/connector/comms/meetings", async (request, reply) => {
+    const auth = await requireConnector(request, reply);
+    if (!auth) return;
+
+    const nowMinus1h = new Date(Date.now() - 60 * 60 * 1000);
+    const rows = await db
+      .select({
+        id: callSessions.id,
+        title: callSessions.title,
+        inviteSlug: callSessions.inviteSlug,
+        status: callSessions.status,
+        scheduledAt: callSessions.scheduledAt,
+        durationMinutes: callSessions.durationMinutes,
+      })
+      .from(callSessions)
+      .where(and(eq(callSessions.kind, "meeting"), gte(callSessions.createdAt, nowMinus1h)))
+      .orderBy(desc(callSessions.createdAt))
+      .limit(30);
+
+    return reply.send({
+      meetings: rows.map((m) => ({
+        ...m,
+        scheduledAt: m.scheduledAt?.toISOString() ?? null,
+        url: `${env.WEB_URL.replace(/\/+$/, "")}/m/${m.inviteSlug}`,
+      })),
+    });
+  });
+
+  // Comms Tool: Создание новой встречи в LSM.Comms от имени Плюшкина
+  app.post("/api/v1/connector/comms/meetings", async (request, reply) => {
+    const auth = await requireConnector(request, reply);
+    if (!auth) return;
+
+    const parsed = connectorCreateMeetingSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "Invalid meeting payload", details: parsed.error.flatten() });
+    }
+
+    const [agentSession] = await db
+      .select()
+      .from(aiAgentSessions)
+      .where(eq(aiAgentSessions.id, auth.sessionId))
+      .limit(1);
+    if (!agentSession) return reply.code(404).send({ error: "Session not found" });
+
+    const [sourceMeeting] = await db
+      .select()
+      .from(callSessions)
+      .where(eq(callSessions.id, agentSession.callSessionId))
+      .limit(1);
+
+    const organizerId = sourceMeeting?.createdById ?? null;
+    const inviteSlug = randomBytes(6).toString("base64url");
+    const livekitRoomName = `lsm-meet-${randomBytes(5).toString("hex")}`;
+
+    const [conv] = await db
+      .insert(conversations)
+      .values({
+        type: "meeting",
+        title: parsed.data.title,
+        isExternalAllowed: true,
+        createdById: organizerId,
+      })
+      .returning();
+
+    const [created] = await db
+      .insert(callSessions)
+      .values({
+        conversationId: conv!.id,
+        kind: "meeting",
+        title: parsed.data.title,
+        description:
+          parsed.data.description ||
+          `Встреча создана ИИ-агентом «${auth.agentName}» по итогам обсуждения.`,
+        inviteSlug,
+        livekitRoomName,
+        status: "active",
+        scheduledAt: new Date(parsed.data.scheduledAt),
+        durationMinutes: parsed.data.durationMinutes,
+        timezone: sourceMeeting?.timezone || "UTC",
+        createdById: organizerId,
+      })
+      .returning();
+
+    const participantSet = new Set<string>(parsed.data.participantIds);
+    if (organizerId) participantSet.add(organizerId);
+
+    // Также добавим участников текущей встречи, если список пуст
+    if (participantSet.size <= 1 && sourceMeeting) {
+      const currentParts = await db
+        .select({ userId: meetingParticipants.userId })
+        .from(meetingParticipants)
+        .where(eq(meetingParticipants.callSessionId, sourceMeeting.id));
+      for (const p of currentParts) participantSet.add(p.userId);
+    }
+
+    const io = getSocketServer();
+    for (const uid of participantSet) {
+      const isOrg = uid === organizerId;
+      await db
+        .insert(meetingParticipants)
+        .values({
+          callSessionId: created!.id,
+          userId: uid,
+          role: isOrg ? "organizer" : "participant",
+          rsvpStatus: isOrg ? "accepted" : "pending",
+        })
+        .onConflictDoNothing();
+      await db
+        .insert(conversationMembers)
+        .values({
+          conversationId: conv!.id,
+          userId: uid,
+          role: isOrg ? "owner" : "member",
+        })
+        .onConflictDoNothing();
+      io?.to(`user:${uid}`).emit("meeting:updated", { meetingId: created!.id });
+    }
+
+    const meetingUrl = `${env.WEB_URL.replace(/\/+$/, "")}/m/${created!.inviteSlug}`;
+
+    return reply.code(201).send({
+      meeting: {
+        id: created!.id,
+        title: created!.title,
+        inviteSlug: created!.inviteSlug,
+        scheduledAt: created!.scheduledAt?.toISOString() ?? null,
+        durationMinutes: created!.durationMinutes,
+        participantCount: participantSet.size,
+        url: meetingUrl,
+      },
+    });
+  });
 
   // Временное скачивание готовой записи внешним ИИ-агентом по подписанной ссылке из recording.ready
   app.get<{ Params: { id: string }; Querystring: { token?: string } }>(

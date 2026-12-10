@@ -28,6 +28,7 @@ import {
   Room,
   RoomEvent,
   Track,
+  type LocalAudioTrack,
   type LocalVideoTrack,
   type Participant,
   type RemoteParticipant,
@@ -75,13 +76,22 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AgentHeartbeatEventDTO,
+  AgentMode,
+  AgentSessionStatus,
+  AgentToolExecutionDTO,
   CallInviteDTO,
+  ClientSttMode,
   JoinMeetingResponse,
   LobbyRequestDTO,
   RecordingMode,
+  TranscriptUtteranceDTO,
   UserRole,
 } from "@lsm/shared";
 import { api, ApiError, type RegisteredAgentDTO } from "../api";
+import { AgentAudioPlayer } from "../lib/agentAudioPlayer";
+import { ClientLocalSttController } from "../lib/clientStt";
+import { PlushkinDrawer } from "./PlushkinDrawer";
 import {
   MOBILE_CONNECT_OPTIONS,
   attachSocketLifecycleRecovery,
@@ -100,11 +110,14 @@ import {
 import {
   DEFAULT_BACKGROUND_EFFECT,
   DEFAULT_MEDIA_CONFIG,
+  DEFAULT_NOISE_SUPPRESSION,
+  sanitizeNoiseSuppressionConfig,
   saveMediaConfig,
   useAudioLevel,
   useBackgroundEffectManager,
   type PreJoinMediaConfig,
 } from "../lib/mediaStudio";
+import { NoiseSuppressionManager } from "../lib/noiseSuppression";
 import { useScreenWakeLock, type ScreenWakeLockState } from "../lib/screenWakeLock";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
 import { computeVideoGridLayout } from "../lib/videoGridLayout";
@@ -154,7 +167,16 @@ interface MeetingRoomProps {
 
 type PushToastFn = (toast: Omit<CallToastItem, "id">, durationMs?: number) => void;
 type OpenPopover = null | "reactions" | "mic" | "camera" | "layout" | "more";
-type RightPanel = null | "chat" | "participants";
+type RightPanel = null | "chat" | "participants" | "plushkin";
+
+type ActiveAgentState = {
+  sessionId: string;
+  agentId: string;
+  displayName: string;
+  mode: AgentMode;
+  status: AgentSessionStatus;
+  detail?: string | null;
+} | null;
 
 function formatMediaError(kind: "mic" | "camera" | "screen", err: unknown): string {
   const name = err instanceof Error ? err.name : "";
@@ -408,10 +430,32 @@ interface MeetingWorkspaceProps {
   onStartRecording: (mode: RecordingMode) => void;
   onStopRecording: () => void;
   onRecordingStateChange: (active: boolean, mode?: RecordingMode | null) => void;
-  activeAgent: JoinMeetingResponse["meeting"]["activeAgentSession"];
+  activeAgent: ActiveAgentState;
+  agents: RegisteredAgentDTO[];
   agentBusy: boolean;
   onToggleAiAgent: () => void;
-  onActiveAgentChange: (next: JoinMeetingResponse["meeting"]["activeAgentSession"]) => void;
+  onInviteAgentWithMode: (mode: AgentMode, agentId?: string) => void;
+  onSwitchAgentMode: (mode: AgentMode) => void;
+  onDisconnectAgent: () => void;
+  onStopAgentSpeech: () => void;
+  onActiveAgentChange: (next: ActiveAgentState) => void;
+  agentVoiceMuted: boolean;
+  onToggleAgentVoiceMuted: () => void;
+  isAgentPlayingAudio: boolean;
+  sttMode: ClientSttMode;
+  onChangeSttMode: (mode: ClientSttMode) => void;
+  sttStatus: {
+    state: "idle" | "loading_model" | "listening" | "error";
+    engine: "whisper_local" | "web_speech" | "off";
+    detail?: string;
+    progress?: number;
+  };
+  interimCaption: string;
+  interimWakeDetected: boolean;
+  transcriptSegments: TranscriptUtteranceDTO[];
+  latestHeartbeat: AgentHeartbeatEventDTO | null;
+  toolLogs: AgentToolExecutionDTO[];
+  onSendManualUtterance: (text: string, forceDirect: boolean) => Promise<void>;
   lobbyEnabled: boolean;
   lobbyBusy: boolean;
   lobbyRequests: LobbyRequestDTO[];
@@ -464,9 +508,26 @@ function MeetingWorkspace({
   onStopRecording,
   onRecordingStateChange,
   activeAgent,
+  agents,
   agentBusy,
   onToggleAiAgent,
+  onInviteAgentWithMode,
+  onSwitchAgentMode,
+  onDisconnectAgent,
+  onStopAgentSpeech,
   onActiveAgentChange,
+  agentVoiceMuted,
+  onToggleAgentVoiceMuted,
+  isAgentPlayingAudio,
+  sttMode,
+  onChangeSttMode,
+  sttStatus,
+  interimCaption,
+  interimWakeDetected,
+  transcriptSegments,
+  latestHeartbeat,
+  toolLogs,
+  onSendManualUtterance,
   lobbyEnabled,
   lobbyBusy,
   lobbyRequests,
@@ -657,6 +718,9 @@ function MeetingWorkspace({
   const [raisedHands, setRaisedHands] = useState<Set<string>>(() => new Set());
   const [effectBusy, setEffectBusy] = useState(false);
   const [effectWarning, setEffectWarning] = useState<string | null>(null);
+  const [noiseBusy, setNoiseBusy] = useState(false);
+  const [noiseWarning, setNoiseWarning] = useState<string | null>(null);
+  const [processedMicTrack, setProcessedMicTrack] = useState<MediaStreamTrack | null>(null);
 
   // Floating reactions, tile corner pop badges, and 5+ clown mask easter egg
   const [floatingReactions, setFloatingReactions] = useState<FloatingReactionItem[]>([]);
@@ -673,7 +737,12 @@ function MeetingWorkspace({
   const micBusyRef = useRef(false);
   const camBusyRef = useRef(false);
   const effectSeqRef = useRef(0);
+  const noiseSeqRef = useRef(0);
   const bgManager = useBackgroundEffectManager();
+  const noiseManagerRef = useRef<NoiseSuppressionManager | null>(null);
+  if (!noiseManagerRef.current) {
+    noiseManagerRef.current = new NoiseSuppressionManager();
+  }
 
   const participantsRef = useRef(participants);
   const clownVotesRef = useRef<Map<string, number>>(new Map());
@@ -725,7 +794,7 @@ function MeetingWorkspace({
     };
   }, []);
 
-  const micStreamTrack = microphoneTrack?.track?.mediaStreamTrack ?? null;
+  const micStreamTrack = processedMicTrack ?? microphoneTrack?.track?.mediaStreamTrack ?? null;
   const micLevel = useAudioLevel(micStreamTrack, isMicrophoneEnabled);
 
   const clearStaleDevicePreference = useCallback(
@@ -793,6 +862,7 @@ function MeetingWorkspace({
             try {
               const res = await enableMicrophoneResilient(room, {
                 deviceId: cfg.audioInputDeviceId || undefined,
+                noiseSuppression: cfg.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION,
                 forceRecreate:
                   reason !== "initial" &&
                   (micRecoveryNeededRef.current ||
@@ -1055,6 +1125,57 @@ function MeetingWorkspace({
     };
   }, [bgManager]);
 
+  // Реактивное применение шумоподавления к локальному аудиотреку
+  const localMicAudioTrack =
+    isMicrophoneEnabled && microphoneTrack?.track
+      ? (microphoneTrack.track as LocalAudioTrack)
+      : undefined;
+
+  const activeNoiseConfig = mediaConfig.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION;
+
+  useEffect(() => {
+    const manager = noiseManagerRef.current;
+    if (!manager) return;
+    if (!localMicAudioTrack || !isMicrophoneEnabled) {
+      setNoiseBusy(false);
+      setProcessedMicTrack(null);
+      void manager.dispose();
+      return;
+    }
+
+    const seq = ++noiseSeqRef.current;
+    let cancelled = false;
+
+    const applyNoise = async () => {
+      if (activeNoiseConfig.mode === "enhanced") {
+        setNoiseBusy(true);
+      }
+      const res = await manager.apply(localMicAudioTrack, activeNoiseConfig);
+      if (cancelled || seq !== noiseSeqRef.current) return;
+      setNoiseWarning(res.warning);
+      setProcessedMicTrack(
+        localMicAudioTrack.getProcessor()?.processedTrack ?? localMicAudioTrack.mediaStreamTrack,
+      );
+      setNoiseBusy(false);
+    };
+
+    void applyNoise();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    localMicAudioTrack,
+    isMicrophoneEnabled,
+    activeNoiseConfig.mode,
+    activeNoiseConfig.strength,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      void noiseManagerRef.current?.dispose();
+    };
+  }, []);
+
   const processReaction = useCallback(
     (params: { id: string; emoji: string; senderIdentity: string; senderName: string }) => {
       const { id, emoji, senderIdentity, senderName } = params;
@@ -1300,6 +1421,7 @@ function MeetingWorkspace({
               try {
                 await enableMicrophoneResilient(room, {
                   deviceId: next.audioInputDeviceId || undefined,
+                  noiseSuppression: next.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION,
                   forceRecreate: true,
                 });
                 return;
@@ -1351,6 +1473,8 @@ function MeetingWorkspace({
       if (nextEnabled) {
         const res = await enableMicrophoneResilient(room, {
           deviceId: mediaConfigRef.current.audioInputDeviceId || undefined,
+          noiseSuppression:
+            mediaConfigRef.current.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION,
           forceRecreate: Boolean(currentPub && !isLocalAudioTrackHealthy(currentPub)),
         });
         micRecoveryNeededRef.current = false;
@@ -1393,6 +1517,8 @@ function MeetingWorkspace({
     try {
       const res = await enableMicrophoneResilient(room, {
         deviceId: mediaConfigRef.current.audioInputDeviceId || undefined,
+        noiseSuppression:
+          mediaConfigRef.current.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION,
         forceRecreate: true,
       });
       micRecoveryNeededRef.current = false;
@@ -1946,6 +2072,38 @@ function MeetingWorkspace({
             <MessageCircle className="h-[18px] w-[18px]" />
           </button>
 
+          {/* ИИ-агент Плюшкин */}
+          <button
+            type="button"
+            data-testid="toggle-plushkin-btn"
+            onClick={() => setRightPanel((prev) => (prev === "plushkin" ? null : "plushkin"))}
+            title={
+              activeAgent
+                ? `Плюшкин (${activeAgent.mode === "active_voice" ? "Активный" : "Постобработка"})`
+                : "ИИ-агент Плюшкин"
+            }
+            aria-label="ИИ-агент Плюшкин"
+            className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition cursor-pointer ${
+              rightPanel === "plushkin"
+                ? "bg-violet-500/30 text-violet-100 ring-1 ring-violet-400/40"
+                : activeAgent
+                  ? "bg-violet-500/18 text-violet-200 hover:bg-violet-500/28"
+                  : "text-zinc-200 hover:bg-white/[0.08]"
+            }`}
+          >
+            <Bot className="h-[18px] w-[18px]" />
+            <span className="hidden md:inline">Плюшкин</span>
+            {activeAgent && (
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  activeAgent.status === "speaking" || activeAgent.status === "thinking"
+                    ? "bg-fuchsia-400 animate-ping"
+                    : "bg-emerald-400"
+                }`}
+              />
+            )}
+          </button>
+
           <span className="mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
 
           {/* Запись */}
@@ -2433,6 +2591,34 @@ function MeetingWorkspace({
           </aside>
         )}
 
+        {/* Правая панель: ИИ-агент Плюшкин */}
+        {rightPanel === "plushkin" && (
+          <PlushkinDrawer
+            open={true}
+            onClose={() => setRightPanel(null)}
+            isHost={isHost}
+            agents={agents}
+            activeAgent={activeAgent}
+            agentBusy={agentBusy}
+            onInviteAgent={onInviteAgentWithMode}
+            onSwitchMode={onSwitchAgentMode}
+            onDisconnectAgent={onDisconnectAgent}
+            onStopSpeech={onStopAgentSpeech}
+            agentVoiceMuted={agentVoiceMuted}
+            onToggleAgentVoiceMuted={onToggleAgentVoiceMuted}
+            isAgentPlayingAudio={isAgentPlayingAudio}
+            sttMode={sttMode}
+            onChangeSttMode={onChangeSttMode}
+            sttStatus={sttStatus}
+            interimCaption={interimCaption}
+            interimWakeDetected={interimWakeDetected}
+            segments={transcriptSegments}
+            latestHeartbeat={latestHeartbeat}
+            toolLogs={toolLogs}
+            onSendManualUtterance={onSendManualUtterance}
+          />
+        )}
+
         {/* Правая панель: Участники */}
         {rightPanel === "participants" && (
           <aside
@@ -2644,6 +2830,8 @@ function MeetingWorkspace({
               onChangeConfig={handleModalConfigChange}
               micEnabled={isMicrophoneEnabled}
               micLevel={micLevel}
+              noiseBusy={noiseBusy}
+              noiseWarning={noiseWarning}
               micBusy={micBusy}
               onRestartMic={() => void handleRestartMic()}
               onOpenFullSettings={() => setMediaModalOpen(true)}
@@ -3057,6 +3245,8 @@ function MeetingWorkspace({
         micEnabled={isMicrophoneEnabled}
         effectWarning={effectWarning}
         effectBusy={effectBusy}
+        noiseWarning={noiseWarning}
+        noiseBusy={noiseBusy}
         showLobbyControl={isHost && !directCallId}
         lobbyEnabled={lobbyEnabled}
         lobbyBusy={lobbyBusy}
@@ -3099,7 +3289,14 @@ export function MeetingRoom({
   // Стабильный экземпляр LiveKit Room с мобильными настройками (disconnectOnPageLeave: false,
   // устойчивый ReconnectPolicy, speech audio preset). Управляется напрямую через RoomContext.Provider,
   // чтобы избежать паразитных room.connect() на ререндерах и авто-отключения микрофона на SignalConnected.
-  const [room] = useState<Room>(() => new Room(createMobileRoomOptions()));
+  const [room] = useState<Room>(
+    () =>
+      new Room(
+        createMobileRoomOptions(
+          sanitizeNoiseSuppressionConfig(initialMediaConfig?.noiseSuppression),
+        ),
+      ),
+  );
 
   // Удержание экрана активным на мобильных устройствах (Screen Wake Lock API + fallback для iOS PWA)
   const wakeLock = useScreenWakeLock(true);
@@ -3113,9 +3310,34 @@ export function MeetingRoom({
   );
   const [recordingBusy, setRecordingBusy] = useState(false);
   const [agents, setAgents] = useState<RegisteredAgentDTO[]>([]);
-  const [activeAgent, setActiveAgent] = useState(session.meeting.activeAgentSession);
+  const [activeAgent, setActiveAgent] = useState<ActiveAgentState>(session.meeting.activeAgentSession);
   const [agentBusy, setAgentBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Phase 4: Plushkin client-localized STT, local TTS audio player, transcript, heartbeat & tools
+  const [agentVoiceMuted, setAgentVoiceMuted] = useState(false);
+  const [isAgentPlayingAudio, setIsAgentPlayingAudio] = useState(false);
+  const [sttMode, setSttMode] = useState<ClientSttMode>("auto");
+  const [sttStatus, setSttStatus] = useState<{
+    state: "idle" | "loading_model" | "listening" | "error";
+    engine: "whisper_local" | "web_speech" | "off";
+    detail?: string;
+    progress?: number;
+  }>({ state: "idle", engine: "off" });
+  const [interimCaption, setInterimCaption] = useState("");
+  const [interimWakeDetected, setInterimWakeDetected] = useState(false);
+  const [transcriptSegments, setTranscriptSegments] = useState<TranscriptUtteranceDTO[]>([]);
+  const [latestHeartbeat, setLatestHeartbeat] = useState<AgentHeartbeatEventDTO | null>(null);
+  const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
+  const [clientAiSettings, setClientAiSettings] = useState<{
+    wakeWords: string[];
+    clientWhisperModel: string;
+  }>({ wakeWords: [], clientWhisperModel: "onnx-community/whisper-tiny" });
+
+  const audioPlayerRef = useRef<AgentAudioPlayer | null>(null);
+  const sttControllerRef = useRef<ClientLocalSttController | null>(null);
+  const activeAgentRef = useRef<ActiveAgentState>(activeAgent);
+  activeAgentRef.current = activeAgent;
 
   const [lobbyEnabled, setLobbyEnabled] = useState(session.meeting.lobbyEnabled);
   const [lobbyBusy, setLobbyBusy] = useState(false);
@@ -3176,10 +3398,12 @@ export function MeetingRoom({
       ? {
           ...initialMediaConfig,
           backgroundEffect: { ...initialMediaConfig.backgroundEffect },
+          noiseSuppression: sanitizeNoiseSuppressionConfig(initialMediaConfig.noiseSuppression),
         }
       : {
           ...DEFAULT_MEDIA_CONFIG,
           backgroundEffect: { ...DEFAULT_BACKGROUND_EFFECT },
+          noiseSuppression: { ...DEFAULT_NOISE_SUPPRESSION },
         },
   );
 
@@ -3802,45 +4026,303 @@ export function MeetingRoom({
     }
   }, [pushToast, recordingBusy, session.meeting.id, userToken]);
 
-  const toggleAiAgent = useCallback(async () => {
-    if (!userToken || agentBusy) return;
-    setAgentBusy(true);
-    setActionError(null);
-    try {
-      if (activeAgent) {
-        await api.disconnectAgent(userToken, session.meeting.id, activeAgent.sessionId);
+  // Phase 4: инициализация AudioPlayer, загрузка настроек STT и транскрипта, Socket.IO события Плюшкина
+  useEffect(() => {
+    const player = new AgentAudioPlayer((playing) => {
+      setIsAgentPlayingAudio(playing);
+    });
+    audioPlayerRef.current = player;
+
+    api
+      .getAiClientSettings()
+      .then((s) => {
+        setClientAiSettings({
+          wakeWords: s.wakeWords,
+          clientWhisperModel: s.clientWhisperModel,
+        });
+        setSttMode(s.clientSttDefault);
+      })
+      .catch(() => {});
+
+    api
+      .getMeetingTranscript(session.chatToken, session.meeting.id)
+      .then((res) => {
+        setTranscriptSegments(res.segments);
+        if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
+        setToolLogs(res.toolLogs);
+      })
+      .catch(() => {});
+
+    const socket = createResilientSocket({ token: session.chatToken });
+    socket.on("connect", () => {
+      socket.emit("conversation:join", session.meeting.conversationId);
+    });
+
+    socket.on("meeting:agent_status", (ev) => {
+      if (ev.meetingId !== session.meeting.id) return;
+      if (ev.status === "disconnected" || ev.status === "error") {
         setActiveAgent(null);
-        pushToast({ message: "ИИ-агент отключен", tone: "info", icon: "ai" });
+        player.stop();
       } else {
-        const defaultAgent = agents[0];
-        if (!defaultAgent) {
-          throw new Error("Нет зарегистрированных ИИ-агентов (запустите mock-ai-agent)");
+        setActiveAgent({
+          sessionId: ev.sessionId,
+          agentId: ev.agentId,
+          displayName: ev.displayName,
+          mode: ev.mode,
+          status: ev.status,
+          detail: ev.detail ?? null,
+        });
+      }
+    });
+
+    socket.on("meeting:transcript_segment", (seg) => {
+      if (seg.meetingId !== session.meeting.id) return;
+      setTranscriptSegments((prev) => {
+        if (prev.some((p) => p.id === seg.id)) return prev;
+        return [...prev.slice(-199), seg];
+      });
+    });
+
+    socket.on("meeting:agent_speech", (speech) => {
+      if (speech.meetingId !== session.meeting.id) return;
+      player.play(speech);
+      pushToast({
+        message: `${speech.agentName}: ${speech.text.slice(0, 90)}${speech.text.length > 90 ? "…" : ""}`,
+        tone: "info",
+        icon: "ai",
+      });
+    });
+
+    socket.on("meeting:agent_speech_cancel", (ev) => {
+      if (ev.meetingId !== session.meeting.id) return;
+      player.stop();
+    });
+
+    socket.on("meeting:agent_heartbeat", (hb) => {
+      if (hb.meetingId !== session.meeting.id) return;
+      setLatestHeartbeat(hb);
+    });
+
+    socket.on("meeting:agent_tool_log", (log) => {
+      if (log.meetingId !== session.meeting.id) return;
+      setToolLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)].slice(0, 50));
+      pushToast({
+        message: `Плюшкин (${log.provider.toUpperCase()}): ${log.summary.slice(0, 80)}`,
+        tone: log.status === "ok" ? "success" : "warning",
+        icon: "ai",
+      });
+    });
+
+    return () => {
+      player.stop();
+      audioPlayerRef.current = null;
+      socket.disconnect();
+    };
+  }, [pushToast, session.chatToken, session.meeting.conversationId, session.meeting.id]);
+
+  useEffect(() => {
+    audioPlayerRef.current?.setMuted(agentVoiceMuted);
+  }, [agentVoiceMuted]);
+
+  // Floor Control + Barge-in: сообщаем Плюшкину, когда люди говорят, и мгновенно уступаем слово
+  useEffect(() => {
+    let lastSentKey = "";
+    const handleActiveSpeakers = (speakers: Participant[]) => {
+      const humanIdentities = speakers
+        .map((p) => p.identity)
+        .filter((id) => !id.startsWith("agent:"));
+
+      const isPlaying = audioPlayerRef.current?.getIsPlaying() ?? false;
+      const bargeIn = isPlaying && humanIdentities.length > 0;
+
+      if (bargeIn) {
+        audioPlayerRef.current?.stop();
+      }
+
+      if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") {
+        return;
+      }
+
+      const key = `${humanIdentities.slice().sort().join(",")}|${bargeIn ? "1" : "0"}`;
+      if (key === lastSentKey && !bargeIn) return;
+      lastSentKey = key;
+
+      void api
+        .updateAgentFloor(session.chatToken, session.meeting.id, {
+          speakingIdentities: humanIdentities,
+          bargeIn,
+        })
+        .catch(() => {});
+    };
+
+    room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
+    return () => {
+      room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
+    };
+  }, [room, session.chatToken, session.meeting.id]);
+
+  // Клиентская локальная транскрибация микрофона текущего пользователя (разгрузка бэкенда)
+  useEffect(() => {
+    const shouldRun =
+      Boolean(activeAgent && activeAgent.mode === "active_voice") &&
+      sttMode !== "off" &&
+      !directCallId;
+
+    if (!shouldRun) {
+      sttControllerRef.current?.stop();
+      sttControllerRef.current = null;
+      return;
+    }
+
+    const controller = new ClientLocalSttController({
+      onInterim: (text, wakeDetected) => {
+        if (audioPlayerRef.current?.getIsPlaying()) return;
+        setInterimCaption(text);
+        setInterimWakeDetected(wakeDetected);
+      },
+      onFinal: (utterance) => {
+        // Не отправляем эхо собственного голоса Плюшкина из динамиков обратно в транскрипт
+        if (audioPlayerRef.current?.getIsPlaying()) return;
+        void api
+          .submitTranscriptUtterance(session.chatToken, session.meeting.id, {
+            text: utterance.text,
+            isFinal: true,
+            source: utterance.source,
+            language: "ru",
+            confidence: utterance.confidence,
+            startedAt: utterance.startedAt,
+            endedAt: utterance.endedAt,
+          })
+          .catch(() => {});
+      },
+      onStatusChange: (status) => {
+        setSttStatus(status);
+      },
+    });
+    controller.setWakeWords(clientAiSettings.wakeWords);
+    controller.setWhisperModel(clientAiSettings.clientWhisperModel);
+    sttControllerRef.current = controller;
+
+    const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+    const micTrack = micPub?.track?.mediaStreamTrack ?? null;
+    void controller.start(sttMode, micTrack);
+
+    return () => {
+      controller.stop();
+      if (sttControllerRef.current === controller) {
+        sttControllerRef.current = null;
+      }
+    };
+  }, [
+    activeAgent?.mode,
+    activeAgent?.sessionId,
+    clientAiSettings.clientWhisperModel,
+    clientAiSettings.wakeWords,
+    directCallId,
+    room,
+    session.chatToken,
+    session.meeting.id,
+    sttMode,
+  ]);
+
+  const inviteAgentWithMode = useCallback(
+    async (mode: AgentMode, explicitAgentId?: string) => {
+      if (!userToken || agentBusy) return;
+      setAgentBusy(true);
+      setActionError(null);
+      try {
+        const targetAgent =
+          (explicitAgentId ? agents.find((a) => a.id === explicitAgentId) : null) ??
+          agents.find((a) => a.slug === "plushkin") ??
+          agents[0];
+        if (!targetAgent) {
+          throw new Error("Нет зарегистрированных ИИ-агентов (запустите apps/ai-agent)");
         }
-        const res = await api.inviteAgent(
-          userToken,
-          session.meeting.id,
-          defaultAgent.id,
-          "passive_notetaker",
-        );
+        const res = await api.inviteAgent(userToken, session.meeting.id, targetAgent.id, mode);
         setActiveAgent({
           sessionId: res.session.id,
-          agentId: defaultAgent.id,
-          displayName: defaultAgent.displayName,
-          mode: "passive_notetaker",
+          agentId: targetAgent.id,
+          displayName: targetAgent.displayName,
+          mode,
           status: "requested",
         });
         pushToast({
-          message: `ИИ-агент «${defaultAgent.displayName}» приглашен`,
+          message: `«${targetAgent.displayName}» подключен (${mode === "active_voice" ? "Активный" : "Постобработка"})`,
           tone: "success",
           icon: "ai",
         });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Ошибка подключения ИИ-агента");
+      } finally {
+        setAgentBusy(false);
       }
+    },
+    [agentBusy, agents, pushToast, session.meeting.id, userToken],
+  );
+
+  const switchAgentMode = useCallback(
+    async (mode: AgentMode) => {
+      if (!userToken || agentBusy || !activeAgent || activeAgent.mode === mode) return;
+      setAgentBusy(true);
+      setActionError(null);
+      try {
+        await api.switchAgentMode(userToken, session.meeting.id, mode);
+        setActiveAgent((prev) => (prev ? { ...prev, mode } : prev));
+        pushToast({
+          message: `Режим Плюшкина: ${mode === "active_voice" ? "Активный" : "Постобработка"}`,
+          tone: "info",
+          icon: "ai",
+        });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Ошибка переключения режима агента");
+      } finally {
+        setAgentBusy(false);
+      }
+    },
+    [activeAgent, agentBusy, pushToast, session.meeting.id, userToken],
+  );
+
+  const disconnectAgent = useCallback(async () => {
+    if (!userToken || agentBusy || !activeAgent) return;
+    setAgentBusy(true);
+    setActionError(null);
+    try {
+      await api.disconnectAgent(userToken, session.meeting.id, activeAgent.sessionId);
+      setActiveAgent(null);
+      audioPlayerRef.current?.stop();
+      pushToast({ message: "ИИ-агент отключен", tone: "info", icon: "ai" });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Ошибка подключения ИИ-агента");
+      setActionError(err instanceof Error ? err.message : "Ошибка отключения ИИ-агента");
     } finally {
       setAgentBusy(false);
     }
-  }, [activeAgent, agentBusy, agents, pushToast, session.meeting.id, userToken]);
+  }, [activeAgent, agentBusy, pushToast, session.meeting.id, userToken]);
+
+  const stopAgentSpeech = useCallback(() => {
+    audioPlayerRef.current?.stop();
+    void api.stopAgentSpeech(session.chatToken, session.meeting.id).catch(() => {});
+  }, [session.chatToken, session.meeting.id]);
+
+  const sendManualUtterance = useCallback(
+    async (text: string, forceDirect: boolean) => {
+      await api.submitTranscriptUtterance(session.chatToken, session.meeting.id, {
+        text,
+        isFinal: true,
+        source: "manual",
+        language: "ru",
+        forceDirect,
+      });
+    },
+    [session.chatToken, session.meeting.id],
+  );
+
+  const toggleAiAgent = useCallback(async () => {
+    if (activeAgent) {
+      await disconnectAgent();
+    } else {
+      await inviteAgentWithMode("active_voice");
+    }
+  }, [activeAgent, disconnectAgent, inviteAgentWithMode]);
 
   return (
     <RoomContext.Provider value={room}>
@@ -3890,9 +4372,26 @@ export function MeetingRoom({
             setRecordingMode(active ? (mode ?? "audio_video") : null);
           }}
           activeAgent={activeAgent}
+          agents={agents}
           agentBusy={agentBusy}
           onToggleAiAgent={() => void toggleAiAgent()}
+          onInviteAgentWithMode={(mode, agentId) => void inviteAgentWithMode(mode, agentId)}
+          onSwitchAgentMode={(mode) => void switchAgentMode(mode)}
+          onDisconnectAgent={() => void disconnectAgent()}
+          onStopAgentSpeech={stopAgentSpeech}
           onActiveAgentChange={setActiveAgent}
+          agentVoiceMuted={agentVoiceMuted}
+          onToggleAgentVoiceMuted={() => setAgentVoiceMuted((prev) => !prev)}
+          isAgentPlayingAudio={isAgentPlayingAudio}
+          sttMode={sttMode}
+          onChangeSttMode={setSttMode}
+          sttStatus={sttStatus}
+          interimCaption={interimCaption}
+          interimWakeDetected={interimWakeDetected}
+          transcriptSegments={transcriptSegments}
+          latestHeartbeat={latestHeartbeat}
+          toolLogs={toolLogs}
+          onSendManualUtterance={sendManualUtterance}
           lobbyEnabled={lobbyEnabled}
           lobbyBusy={lobbyBusy}
           lobbyRequests={lobbyRequests}

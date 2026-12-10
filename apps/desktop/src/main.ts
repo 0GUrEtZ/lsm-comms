@@ -482,6 +482,8 @@ function setupPermissionsAndMedia(): void {
     "display-capture",
     "notifications",
     "audioCapture",
+    "speaker-selection",
+    "speech-recognition",
     "clipboard-read",
     "clipboard-sanitized-write",
     "fullscreen",

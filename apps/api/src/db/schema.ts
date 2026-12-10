@@ -15,6 +15,7 @@ import type {
   AgentCapability,
   AgentMode,
   AgentSessionStatus,
+  AgentToolProvider,
   AgentWebhookPayload,
   ChatFolderConversationType,
   ChatFolderIcon,
@@ -25,6 +26,7 @@ import type {
   ExchangeMailSettingsDTO,
   ExchangeSystemMailFolder,
   MeetingRecurrenceRule,
+  TranscriptSource,
   WebhookDeliveryStatus,
 } from "@lsm/shared";
 
@@ -762,4 +764,62 @@ export const clientReleases = pgTable(
       table.version,
     ),
   ],
+);
+
+export const meetingTranscriptSegments = pgTable(
+  "meeting_transcript_segments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    callSessionId: uuid("call_session_id")
+      .notNull()
+      .references(() => callSessions.id, { onDelete: "cascade" }),
+    speakerUserId: uuid("speaker_user_id").references(() => users.id, { onDelete: "set null" }),
+    speakerIdentity: text("speaker_identity").notNull(),
+    speakerName: text("speaker_name").notNull(),
+    text: text("text").notNull(),
+    source: text("source").$type<TranscriptSource>().notNull().default("client_webspeech"),
+    language: text("language").notNull().default("ru"),
+    isFinal: boolean("is_final").notNull().default(true),
+    confidence: integer("confidence_bp"),
+    wakeWordDetected: boolean("wake_word_detected").notNull().default(false),
+    wakeCommand: text("wake_command"),
+    startedAt: timestamp("started_at", { withTimezone: true }).defaultNow().notNull(),
+    endedAt: timestamp("ended_at", { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("meeting_transcript_session_created_idx").on(table.callSessionId, table.createdAt),
+  ],
+);
+
+export const aiAgentConfigs = pgTable("ai_agent_configs", {
+  id: text("id").primaryKey(),
+  configJson: jsonb("config_json").$type<Record<string, unknown>>().notNull().default({}),
+  encryptedSecrets: text("encrypted_secrets"),
+  oauthExpiresAt: timestamp("oauth_expires_at", { withTimezone: true }),
+  updatedById: uuid("updated_by_id").references(() => users.id, { onDelete: "set null" }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const aiAgentToolLogs = pgTable(
+  "ai_agent_tool_logs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    callSessionId: uuid("call_session_id").references(() => callSessions.id, {
+      onDelete: "set null",
+    }),
+    agentSessionId: uuid("agent_session_id").references(() => aiAgentSessions.id, {
+      onDelete: "set null",
+    }),
+    agentId: uuid("agent_id").references(() => aiAgents.id, { onDelete: "set null" }),
+    toolName: text("tool_name").notNull(),
+    provider: text("provider").$type<AgentToolProvider>().notNull(),
+    status: text("status").$type<"ok" | "error">().notNull(),
+    summary: text("summary").notNull(),
+    url: text("url"),
+    inputJson: jsonb("input_json").$type<Record<string, unknown>>().notNull().default({}),
+    outputJson: jsonb("output_json").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("ai_agent_tool_logs_session_idx").on(table.callSessionId, table.createdAt)],
 );

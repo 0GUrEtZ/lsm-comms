@@ -9,6 +9,7 @@ import {
 import {
   AlertTriangle,
   ArrowLeft,
+  AudioLines,
   Camera,
   CameraOff,
   Check,
@@ -22,6 +23,7 @@ import {
   Volume2,
 } from "lucide-react";
 import {
+  DEFAULT_NOISE_SUPPRESSION,
   loadSavedMediaConfig,
   pickBrowserAudioOutput,
   playSpeakerTestTone,
@@ -32,8 +34,14 @@ import {
   useMediaDevicesList,
   VIRTUAL_BACKGROUNDS,
   type BackgroundEffectConfig,
+  type NoiseSuppressionConfig,
+  type NoiseSuppressionMode,
   type PreJoinMediaConfig,
 } from "../lib/mediaStudio";
+import {
+  buildAudioCaptureOptions,
+  NoiseSuppressionManager,
+} from "../lib/noiseSuppression";
 
 export interface PreJoinScreenProps {
   meetingTitle: string;
@@ -69,6 +77,9 @@ export function PreJoinScreen({
   const [audioPermissionError, setAudioPermissionError] = useState<string | null>(null);
   const [effectWarning, setEffectWarning] = useState<string | null>(null);
   const [effectBusy, setEffectBusy] = useState(false);
+  const [noiseWarning, setNoiseWarning] = useState<string | null>(null);
+  const [noiseBusy, setNoiseBusy] = useState(false);
+  const [processedMicTrack, setProcessedMicTrack] = useState<MediaStreamTrack | null>(null);
   const [speakerTesting, setSpeakerTesting] = useState(false);
   const [customOutputLabel, setCustomOutputLabel] = useState<string | null>(null);
   const [customBgPreview, setCustomBgPreview] = useState<string | null>(() =>
@@ -90,6 +101,11 @@ export function PreJoinScreen({
   const videoLifecycleRef = useRef<Promise<void>>(Promise.resolve());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const effectSeqRef = useRef(0);
+  const noiseSeqRef = useRef(0);
+  const noiseManagerRef = useRef<NoiseSuppressionManager | null>(null);
+  if (!noiseManagerRef.current) {
+    noiseManagerRef.current = new NoiseSuppressionManager();
+  }
 
   const bgManager = useBackgroundEffectManager();
   const {
@@ -100,7 +116,10 @@ export function PreJoinScreen({
     refresh: refreshDevices,
   } = useMediaDevicesList();
 
-  const audioLevel = useAudioLevel(audioTrack?.mediaStreamTrack, config.audioEnabled);
+  const audioLevel = useAudioLevel(
+    processedMicTrack ?? audioTrack?.mediaStreamTrack,
+    config.audioEnabled,
+  );
 
   useEffect(() => {
     saveMediaConfig(config);
@@ -259,12 +278,12 @@ export function PreJoinScreen({
       try {
         let track: LocalAudioTrack;
         try {
-          track = await createLocalAudioTrack({
-            deviceId: config.audioInputDeviceId || undefined,
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          });
+          track = await createLocalAudioTrack(
+            buildAudioCaptureOptions(
+              config.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION,
+              config.audioInputDeviceId || undefined,
+            ),
+          );
         } catch (err) {
           if (
             config.audioInputDeviceId &&
@@ -272,11 +291,9 @@ export function PreJoinScreen({
             err.name !== "NotAllowedError"
           ) {
             setConfig((prev) => ({ ...prev, audioInputDeviceId: "" }));
-            track = await createLocalAudioTrack({
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            });
+            track = await createLocalAudioTrack(
+              buildAudioCaptureOptions(config.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION),
+            );
           } else {
             throw err;
           }
@@ -317,6 +334,44 @@ export function PreJoinScreen({
     refreshDevices,
     stopAudioPreviewTrack,
   ]);
+
+  // Apply noise suppression live to preview audio track
+  useEffect(() => {
+    const manager = noiseManagerRef.current;
+    if (!manager) return;
+    if (!audioTrack || !config.audioEnabled || releasedForJoin) {
+      setNoiseBusy(false);
+      setProcessedMicTrack(null);
+      void manager.dispose();
+      return;
+    }
+
+    const seq = ++noiseSeqRef.current;
+    let cancelled = false;
+    const nsCfg = config.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION;
+
+    const run = async () => {
+      if (nsCfg.mode === "enhanced") {
+        setNoiseBusy(true);
+      }
+      const res = await manager.apply(audioTrack, nsCfg);
+      if (cancelled || seq !== noiseSeqRef.current) return;
+      setNoiseWarning(res.warning);
+      setProcessedMicTrack(audioTrack.getProcessor()?.processedTrack ?? audioTrack.mediaStreamTrack);
+      setNoiseBusy(false);
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [audioTrack, config.audioEnabled, config.noiseSuppression, releasedForJoin]);
+
+  useEffect(() => {
+    return () => {
+      void noiseManagerRef.current?.dispose();
+    };
+  }, []);
 
   // Attach local video track to preview <video> element (updates automatically when processor swaps stream)
   useEffect(() => {
@@ -898,6 +953,97 @@ export function PreJoinScreen({
                     </option>
                   ))}
                 </select>
+              </div>
+
+              {/* Noise suppression */}
+              <div
+                data-testid="prejoin-noise-suppression-section"
+                className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                    <AudioLines className="h-3.5 w-3.5 text-emerald-400" />
+                    Шумоподавление
+                  </span>
+                  {noiseBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                  ) : (
+                    <span className="text-[11px] text-zinc-400">
+                      {(config.noiseSuppression?.mode ?? "standard") === "off"
+                        ? "Выкл"
+                        : (config.noiseSuppression?.mode ?? "standard") === "standard"
+                          ? "Стандарт"
+                          : `Усиленный (${config.noiseSuppression?.strength ?? 65}%)`}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: "off", label: "Выкл" },
+                      { id: "standard", label: "Стандарт" },
+                      { id: "enhanced", label: "Усиленный" },
+                    ] as const satisfies readonly { id: NoiseSuppressionMode; label: string }[]
+                  ).map((item) => {
+                    const activeNs: NoiseSuppressionConfig =
+                      config.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION;
+                    const selected = activeNs.mode === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={`prejoin-ns-${item.id}`}
+                        onClick={() =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            noiseSuppression: {
+                              ...(prev.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION),
+                              mode: item.id,
+                            },
+                          }))
+                        }
+                        className={`rounded-lg px-2 py-1.5 text-xs font-medium transition cursor-pointer ${
+                          selected
+                            ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/50"
+                            : "bg-zinc-800/80 text-zinc-300 hover:bg-zinc-800"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {(config.noiseSuppression?.mode ?? "standard") === "enhanced" && (
+                  <div className="space-y-1 pt-0.5">
+                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                      <span>Интенсивность</span>
+                      <span className="font-mono text-emerald-300">
+                        {config.noiseSuppression?.strength ?? 65}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="prejoin-ns-strength"
+                      aria-label="Интенсивность шумоподавления"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={config.noiseSuppression?.strength ?? 65}
+                      onChange={(e) => {
+                        const strength = Number(e.target.value);
+                        setConfig((prev) => ({
+                          ...prev,
+                          noiseSuppression: {
+                            ...(prev.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION),
+                            strength,
+                          },
+                        }));
+                      }}
+                      className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-zinc-700 accent-emerald-400"
+                    />
+                  </div>
+                )}
+                {noiseWarning && <p className="text-[11px] text-amber-300">{noiseWarning}</p>}
               </div>
 
               {/* Audio output selector + test tone */}

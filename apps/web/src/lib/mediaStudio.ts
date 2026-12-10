@@ -6,6 +6,19 @@ import {
   type SwitchBackgroundProcessorOptions,
   supportsBackgroundProcessors,
 } from "@livekit/track-processors";
+import {
+  DEFAULT_NOISE_SUPPRESSION,
+  sanitizeNoiseSuppressionConfig,
+  type NoiseSuppressionConfig,
+  type NoiseSuppressionMode,
+} from "./noiseSuppression";
+
+export {
+  DEFAULT_NOISE_SUPPRESSION,
+  sanitizeNoiseSuppressionConfig,
+  type NoiseSuppressionConfig,
+  type NoiseSuppressionMode,
+};
 
 export type BackgroundEffectMode = "none" | "blur" | "image";
 
@@ -23,6 +36,7 @@ export interface PreJoinMediaConfig {
   videoInputDeviceId: string;
   audioOutputDeviceId: string;
   backgroundEffect: BackgroundEffectConfig;
+  noiseSuppression: NoiseSuppressionConfig;
 }
 
 export interface VirtualBackgroundPreset {
@@ -68,6 +82,7 @@ export const DEFAULT_MEDIA_CONFIG: PreJoinMediaConfig = {
   videoInputDeviceId: "",
   audioOutputDeviceId: "",
   backgroundEffect: { ...DEFAULT_BACKGROUND_EFFECT },
+  noiseSuppression: { ...DEFAULT_NOISE_SUPPRESSION },
 };
 
 const STORAGE_KEY = "lsm_comms_media_prefs";
@@ -120,6 +135,7 @@ export function loadSavedMediaConfig(): PreJoinMediaConfig {
     return {
       ...DEFAULT_MEDIA_CONFIG,
       backgroundEffect: { ...DEFAULT_BACKGROUND_EFFECT },
+      noiseSuppression: { ...DEFAULT_NOISE_SUPPRESSION },
     };
   }
   try {
@@ -128,6 +144,7 @@ export function loadSavedMediaConfig(): PreJoinMediaConfig {
       return {
         ...DEFAULT_MEDIA_CONFIG,
         backgroundEffect: { ...DEFAULT_BACKGROUND_EFFECT },
+        noiseSuppression: { ...DEFAULT_NOISE_SUPPRESSION },
       };
     }
     const parsed = JSON.parse(raw) as Partial<PreJoinMediaConfig>;
@@ -147,11 +164,13 @@ export function loadSavedMediaConfig(): PreJoinMediaConfig {
       audioOutputDeviceId:
         typeof parsed.audioOutputDeviceId === "string" ? parsed.audioOutputDeviceId : "",
       backgroundEffect: sanitizeBackgroundEffect(parsed.backgroundEffect, true),
+      noiseSuppression: sanitizeNoiseSuppressionConfig(parsed.noiseSuppression),
     };
   } catch {
     return {
       ...DEFAULT_MEDIA_CONFIG,
       backgroundEffect: { ...DEFAULT_BACKGROUND_EFFECT },
+      noiseSuppression: { ...DEFAULT_NOISE_SUPPRESSION },
     };
   }
 }
@@ -166,6 +185,7 @@ export function saveMediaConfig(cfg: PreJoinMediaConfig): void {
       videoInputDeviceId: cfg.videoInputDeviceId || "",
       audioOutputDeviceId: cfg.audioOutputDeviceId || "",
       backgroundEffect: sanitizeBackgroundEffect(cfg.backgroundEffect, true),
+      noiseSuppression: sanitizeNoiseSuppressionConfig(cfg.noiseSuppression),
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(toStore));
   } catch {

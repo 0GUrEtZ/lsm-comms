@@ -6,6 +6,7 @@ import {
   calendarAvailabilityQuerySchema,
   cancelMeetingOccurrenceSchema,
   createMeetingSchema,
+  detectWakeWord,
   exchangeNotifyModeSchema,
   expandMeetingOccurrences,
   formatRecurrenceSummary,
@@ -13,10 +14,14 @@ import {
   joinGuestSchema,
   moderateMeetingSchema,
   normalizeTimezone,
+  roomFloorUpdateSchema,
   startRecordingSchema,
+  submitTranscriptUtteranceSchema,
+  switchAgentModeSchema,
   updateMeetingOccurrenceSchema,
   updateMeetingRsvpSchema,
   updateMeetingSchema,
+  type AgentToolExecutionDTO,
   type CalendarEventDTO,
   type ChatMessageDTO,
   type ExchangeExternalEventDTO,
@@ -32,11 +37,13 @@ import {
   type MeetingSummary,
   type RecordingDTO,
   type RecordingMode,
+  type TranscriptUtteranceDTO,
 } from "@lsm/shared";
 import { db } from "../db/index.js";
 import {
   aiAgents,
   aiAgentSessions,
+  aiAgentToolLogs,
   callSessions,
   conversationMembers,
   conversations,
@@ -46,6 +53,7 @@ import {
   lobbyRequests,
   meetingOccurrenceOverrides,
   meetingParticipants,
+  meetingTranscriptSegments,
   messages,
   recordings,
   users,
@@ -54,9 +62,14 @@ import { env } from "../env.js";
 import { getSocketServer } from "../realtime/socket.js";
 import { cancelAllRingingInvitesForCall } from "./calls.js";
 import {
+  getLatestMeetingHeartbeat,
+  getPublicAiConfig,
+} from "../services/ai-config.js";
+import {
   dispatchCallEndedWebhooks,
   dispatchRecordingReadyWebhooks,
   enqueueAndDispatchAgentWebhook,
+  sendAgentWebhook,
 } from "../services/ai-connector.js";
 import { recordAuditLog } from "../services/audit.js";
 import { getCalendarAvailability } from "../services/availability.js";
@@ -3058,4 +3071,449 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       webhooksDispatched,
     });
   });
+
+  // --- Phase 4: Клиентская локализованная транскрибация, Floor Control и управление «Плюшкиным» ---
+
+  // Приём локально распознанной реплики от участника встречи (employee или guest)
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/transcript/utterances",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth || (auth.kind !== "user" && auth.kind !== "guest")) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const parsed = submitTranscriptUtteranceSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.id))
+        .limit(1);
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      if (auth.kind === "guest" && auth.meetingId !== meeting.id) {
+        return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+      }
+
+      const aiCfg = await getPublicAiConfig();
+      const wakeMatch = detectWakeWord(parsed.data.text, aiCfg.wakeWords);
+      const wakeWordDetected = Boolean(parsed.data.forceDirect || wakeMatch.matched);
+      const wakeCommand = wakeMatch.matched
+        ? wakeMatch.command
+        : parsed.data.forceDirect
+          ? parsed.data.text.trim()
+          : null;
+
+      const startedAt = parsed.data.startedAt ? new Date(parsed.data.startedAt) : new Date();
+      const endedAt = parsed.data.endedAt ? new Date(parsed.data.endedAt) : new Date();
+      const speakerIdentity = auth.kind === "user" ? `user:${auth.sub}` : auth.sub;
+
+      const [inserted] = await db
+        .insert(meetingTranscriptSegments)
+        .values({
+          callSessionId: meeting.id,
+          speakerUserId: auth.kind === "user" ? auth.sub : null,
+          speakerIdentity,
+          speakerName: auth.displayName,
+          text: parsed.data.text,
+          source: parsed.data.source,
+          language: parsed.data.language,
+          isFinal: parsed.data.isFinal,
+          confidence:
+            typeof parsed.data.confidence === "number"
+              ? Math.round(parsed.data.confidence * 10000)
+              : null,
+          wakeWordDetected,
+          wakeCommand,
+          startedAt,
+          endedAt,
+        })
+        .returning();
+
+      const dto: TranscriptUtteranceDTO = {
+        id: inserted!.id,
+        meetingId: meeting.id,
+        conversationId: meeting.conversationId,
+        speakerId: inserted!.speakerUserId,
+        speakerIdentity: inserted!.speakerIdentity,
+        speakerName: inserted!.speakerName,
+        text: inserted!.text,
+        isFinal: inserted!.isFinal,
+        source: inserted!.source,
+        language: inserted!.language,
+        confidence: inserted!.confidence !== null ? inserted!.confidence / 10000 : null,
+        wakeWordDetected: inserted!.wakeWordDetected,
+        wakeCommand: inserted!.wakeCommand,
+        startedAt: inserted!.startedAt.toISOString(),
+        endedAt: inserted!.endedAt.toISOString(),
+        createdAt: inserted!.createdAt.toISOString(),
+      };
+
+      // Транслируем живой сегмент участникам комнаты
+      getSocketServer()
+        ?.to(`conversation:${meeting.conversationId}`)
+        .emit("meeting:transcript_segment", dto);
+
+      // Лёгкая прямая доставка текста активному ИИ-агенту (без тяжелого аудио на бэке)
+      const activeSessions = await db
+        .select({
+          session: aiAgentSessions,
+          agent: aiAgents,
+        })
+        .from(aiAgentSessions)
+        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+        .where(
+          and(
+            eq(aiAgentSessions.callSessionId, meeting.id),
+            ne(aiAgentSessions.status, "disconnected"),
+            ne(aiAgentSessions.status, "error"),
+          ),
+        );
+
+      for (const row of activeSessions) {
+        void sendAgentWebhook({
+          webhookUrl: row.agent.webhookUrl,
+          webhookSecret: row.agent.webhookSecret,
+          pathSuffix: "/events",
+          payload: {
+            event: "transcript.utterance",
+            timestamp: new Date().toISOString(),
+            sessionId: row.session.id,
+            meetingId: meeting.id,
+            conversationId: meeting.conversationId,
+            priority: wakeWordDetected ? "direct" : "normal",
+            utterance: dto,
+          },
+        }).catch(() => {});
+      }
+
+      return reply.code(201).send({ utterance: dto });
+    },
+  );
+
+  // Получить накопленный транскрипт, последний heartbeat и журнал действий Плюшкина по встрече
+  app.get<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/transcript",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth || (auth.kind !== "user" && auth.kind !== "guest")) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.id))
+        .limit(1);
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      if (auth.kind === "guest") {
+        if (auth.meetingId !== meeting.id || meeting.status === "ended") {
+          return reply.code(403).send({ error: "Доступ к транскрипту ограничен" });
+        }
+      } else {
+        const canAccess = await canUserAccessMeetingArtifact(auth, meeting, "transcript");
+        if (!canAccess && meeting.status === "ended") {
+          return reply.code(403).send({ error: "Нет прав на просмотр транскрипта встречи" });
+        }
+      }
+
+      const [segRows, toolRows] = await Promise.all([
+        db
+          .select()
+          .from(meetingTranscriptSegments)
+          .where(eq(meetingTranscriptSegments.callSessionId, meeting.id))
+          .orderBy(asc(meetingTranscriptSegments.createdAt))
+          .limit(500),
+        db
+          .select()
+          .from(aiAgentToolLogs)
+          .where(eq(aiAgentToolLogs.callSessionId, meeting.id))
+          .orderBy(desc(aiAgentToolLogs.createdAt))
+          .limit(50),
+      ]);
+
+      const segments: TranscriptUtteranceDTO[] = segRows.map((r) => ({
+        id: r.id,
+        meetingId: r.callSessionId,
+        conversationId: meeting.conversationId,
+        speakerId: r.speakerUserId,
+        speakerIdentity: r.speakerIdentity,
+        speakerName: r.speakerName,
+        text: r.text,
+        isFinal: r.isFinal,
+        source: r.source,
+        language: r.language,
+        confidence: r.confidence !== null ? r.confidence / 10000 : null,
+        wakeWordDetected: r.wakeWordDetected,
+        wakeCommand: r.wakeCommand,
+        startedAt: r.startedAt.toISOString(),
+        endedAt: r.endedAt.toISOString(),
+        createdAt: r.createdAt.toISOString(),
+      }));
+
+      const toolLogs: AgentToolExecutionDTO[] = toolRows.map((t) => ({
+        id: t.id,
+        meetingId: t.callSessionId,
+        sessionId: t.agentSessionId,
+        toolName: t.toolName,
+        provider: t.provider,
+        status: t.status,
+        summary: t.summary,
+        url: t.url,
+        createdAt: t.createdAt.toISOString(),
+      }));
+
+      return reply.send({
+        segments,
+        latestHeartbeat: getLatestMeetingHeartbeat(meeting.id),
+        toolLogs,
+      });
+    },
+  );
+
+  // Floor Control & Barge-in (сообщаем Плюшкину, кто сейчас говорит, чтобы он не перебивал коллег)
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/agent/floor",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth || (auth.kind !== "user" && auth.kind !== "guest")) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const parsed = roomFloorUpdateSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.id))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Встреча не найдена" });
+
+      const activeSessions = await db
+        .select({
+          session: aiAgentSessions,
+          agent: aiAgents,
+        })
+        .from(aiAgentSessions)
+        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+        .where(
+          and(
+            eq(aiAgentSessions.callSessionId, meeting.id),
+            ne(aiAgentSessions.status, "disconnected"),
+            ne(aiAgentSessions.status, "error"),
+          ),
+        );
+
+      if (parsed.data.bargeIn && activeSessions.length > 0) {
+        getSocketServer()
+          ?.to(`conversation:${meeting.conversationId}`)
+          .emit("meeting:agent_speech_cancel", {
+            meetingId: meeting.id,
+            sessionId: activeSessions[0]!.session.id,
+            reason: "barge_in",
+            interruptedBy: auth.displayName,
+          });
+      }
+
+      for (const row of activeSessions) {
+        void sendAgentWebhook({
+          webhookUrl: row.agent.webhookUrl,
+          webhookSecret: row.agent.webhookSecret,
+          pathSuffix: "/events",
+          payload: {
+            event: "room.floor_updated",
+            timestamp: new Date().toISOString(),
+            sessionId: row.session.id,
+            meetingId: meeting.id,
+            conversationId: meeting.conversationId,
+            speakingIdentities: parsed.data.speakingIdentities,
+            bargeIn: parsed.data.bargeIn,
+            bargeInBy: parsed.data.bargeIn ? auth.displayName : null,
+          },
+        }).catch(() => {});
+      }
+
+      return reply.send({ ok: true });
+    },
+  );
+
+  // Мгновенно остановить текущую озвучку Плюшкина
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/agent/stop-speech",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth || (auth.kind !== "user" && auth.kind !== "guest")) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.id))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Встреча не найдена" });
+
+      const activeSessions = await db
+        .select({
+          session: aiAgentSessions,
+          agent: aiAgents,
+        })
+        .from(aiAgentSessions)
+        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+        .where(
+          and(
+            eq(aiAgentSessions.callSessionId, meeting.id),
+            ne(aiAgentSessions.status, "disconnected"),
+            ne(aiAgentSessions.status, "error"),
+          ),
+        );
+
+      for (const row of activeSessions) {
+        getSocketServer()
+          ?.to(`conversation:${meeting.conversationId}`)
+          .emit("meeting:agent_speech_cancel", {
+            meetingId: meeting.id,
+            sessionId: row.session.id,
+            reason: "host_stopped",
+            interruptedBy: auth.displayName,
+          });
+        void sendAgentWebhook({
+          webhookUrl: row.agent.webhookUrl,
+          webhookSecret: row.agent.webhookSecret,
+          pathSuffix: "/events",
+          payload: {
+            event: "room.floor_updated",
+            timestamp: new Date().toISOString(),
+            sessionId: row.session.id,
+            meetingId: meeting.id,
+            conversationId: meeting.conversationId,
+            speakingIdentities: [],
+            bargeIn: true,
+            bargeInBy: auth.displayName,
+          },
+        }).catch(() => {});
+      }
+
+      return reply.send({ ok: true });
+    },
+  );
+
+  // Живое переключение режима ИИ-агента (Постобработка ↔ Активный Плюшкин)
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/agent/mode",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const parsed = switchAgentModeSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Invalid agent mode" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, request.params.id))
+        .limit(1);
+      if (!meeting) return reply.code(404).send({ error: "Встреча не найдена" });
+      if (!isMeetingHostOrAdmin(auth, meeting)) {
+        return reply
+          .code(403)
+          .send({ error: "Переключение режима ИИ-агента доступно только организатору" });
+      }
+
+      const [row] = await db
+        .select({
+          session: aiAgentSessions,
+          agent: aiAgents,
+        })
+        .from(aiAgentSessions)
+        .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+        .where(
+          and(
+            eq(aiAgentSessions.callSessionId, meeting.id),
+            ne(aiAgentSessions.status, "disconnected"),
+            ne(aiAgentSessions.status, "error"),
+          ),
+        )
+        .orderBy(desc(aiAgentSessions.createdAt))
+        .limit(1);
+
+      if (!row) {
+        return reply.code(404).send({ error: "В этой встрече нет активного ИИ-агента" });
+      }
+
+      const [updated] = await db
+        .update(aiAgentSessions)
+        .set({ mode: parsed.data.mode })
+        .where(eq(aiAgentSessions.id, row.session.id))
+        .returning();
+
+      void sendAgentWebhook({
+        webhookUrl: row.agent.webhookUrl,
+        webhookSecret: row.agent.webhookSecret,
+        pathSuffix: "/events",
+        payload: {
+          event: "agent.mode.changed",
+          timestamp: new Date().toISOString(),
+          sessionId: row.session.id,
+          meetingId: meeting.id,
+          conversationId: meeting.conversationId,
+          mode: parsed.data.mode,
+        },
+      }).catch(() => {});
+
+      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:agent_status", {
+        meetingId: meeting.id,
+        sessionId: row.session.id,
+        agentId: row.agent.id,
+        displayName: row.agent.displayName,
+        mode: parsed.data.mode,
+        status: updated?.status ?? row.session.status,
+      });
+
+      const modeLabel =
+        parsed.data.mode === "active_voice"
+          ? "Активный режим (риалтайм + голос + действия)"
+          : "Постобработка (транскрибация и саммари по итогам)";
+
+      await postSystemMessage(
+        meeting.conversationId,
+        `${auth.displayName} переключил(а) ИИ-агента «${row.agent.displayName}» в режим: ${modeLabel}.`,
+      );
+
+      return reply.send({ ok: true, mode: parsed.data.mode });
+    },
+  );
 }

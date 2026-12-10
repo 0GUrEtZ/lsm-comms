@@ -10,9 +10,10 @@
     "infra:down": "docker compose --profile '*' down",
     "db:push": "pnpm --filter @lsm/api db:push",
     "user:reset-password": "pnpm --filter @lsm/api user:reset-password",
-    "dev": "pnpm -r --parallel --filter '@lsm/api' --filter '@lsm/web' --filter '@lsm/mock-ai-agent' dev",
+    "dev": "pnpm -r --parallel --filter '@lsm/api' --filter '@lsm/web' --filter '@lsm/ai-agent' --filter '@lsm/mock-ai-agent' dev",
     "dev:api": "pnpm --filter @lsm/api dev",
     "dev:web": "pnpm --filter @lsm/web dev",
+    "dev:ai-agent": "pnpm --filter @lsm/ai-agent dev",
     "dev:mock-agent": "pnpm --filter @lsm/mock-ai-agent dev",
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm --filter @lsm/shared build && pnpm -r --filter '!@lsm/shared' build",
@@ -38,7 +39,8 @@
     "test:e2e:pwa": "node scripts/e2e-mobile-pwa-push.mjs",
     "test:e2e:mobile-call": "node scripts/e2e-mobile-call-resilience.mjs",
     "test:e2e:minimized-call": "node scripts/e2e-minimized-call-pip.mjs",
-    "test:e2e:admin": "node scripts/e2e-admin-webhooks.mjs"
+    "test:e2e:admin": "node scripts/e2e-admin-webhooks.mjs",
+    "test:e2e:ai-agent": "node scripts/e2e-plushkin-agent.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.65.2",

@@ -1,4 +1,8 @@
 import type {
+  AgentHeartbeatEventDTO,
+  AgentMode,
+  AgentPoolStatusDTO,
+  AgentToolExecutionDTO,
   CalendarEventDTO,
   CallInviteDTO,
   ChatFolderDTO,
@@ -8,6 +12,8 @@ import type {
   JoinMeetingResponse,
   MeetingSummary,
   PublicUser,
+  RegisteredAgentDTO,
+  TranscriptUtteranceDTO,
 } from "./types";
 
 export class ApiError extends Error {
@@ -359,4 +365,97 @@ export const mobileApi = {
       throw err;
     }
   },
+
+  // --- Phase 4: ИИ-агент «Плюшкин» ---
+  listAgents: (baseUrl: string, token: string) =>
+    request<{ agents: RegisteredAgentDTO[] }>(baseUrl, "/api/v1/agents", {}, token),
+
+  inviteAgent: (baseUrl: string, token: string, meetingId: string, agentId: string, mode: AgentMode) =>
+    request<{ session: { id: string } }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/agents/${agentId}/invite`,
+      { method: "POST", body: JSON.stringify({ mode }) },
+      token,
+    ),
+
+  disconnectAgent: (baseUrl: string, token: string, meetingId: string, sessionId: string) =>
+    request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/agents/${sessionId}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  switchAgentMode: (baseUrl: string, token: string, meetingId: string, mode: AgentMode) =>
+    request<{ ok: boolean; mode: AgentMode }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/agent/mode`,
+      { method: "POST", body: JSON.stringify({ mode }) },
+      token,
+    ),
+
+  getMeetingTranscript: (baseUrl: string, token: string, meetingId: string) =>
+    request<{
+      segments: TranscriptUtteranceDTO[];
+      latestHeartbeat: AgentHeartbeatEventDTO | null;
+      toolLogs: AgentToolExecutionDTO[];
+    }>(baseUrl, `/api/v1/meetings/${meetingId}/transcript`, {}, token),
+
+  submitTranscriptUtterance: (
+    baseUrl: string,
+    token: string,
+    meetingId: string,
+    body: { text: string; source?: string; forceDirect?: boolean },
+  ) =>
+    request<{ utterance: TranscriptUtteranceDTO }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/transcript/utterances`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          text: body.text,
+          isFinal: true,
+          source: body.source ?? "client_mobile",
+          language: "ru",
+          forceDirect: body.forceDirect ?? true,
+        }),
+      },
+      token,
+    ),
+
+  updateAgentFloor: (
+    baseUrl: string,
+    token: string,
+    meetingId: string,
+    body: { speakingIdentities: string[]; bargeIn: boolean },
+  ) =>
+    request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/agent/floor`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  stopAgentSpeech: (baseUrl: string, token: string, meetingId: string) =>
+    request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/agent/stop-speech`,
+      { method: "POST" },
+      token,
+    ),
+
+  getAdminAiPool: (baseUrl: string, token: string) =>
+    request<{ pool: AgentPoolStatusDTO }>(baseUrl, "/api/v1/admin/ai-config/pool", {}, token),
+
+  scaleAdminAiPool: (
+    baseUrl: string,
+    token: string,
+    action: "scale_up" | "scale_down",
+  ) =>
+    request<{ ok: boolean; pool: AgentPoolStatusDTO }>(
+      baseUrl,
+      "/api/v1/admin/ai-config/pool/scale",
+      { method: "POST", body: JSON.stringify({ action }) },
+      token,
+    ),
 };

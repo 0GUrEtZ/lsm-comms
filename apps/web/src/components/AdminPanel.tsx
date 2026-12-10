@@ -41,8 +41,9 @@ import type {
 } from "@lsm/shared";
 import { api } from "../api";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { AdminAiConfigTab } from "./AdminAiConfigTab";
 
-type AdminTab = "users" | "quotas" | "audit" | "webhooks" | "releases";
+type AdminTab = "users" | "quotas" | "audit" | "webhooks" | "ai" | "releases";
 
 interface AdminPanelProps {
   token: string;
@@ -737,8 +738,21 @@ export function AdminPanel({
                 : "text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
             }`}
           >
+            <Webhook className="h-3.5 w-3.5" />
+            Агенты и Webhooks ({deliveries.length})
+          </button>
+          <button
+            type="button"
+            data-testid="admin-tab-ai"
+            onClick={() => setActiveTab("ai")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              activeTab === "ai"
+                ? "bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/40"
+                : "text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
+            }`}
+          >
             <Bot className="h-3.5 w-3.5" />
-            ИИ-агенты и Webhooks ({deliveries.length})
+            ИИ-агент Плюшкин
           </button>
           <button
             type="button"
@@ -1754,6 +1768,11 @@ export function AdminPanel({
             </div>
           </div>
         </div>
+      )}
+
+      {/* ТАБ: ИИ-АГЕНТ ПЛЮШКИН */}
+      {activeTab === "ai" && (
+        <AdminAiConfigTab token={token} onNotice={showNotice} onError={setError} />
       )}
 
       {/* Модалка сброса пароля */}

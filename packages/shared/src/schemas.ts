@@ -433,6 +433,7 @@ export const agentSessionStatusSchema = z.enum([
   "joining",
   "listening",
   "thinking",
+  "waiting_for_silence",
   "speaking",
   "summarizing",
   "disconnected",
@@ -517,11 +518,44 @@ export interface AgentCallEndedWebhook {
   recordingCount: number;
 }
 
+export interface AgentTranscriptUtteranceWebhook {
+  event: "transcript.utterance";
+  timestamp: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  priority: "direct" | "normal";
+  utterance: TranscriptUtteranceDTO;
+}
+
+export interface AgentFloorUpdateWebhook {
+  event: "room.floor_updated";
+  timestamp: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  speakingIdentities: string[];
+  bargeIn: boolean;
+  bargeInBy?: string | null;
+}
+
+export interface AgentModeChangedWebhook {
+  event: "agent.mode.changed";
+  timestamp: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  mode: AgentMode;
+}
+
 export type AgentWebhookPayload =
   | AgentSessionRequestedWebhook
   | AgentSessionTerminatedWebhook
   | AgentCallEndedWebhook
-  | AgentRecordingReadyWebhook;
+  | AgentRecordingReadyWebhook
+  | AgentTranscriptUtteranceWebhook
+  | AgentFloorUpdateWebhook
+  | AgentModeChangedWebhook;
 
 // --- Realtime Socket.IO Events ---
 
@@ -552,7 +586,19 @@ export interface ServerToClientEvents {
     displayName: string;
     mode: AgentMode;
     status: AgentSessionStatus;
+    detail?: string | null;
   }) => void;
+  "meeting:transcript_segment": (payload: TranscriptUtteranceDTO) => void;
+  "meeting:agent_speech": (payload: AgentSpeechEventDTO) => void;
+  "meeting:agent_speech_cancel": (payload: {
+    meetingId: string;
+    sessionId: string;
+    speechId?: string | null;
+    reason: "barge_in" | "host_stopped" | "disconnected";
+    interruptedBy?: string | null;
+  }) => void;
+  "meeting:agent_heartbeat": (payload: AgentHeartbeatEventDTO) => void;
+  "meeting:agent_tool_log": (payload: AgentToolExecutionDTO) => void;
   "meeting:lobby_request": (payload: LobbyRequestDTO) => void;
   "meeting:lobby_resolved": (payload: {
     meetingId: string;
@@ -1484,3 +1530,467 @@ export interface LatestClientReleasesDTO {
   channel: ClientReleaseChannel;
   releases: ClientReleaseDTO[];
 }
+
+// --- Phase 4: AI Agent «Плюшкин» (Client-Localized STT, Heartbeat, TTS, LLM Router & Tools) ---
+
+export const transcriptSourceSchema = z.enum([
+  "client_whisper",
+  "client_webspeech",
+  "client_mobile",
+  "server_whisper",
+  "manual",
+]);
+export type TranscriptSource = z.infer<typeof transcriptSourceSchema>;
+
+export const submitTranscriptUtteranceSchema = z.object({
+  text: z.string().trim().min(1).max(4000),
+  isFinal: z.boolean().default(true),
+  source: transcriptSourceSchema.default("client_webspeech"),
+  language: z.string().trim().min(2).max(16).default("ru"),
+  confidence: z.number().min(0).max(1).nullable().optional(),
+  startedAt: z.string().datetime().optional(),
+  endedAt: z.string().datetime().optional(),
+  clientSegmentId: z.string().trim().max(128).optional(),
+  forceDirect: z.boolean().optional(),
+});
+export type SubmitTranscriptUtteranceInput = z.infer<typeof submitTranscriptUtteranceSchema>;
+
+export interface TranscriptUtteranceDTO {
+  id: string;
+  meetingId: string;
+  conversationId: string;
+  speakerId: string | null;
+  speakerIdentity: string;
+  speakerName: string;
+  text: string;
+  isFinal: boolean;
+  source: TranscriptSource;
+  language: string;
+  confidence: number | null;
+  wakeWordDetected: boolean;
+  wakeCommand: string | null;
+  startedAt: string;
+  endedAt: string;
+  createdAt: string;
+}
+
+export const roomFloorUpdateSchema = z.object({
+  speakingIdentities: z.array(z.string().trim().min(1).max(128)).max(100),
+  bargeIn: z.boolean().default(false),
+});
+export type RoomFloorUpdateInput = z.infer<typeof roomFloorUpdateSchema>;
+
+export const switchAgentModeSchema = z.object({
+  mode: agentModeSchema,
+});
+export type SwitchAgentModeInput = z.infer<typeof switchAgentModeSchema>;
+
+export const ttsEngineSchema = z.enum([
+  "auto",
+  "piper",
+  "openai_compatible",
+  "system_os",
+  "client_browser",
+]);
+export type TtsEngine = z.infer<typeof ttsEngineSchema>;
+
+export const agentSpeechPrioritySchema = z.enum(["direct", "heartbeat"]);
+export type AgentSpeechPriority = z.infer<typeof agentSpeechPrioritySchema>;
+
+export const connectorSpeechSchema = z.object({
+  speechId: z.string().trim().min(1).max(128).optional(),
+  text: z.string().trim().min(1).max(4000),
+  chatText: z.string().trim().min(1).max(8000).optional(),
+  alsoPostToChat: z.boolean().default(true),
+  priority: agentSpeechPrioritySchema.default("direct"),
+  ttsEngine: ttsEngineSchema.default("client_browser"),
+  audioBase64: z.string().max(4_000_000).nullable().optional(),
+  audioMimeType: z.string().trim().max(64).nullable().optional(),
+  replyToSpeaker: z.string().trim().max(120).nullable().optional(),
+});
+export type ConnectorSpeechInput = z.infer<typeof connectorSpeechSchema>;
+
+export interface AgentSpeechEventDTO {
+  meetingId: string;
+  sessionId: string;
+  speechId: string;
+  agentName: string;
+  text: string;
+  chatMessageId: string | null;
+  priority: AgentSpeechPriority;
+  ttsEngine: TtsEngine;
+  audioBase64: string | null;
+  audioMimeType: string | null;
+  replyToSpeaker: string | null;
+  createdAt: string;
+}
+
+export const agentToolProviderSchema = z.enum(["jira", "confluence", "comms"]);
+export type AgentToolProvider = z.infer<typeof agentToolProviderSchema>;
+
+export const agentToolExecutionSchema = z.object({
+  toolName: z.string().trim().min(1).max(80),
+  provider: agentToolProviderSchema,
+  status: z.enum(["ok", "error"]),
+  summary: z.string().trim().min(1).max(1000),
+  url: z.string().url().nullable().optional(),
+  input: z.record(z.unknown()).optional(),
+  output: z.record(z.unknown()).optional(),
+});
+export type AgentToolExecutionInput = z.infer<typeof agentToolExecutionSchema>;
+
+export interface AgentToolExecutionDTO {
+  id: string;
+  meetingId: string | null;
+  sessionId: string | null;
+  toolName: string;
+  provider: AgentToolProvider;
+  status: "ok" | "error";
+  summary: string;
+  url: string | null;
+  createdAt: string;
+}
+
+export const agentHeartbeatDecisionSchema = z.enum([
+  "silent",
+  "speak",
+  "act",
+  "speak_and_act",
+]);
+export type AgentHeartbeatDecision = z.infer<typeof agentHeartbeatDecisionSchema>;
+
+export const connectorHeartbeatSchema = z.object({
+  tickNumber: z.number().int().min(1),
+  summary: z.string().max(4000),
+  decision: agentHeartbeatDecisionSchema,
+  confidence: z.number().min(0).max(1),
+  reason: z.string().max(500).default(""),
+  activeSpeakers: z.array(z.string().max(120)).max(50).default([]),
+  utteranceCount: z.number().int().min(0).default(0),
+  toolCallsCount: z.number().int().min(0).default(0),
+});
+export type ConnectorHeartbeatInput = z.infer<typeof connectorHeartbeatSchema>;
+
+export interface AgentHeartbeatEventDTO {
+  meetingId: string;
+  sessionId: string;
+  agentName: string;
+  tickNumber: number;
+  summary: string;
+  decision: AgentHeartbeatDecision;
+  confidence: number;
+  reason: string;
+  activeSpeakers: string[];
+  utteranceCount: number;
+  toolCallsCount: number;
+  timestamp: string;
+}
+
+// --- Plushkin LLM Router (Hermes / T3 Code style), STT/TTS & Atlassian Config ---
+
+export const llmProviderTypeSchema = z.enum([
+  "openai_compatible",
+  "openrouter",
+  "modelproxy",
+  "oauth_subscription",
+  "anthropic",
+  "gemini",
+  "local_heuristic",
+]);
+export type LlmProviderType = z.infer<typeof llmProviderTypeSchema>;
+
+export const oauthApiProtocolSchema = z.enum(["openai", "anthropic", "gemini"]);
+export type OAuthApiProtocol = z.infer<typeof oauthApiProtocolSchema>;
+
+export const oauthProviderPresetSchema = z.enum([
+  "custom",
+  "openai_codex",
+  "anthropic_claude",
+  "google_gemini",
+  "openrouter_oauth",
+]);
+export type OAuthProviderPreset = z.infer<typeof oauthProviderPresetSchema>;
+
+export const clientSttModeSchema = z.enum(["auto", "whisper_local", "web_speech", "off"]);
+export type ClientSttMode = z.infer<typeof clientSttModeSchema>;
+
+export const serverSttEngineSchema = z.enum(["auto", "whisper_cpp", "openai_compatible", "none"]);
+export type ServerSttEngine = z.infer<typeof serverSttEngineSchema>;
+
+export const atlassianDeploymentSchema = z.enum(["server_dc", "cloud"]);
+export type AtlassianDeployment = z.infer<typeof atlassianDeploymentSchema>;
+
+export const atlassianAuthTypeSchema = z.enum(["pat", "basic", "cloud_api_token"]);
+export type AtlassianAuthType = z.infer<typeof atlassianAuthTypeSchema>;
+
+export const agentPoolModeSchema = z.enum(["auto", "manual"]);
+export type AgentPoolMode = z.infer<typeof agentPoolModeSchema>;
+
+export interface AgentWorkerMeetingDTO {
+  sessionId: string;
+  meetingId: string;
+  mode: AgentMode;
+  status: AgentSessionStatus;
+  utterances: number;
+  heartbeatTick: number;
+  toolCallsCount: number;
+}
+
+export interface AgentWorkerStatusDTO {
+  workerId: string;
+  pid: number | null;
+  status: "starting" | "ready" | "busy" | "draining" | "crashed";
+  activeSessions: number;
+  maxSessions: number;
+  memoryRssMb: number;
+  uptimeSec: number;
+  idleSec: number;
+  totalHandledSessions: number;
+  meetings: AgentWorkerMeetingDTO[];
+  startedAt: string;
+}
+
+export interface AgentPoolEventDTO {
+  timestamp: string;
+  action: "scale_up" | "scale_down" | "manual_scale" | "worker_restart" | "drain";
+  fromWorkers: number;
+  toWorkers: number;
+  reason: string;
+}
+
+export interface AgentPoolStatusDTO {
+  available: boolean;
+  service: string;
+  poolMode: AgentPoolMode;
+  minWorkers: number;
+  maxWorkers: number;
+  desiredWorkers: number;
+  maxSessionsPerWorker: number;
+  scaleUpUtilizationPct: number;
+  scaleDownIdleSec: number;
+  maxConcurrentPostProcess: number;
+  activeWorkers: number;
+  totalActiveSessions: number;
+  totalCapacity: number;
+  utilizationPct: number;
+  totalMemoryRssMb: number;
+  activePostProcessJobs: number;
+  workers: AgentWorkerStatusDTO[];
+  recentEvents: AgentPoolEventDTO[];
+  error?: string;
+}
+
+export const scaleAgentPoolSchema = z.object({
+  action: z.enum(["set_desired", "scale_up", "scale_down", "drain_worker"]),
+  desiredWorkers: z.number().int().min(1).max(32).optional(),
+  workerId: z.string().trim().min(1).max(64).optional(),
+});
+export type ScaleAgentPoolInput = z.infer<typeof scaleAgentPoolSchema>;
+
+export const updateAiAgentConfigSchema = z.object({
+  agentName: z.string().trim().min(2).max(60).optional(),
+  wakeWords: z.array(z.string().trim().min(2).max(40)).min(1).max(20).optional(),
+  heartbeatIntervalSec: z.number().int().min(10).max(120).optional(),
+  proactiveConfidenceThreshold: z.number().min(0.3).max(1).optional(),
+  silenceWaitMs: z.number().int().min(400).max(10000).optional(),
+  maxSilenceWaitMs: z.number().int().min(2000).max(30000).optional(),
+  postProcessOnlyIfRecorded: z.boolean().optional(),
+  systemPromptExtra: z.string().max(4000).optional(),
+
+  // LLM routing
+  llmProvider: llmProviderTypeSchema.optional(),
+  llmBaseUrl: z.string().trim().max(500).optional(),
+  llmModel: z.string().trim().max(200).optional(),
+  llmFallbackModels: z.array(z.string().trim().min(1).max(200)).max(10).optional(),
+  llmApiKey: z.string().max(1000).nullable().optional(),
+  llmTemperature: z.number().min(0).max(2).optional(),
+  llmCustomHeaders: z.record(z.string().max(500)).optional(),
+
+  // OpenRouter specific
+  openRouterSiteUrl: z.string().trim().max(300).optional(),
+  openRouterAppName: z.string().trim().max(120).optional(),
+
+  // ModelProxy specific
+  modelProxyUrl: z.string().trim().max(500).optional(),
+  modelProxyProfile: z.string().trim().max(120).optional(),
+  modelProxyProviderHeader: z.string().trim().max(120).optional(),
+  modelProxyApiKey: z.string().max(1000).nullable().optional(),
+
+  // OAuth2 Subscription (any provider)
+  oauthPreset: oauthProviderPresetSchema.optional(),
+  oauthApiProtocol: oauthApiProtocolSchema.optional(),
+  oauthAuthorizeUrl: z.string().trim().max(500).optional(),
+  oauthTokenUrl: z.string().trim().max(500).optional(),
+  oauthApiBaseUrl: z.string().trim().max(500).optional(),
+  oauthClientId: z.string().trim().max(300).optional(),
+  oauthClientSecret: z.string().max(1000).nullable().optional(),
+  oauthScopes: z.string().trim().max(500).optional(),
+  oauthAccountLabel: z.string().trim().max(120).optional(),
+
+  // STT / TTS
+  clientSttDefault: clientSttModeSchema.optional(),
+  clientWhisperModel: z.string().trim().max(200).optional(),
+  serverSttEngine: serverSttEngineSchema.optional(),
+  serverSttUrl: z.string().trim().max(500).optional(),
+  serverSttApiKey: z.string().max(1000).nullable().optional(),
+  serverSttModel: z.string().trim().max(120).optional(),
+  whisperCppBinPath: z.string().trim().max(300).optional(),
+  whisperCppModelPath: z.string().trim().max(500).optional(),
+
+  ttsEngine: ttsEngineSchema.optional(),
+  piperBinPath: z.string().trim().max(300).optional(),
+  piperModelPath: z.string().trim().max(500).optional(),
+  ttsApiUrl: z.string().trim().max(500).optional(),
+  ttsApiKey: z.string().max(1000).nullable().optional(),
+  ttsVoice: z.string().trim().max(120).optional(),
+  ttsSpeed: z.number().min(0.5).max(2.0).optional(),
+
+  // Jira
+  jiraEnabled: z.boolean().optional(),
+  jiraDeployment: atlassianDeploymentSchema.optional(),
+  jiraBaseUrl: z.string().trim().max(500).optional(),
+  jiraAuthType: atlassianAuthTypeSchema.optional(),
+  jiraEmailOrUsername: z.string().trim().max(200).optional(),
+  jiraToken: z.string().max(1000).nullable().optional(),
+  jiraDefaultProjectKey: z.string().trim().max(40).optional(),
+  jiraDefaultIssueType: z.string().trim().max(60).optional(),
+  jiraAllowSelfSignedTls: z.boolean().optional(),
+
+  // Confluence
+  confluenceEnabled: z.boolean().optional(),
+  confluenceDeployment: atlassianDeploymentSchema.optional(),
+  confluenceBaseUrl: z.string().trim().max(500).optional(),
+  confluenceAuthType: atlassianAuthTypeSchema.optional(),
+  confluenceEmailOrUsername: z.string().trim().max(200).optional(),
+  confluenceToken: z.string().max(1000).nullable().optional(),
+  confluenceDefaultSpaceKey: z.string().trim().max(40).optional(),
+  confluenceAllowSelfSignedTls: z.boolean().optional(),
+
+  // Dynamic Scaling & Worker Pool
+  poolMode: agentPoolModeSchema.optional(),
+  poolMinWorkers: z.number().int().min(1).max(16).optional(),
+  poolMaxWorkers: z.number().int().min(1).max(32).optional(),
+  poolDesiredWorkers: z.number().int().min(1).max(32).optional(),
+  poolMaxSessionsPerWorker: z.number().int().min(1).max(20).optional(),
+  poolScaleUpUtilizationPct: z.number().int().min(30).max(100).optional(),
+  poolScaleDownIdleSec: z.number().int().min(15).max(3600).optional(),
+  poolMaxConcurrentPostProcess: z.number().int().min(1).max(8).optional(),
+});
+export type UpdateAiAgentConfigInput = z.infer<typeof updateAiAgentConfigSchema>;
+
+export interface AiAgentPublicConfigDTO {
+  agentName: string;
+  wakeWords: string[];
+  heartbeatIntervalSec: number;
+  proactiveConfidenceThreshold: number;
+  silenceWaitMs: number;
+  maxSilenceWaitMs: number;
+  postProcessOnlyIfRecorded: boolean;
+  systemPromptExtra: string;
+
+  llmProvider: LlmProviderType;
+  llmBaseUrl: string;
+  llmModel: string;
+  llmFallbackModels: string[];
+  hasLlmApiKey: boolean;
+  llmTemperature: number;
+  llmCustomHeaders: Record<string, string>;
+
+  openRouterSiteUrl: string;
+  openRouterAppName: string;
+
+  modelProxyUrl: string;
+  modelProxyProfile: string;
+  modelProxyProviderHeader: string;
+  hasModelProxyApiKey: boolean;
+
+  oauthPreset: OAuthProviderPreset;
+  oauthApiProtocol: OAuthApiProtocol;
+  oauthAuthorizeUrl: string;
+  oauthTokenUrl: string;
+  oauthApiBaseUrl: string;
+  oauthClientId: string;
+  hasOauthClientSecret: boolean;
+  oauthScopes: string;
+  oauthAccountLabel: string;
+  oauthConnected: boolean;
+  oauthExpiresAt: string | null;
+
+  clientSttDefault: ClientSttMode;
+  clientWhisperModel: string;
+  serverSttEngine: ServerSttEngine;
+  serverSttUrl: string;
+  hasServerSttApiKey: boolean;
+  serverSttModel: string;
+  whisperCppBinPath: string;
+  whisperCppModelPath: string;
+
+  ttsEngine: TtsEngine;
+  piperBinPath: string;
+  piperModelPath: string;
+  ttsApiUrl: string;
+  hasTtsApiKey: boolean;
+  ttsVoice: string;
+  ttsSpeed: number;
+
+  jiraEnabled: boolean;
+  jiraDeployment: AtlassianDeployment;
+  jiraBaseUrl: string;
+  jiraAuthType: AtlassianAuthType;
+  jiraEmailOrUsername: string;
+  hasJiraToken: boolean;
+  jiraDefaultProjectKey: string;
+  jiraDefaultIssueType: string;
+  jiraAllowSelfSignedTls: boolean;
+
+  confluenceEnabled: boolean;
+  confluenceDeployment: AtlassianDeployment;
+  confluenceBaseUrl: string;
+  confluenceAuthType: AtlassianAuthType;
+  confluenceEmailOrUsername: string;
+  hasConfluenceToken: boolean;
+  confluenceDefaultSpaceKey: string;
+  confluenceAllowSelfSignedTls: boolean;
+
+  poolMode: AgentPoolMode;
+  poolMinWorkers: number;
+  poolMaxWorkers: number;
+  poolDesiredWorkers: number;
+  poolMaxSessionsPerWorker: number;
+  poolScaleUpUtilizationPct: number;
+  poolScaleDownIdleSec: number;
+  poolMaxConcurrentPostProcess: number;
+
+  updatedAt: string;
+}
+
+export interface AiAgentRuntimeConfigDTO extends AiAgentPublicConfigDTO {
+  llmApiKey: string | null;
+  modelProxyApiKey: string | null;
+  oauthClientSecret: string | null;
+  oauthAccessToken: string | null;
+  oauthRefreshToken: string | null;
+  serverSttApiKey: string | null;
+  ttsApiKey: string | null;
+  jiraToken: string | null;
+  confluenceToken: string | null;
+}
+
+export const oauthExchangeSchema = z.object({
+  code: z.string().trim().min(1).max(2000).optional(),
+  state: z.string().trim().min(1).max(256).optional(),
+  directAccessToken: z.string().trim().min(4).max(4000).optional(),
+  directRefreshToken: z.string().trim().max(4000).optional(),
+  expiresInSec: z.number().int().min(60).max(31536000).optional(),
+  accountLabel: z.string().trim().max(120).optional(),
+});
+export type OAuthExchangeInput = z.infer<typeof oauthExchangeSchema>;
+
+export const connectorCreateMeetingSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(2000).optional(),
+  scheduledAt: z.string().datetime(),
+  durationMinutes: z.number().int().min(5).max(480).default(30),
+  participantIds: z.array(z.string().uuid()).max(100).default([]),
+});
+export type ConnectorCreateMeetingInput = z.infer<typeof connectorCreateMeetingSchema>;

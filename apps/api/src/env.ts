@@ -48,6 +48,10 @@ const envSchema = z.object({
   MOCK_AI_AGENT_WEBHOOK_URL: z.string().url().optional(),
   MOCK_AI_AGENT_WEBHOOK_SECRET: z.string().min(16).optional(),
 
+  PLUSHKIN_WEBHOOK_URL: z.string().url().optional(),
+  PLUSHKIN_WEBHOOK_SECRET: z.string().min(16).optional(),
+  AI_CONFIG_ENCRYPTION_KEY: z.string().min(16).optional(),
+
   EXCHANGE_ENCRYPTION_KEY: z.string().min(16).optional(),
 
   VAPID_PUBLIC_KEY: z.string().min(20).optional(),

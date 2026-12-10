@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AudioLines,
   Camera,
   Check,
   Loader2,
@@ -12,12 +13,15 @@ import {
   X,
 } from "lucide-react";
 import {
+  DEFAULT_NOISE_SUPPRESSION,
   pickBrowserAudioOutput,
   playSpeakerTestTone,
   saveMediaConfig,
   useMediaDevicesList,
   type AudioLevelState,
   type BackgroundEffectConfig,
+  type NoiseSuppressionConfig,
+  type NoiseSuppressionMode,
   type PreJoinMediaConfig,
 } from "../lib/mediaStudio";
 
@@ -32,6 +36,8 @@ export interface DeviceSettingsPopoverProps {
   micEnabled: boolean;
   micLevel: AudioLevelState;
   effectBusy?: boolean;
+  noiseBusy?: boolean;
+  noiseWarning?: string | null;
   micBusy?: boolean;
   onRestartMic?: () => void;
   onOpenFullSettings: () => void;
@@ -46,6 +52,8 @@ export function DeviceSettingsPopover({
   micEnabled,
   micLevel,
   effectBusy = false,
+  noiseBusy = false,
+  noiseWarning = null,
   micBusy = false,
   onRestartMic,
   onOpenFullSettings,
@@ -78,6 +86,18 @@ export function DeviceSettingsPopover({
     commitConfig({
       ...config,
       backgroundEffect: nextEffect,
+    });
+  };
+
+  const activeNoise: NoiseSuppressionConfig = config.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION;
+
+  const updateNoiseSuppression = (patch: Partial<NoiseSuppressionConfig>) => {
+    commitConfig({
+      ...config,
+      noiseSuppression: {
+        ...activeNoise,
+        ...patch,
+      },
     });
   };
 
@@ -217,6 +237,87 @@ export function DeviceSettingsPopover({
                   <RefreshCw className={`h-3 w-3 ${micBusy ? "animate-spin" : ""}`} />
                   <span>{micBusy ? "Перезапуск микрофона..." : "Перезапустить микрофон"}</span>
                 </button>
+              )}
+            </div>
+
+            {/* Noise suppression controls */}
+            <div
+              data-testid="mic-noise-suppression-section"
+              className="space-y-2 rounded-xl border border-white/[0.07] bg-[#1C1D20] p-3"
+            >
+              <div className="flex items-center justify-between text-xs text-zinc-300">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <AudioLines className="h-3.5 w-3.5 text-emerald-400" />
+                  Шумоподавление
+                </span>
+                {noiseBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                ) : (
+                  <span className="text-[10px] font-medium text-zinc-400">
+                    {activeNoise.mode === "off"
+                      ? "Выкл"
+                      : activeNoise.mode === "standard"
+                        ? "WebRTC"
+                        : `DSP ${activeNoise.strength}%`}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: "off", label: "Выкл" },
+                    { id: "standard", label: "Стандарт" },
+                    { id: "enhanced", label: "Усиленный" },
+                  ] as const satisfies readonly { id: NoiseSuppressionMode; label: string }[]
+                ).map((item) => {
+                  const selected = activeNoise.mode === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`mic-ns-${item.id}`}
+                      onClick={() => updateNoiseSuppression({ mode: item.id })}
+                      className={`rounded-lg px-2 py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                        selected
+                          ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/50"
+                          : "bg-white/[0.05] text-zinc-300 hover:bg-white/10"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {activeNoise.mode === "enhanced" && (
+                <div className="space-y-1 pt-0.5">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Интенсивность фильтра</span>
+                    <span className="font-mono text-emerald-300">{activeNoise.strength}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    data-testid="mic-ns-strength"
+                    aria-label="Интенсивность шумоподавления"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={activeNoise.strength}
+                    onChange={(e) =>
+                      updateNoiseSuppression({ strength: Number(e.target.value) })
+                    }
+                    className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-white/12 accent-emerald-400"
+                  />
+                </div>
+              )}
+              <p className="text-[10px] leading-snug text-zinc-500">
+                {activeNoise.mode === "off"
+                  ? "Чистый звук без обработки — подходит для музыки и студийных микрофонов."
+                  : activeNoise.mode === "standard"
+                    ? "Встроенное шумоподавление WebRTC с минимальной нагрузкой."
+                    : "Убирает гул, клавиатуру и фоновый шум с помощью локального DSP-фильтра."}
+              </p>
+              {noiseWarning && (
+                <p className="text-[11px] text-amber-300">{noiseWarning}</p>
               )}
             </div>
 

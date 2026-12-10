@@ -103,6 +103,92 @@ export interface ChatFolderDTO {
   updatedAt: string;
 }
 
+export type AgentMode = "passive_notetaker" | "active_voice";
+export type AgentSessionStatus =
+  | "requested"
+  | "joining"
+  | "listening"
+  | "thinking"
+  | "waiting_for_silence"
+  | "speaking"
+  | "summarizing"
+  | "disconnected"
+  | "error";
+
+export interface RegisteredAgentDTO {
+  id: string;
+  slug: string;
+  displayName: string;
+  defaultMode: AgentMode;
+  enabled: boolean;
+}
+
+export interface ActiveAgentSessionDTO {
+  sessionId: string;
+  agentId: string;
+  displayName: string;
+  mode: AgentMode;
+  status: AgentSessionStatus;
+  detail?: string | null;
+}
+
+export interface TranscriptUtteranceDTO {
+  id: string;
+  meetingId: string;
+  speakerName: string;
+  text: string;
+  source: string;
+  wakeWordDetected: boolean;
+  wakeCommand: string | null;
+  startedAt: string;
+}
+
+export interface AgentHeartbeatEventDTO {
+  meetingId: string;
+  sessionId: string;
+  agentName: string;
+  tickNumber: number;
+  summary: string;
+  decision: "silent" | "speak" | "act" | "speak_and_act";
+  confidence: number;
+  reason: string;
+  timestamp: string;
+}
+
+export interface AgentToolExecutionDTO {
+  id: string;
+  meetingId: string | null;
+  toolName: string;
+  provider: "jira" | "confluence" | "comms";
+  status: "ok" | "error";
+  summary: string;
+  url: string | null;
+  createdAt: string;
+}
+
+export interface AgentSpeechEventDTO {
+  meetingId: string;
+  sessionId: string;
+  speechId: string;
+  agentName: string;
+  text: string;
+  priority: "direct" | "heartbeat";
+  createdAt: string;
+}
+
+export interface AgentPoolStatusDTO {
+  available: boolean;
+  poolMode: "auto" | "manual";
+  minWorkers: number;
+  maxWorkers: number;
+  activeWorkers: number;
+  totalActiveSessions: number;
+  totalCapacity: number;
+  utilizationPct: number;
+  totalMemoryRssMb: number;
+  error?: string;
+}
+
 export interface MeetingSummary {
   id: string;
   conversationId: string;
@@ -118,6 +204,7 @@ export interface MeetingSummary {
   lobbyEnabled: boolean;
   isOrganizer: boolean;
   createdAt: string;
+  activeAgentSession?: ActiveAgentSessionDTO | null;
 }
 
 export interface CalendarEventDTO {

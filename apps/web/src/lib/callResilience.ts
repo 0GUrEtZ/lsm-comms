@@ -16,6 +16,11 @@ import {
 } from "livekit-client";
 import type { ClientToServerEvents, ServerToClientEvents } from "@lsm/shared";
 import type { PreJoinMediaConfig } from "./mediaStudio";
+import {
+  buildAudioCaptureOptions,
+  DEFAULT_NOISE_SUPPRESSION,
+  type NoiseSuppressionConfig,
+} from "./noiseSuppression";
 
 const ACTIVE_CALL_RECOVERY_KEY = "lsm_comms_active_call_recovery_v1";
 const ACTIVE_CALL_RECOVERY_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -102,7 +107,9 @@ export class MobileResilientReconnectPolicy implements ReconnectPolicy {
   }
 }
 
-export function createMobileRoomOptions(): RoomOptions {
+export function createMobileRoomOptions(
+  noiseSuppression: NoiseSuppressionConfig = DEFAULT_NOISE_SUPPRESSION,
+): RoomOptions {
   return {
     singlePeerConnection: false,
     adaptiveStream: true,
@@ -115,12 +122,7 @@ export function createMobileRoomOptions(): RoomOptions {
     // on user leave and React unmount instead.
     disconnectOnPageLeave: false,
     reconnectPolicy: new MobileResilientReconnectPolicy(),
-    audioCaptureDefaults: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-      voiceIsolation: true,
-    },
+    audioCaptureDefaults: buildAudioCaptureOptions(noiseSuppression),
     publishDefaults: {
       audioPreset: AudioPresets.speech,
       dtx: true,
@@ -281,6 +283,7 @@ export async function enableMicrophoneResilient(
   room: Room,
   opts: {
     deviceId?: string;
+    noiseSuppression?: NoiseSuppressionConfig;
     forceRecreate?: boolean;
     timeoutMs?: number;
   } = {},
@@ -311,13 +314,8 @@ export async function enableMicrophoneResilient(
     await cleanupBrokenPublication(room, existingPub, 4_000);
   }
 
-  const buildCaptureOpts = (deviceId?: string): AudioCaptureOptions => ({
-    echoCancellation: true,
-    noiseSuppression: true,
-    autoGainControl: true,
-    voiceIsolation: true,
-    ...(deviceId ? { deviceId } : {}),
-  });
+  const buildCaptureOpts = (deviceId?: string): AudioCaptureOptions =>
+    buildAudioCaptureOptions(opts.noiseSuppression ?? DEFAULT_NOISE_SUPPRESSION, deviceId);
 
   const attemptEnable = async (deviceId?: string): Promise<void> => {
     await withTimeout(

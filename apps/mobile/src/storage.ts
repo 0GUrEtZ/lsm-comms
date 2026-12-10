@@ -5,7 +5,12 @@ export const DEFAULT_SERVER_URL = "https://comms.countryclub.dev";
 const KEY_SERVER_URL = "lsm_comms_server_url";
 const KEY_AUTH_TOKEN = "lsm_comms_auth_token";
 const KEY_ACTIVE_CALL_RECOVERY = "lsm_comms_active_call_recovery_v1";
+const KEY_NOISE_SUPPRESSION_MODE = "lsm_comms_noise_suppression_mode_v1";
 const ACTIVE_CALL_RECOVERY_TTL_MS = 4 * 60 * 60 * 1000;
+
+export type MobileNoiseSuppressionMode = "off" | "standard" | "enhanced";
+
+export const DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE: MobileNoiseSuppressionMode = "standard";
 
 export interface ActiveCallRecoveryState {
   kind: "direct_call" | "meeting";
@@ -122,4 +127,27 @@ export async function loadActiveCallRecovery(): Promise<ActiveCallRecoveryState 
 
 export async function clearActiveCallRecovery(): Promise<void> {
   await writeKey(KEY_ACTIVE_CALL_RECOVERY, null);
+}
+
+export async function getNoiseSuppressionMode(): Promise<MobileNoiseSuppressionMode> {
+  const raw = await readKey(KEY_NOISE_SUPPRESSION_MODE);
+  if (raw === "off" || raw === "standard" || raw === "enhanced") {
+    return raw;
+  }
+  return DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE;
+}
+
+export async function saveNoiseSuppressionMode(
+  mode: MobileNoiseSuppressionMode,
+): Promise<void> {
+  await writeKey(KEY_NOISE_SUPPRESSION_MODE, mode);
+}
+
+export function buildMobileAudioCaptureOptions(mode: MobileNoiseSuppressionMode) {
+  return {
+    echoCancellation: true,
+    autoGainControl: true,
+    noiseSuppression: mode !== "off",
+    voiceIsolation: mode === "enhanced",
+  };
 }

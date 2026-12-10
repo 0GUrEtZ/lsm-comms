@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import Fastify from "fastify";
@@ -7,6 +8,7 @@ import { aiAgents } from "./db/schema.js";
 import { env } from "./env.js";
 import { attachSocketServer } from "./realtime/socket.js";
 import { registerAdminRoutes } from "./routes/admin.js";
+import { registerAiConfigRoutes } from "./routes/ai-config.js";
 import { registerAttachmentRoutes } from "./routes/attachments.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerCallRoutes } from "./routes/calls.js";
@@ -24,7 +26,49 @@ import { startWebhookRetryDispatcher } from "./services/ai-connector.js";
 import { startScheduledMessagesDispatcher } from "./services/scheduler.js";
 import { startExchangeBackgroundSync } from "./services/exchange-sync.js";
 
-async function seedDefaultMockAgent(): Promise<void> {
+async function seedDefaultAgents(): Promise<void> {
+  // 1. Встроенный ИИ-агент «Плюшкин» (apps/ai-agent)
+  const plushkinUrl =
+    env.PLUSHKIN_WEBHOOK_URL ??
+    (process.env.NODE_ENV !== "production" ? "http://localhost:4150/v1/lsm-hook" : undefined);
+  const plushkinSecret =
+    env.PLUSHKIN_WEBHOOK_SECRET ??
+    (process.env.NODE_ENV === "production"
+      ? createHash("sha256").update(`lsm-plushkin-secret:${env.JWT_SECRET}`, "utf8").digest("hex")
+      : "dev_plushkin_webhook_secret_change_me");
+
+  if (plushkinUrl && plushkinSecret) {
+    const existingPlushkin = await db
+      .select()
+      .from(aiAgents)
+      .where(eq(aiAgents.slug, "plushkin"))
+      .limit(1);
+
+    if (existingPlushkin.length === 0) {
+      await db.insert(aiAgents).values({
+        slug: "plushkin",
+        displayName: "Плюшкин (ИИ-ассистент)",
+        webhookUrl: plushkinUrl,
+        webhookSecret: plushkinSecret,
+        capabilities: ["voice_listen", "voice_speak", "chat_read", "chat_write", "recording_read"],
+        defaultMode: "active_voice",
+        enabled: true,
+      });
+    } else if (
+      existingPlushkin[0]!.webhookUrl !== plushkinUrl ||
+      existingPlushkin[0]!.webhookSecret !== plushkinSecret
+    ) {
+      await db
+        .update(aiAgents)
+        .set({
+          webhookUrl: plushkinUrl,
+          webhookSecret: plushkinSecret,
+        })
+        .where(eq(aiAgents.id, existingPlushkin[0]!.id));
+    }
+  }
+
+  // 2. Эталонный Mock AI Agent (для существующих PoC/E2E проверок коннектора)
   if (!env.MOCK_AI_AGENT_WEBHOOK_URL || !env.MOCK_AI_AGENT_WEBHOOK_SECRET) {
     return;
   }
@@ -99,6 +143,7 @@ async function main(): Promise<void> {
 
   await registerAuthRoutes(app);
   await registerAdminRoutes(app);
+  await registerAiConfigRoutes(app);
   await registerMeetingRoutes(app);
   await registerMessengerRoutes(app);
   await registerFolderRoutes(app);
@@ -118,11 +163,11 @@ async function main(): Promise<void> {
   startExchangeBackgroundSync();
 
   try {
-    await seedDefaultMockAgent();
+    await seedDefaultAgents();
   } catch (err) {
     app.log.warn(
       { err },
-      "Skipping mock AI agent seed (run `pnpm db:push` after PostgreSQL starts)",
+      "Skipping default AI agents seed (run `pnpm db:push` after PostgreSQL starts)",
     );
   }
 

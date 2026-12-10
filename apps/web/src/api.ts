@@ -4,7 +4,11 @@ import type {
   AdminUpdateAgentInput,
   AdminUpdateUserInput,
   AdminUserDTO,
+  AgentHeartbeatEventDTO,
   AgentMode,
+  AgentPoolStatusDTO,
+  AgentToolExecutionDTO,
+  AiAgentPublicConfigDTO,
   AttachmentDTO,
   AuditLogDTO,
   CallInviteDTO,
@@ -19,7 +23,10 @@ import type {
   ChatMessageDTO,
   ClientReleaseChannel,
   ClientReleaseDTO,
+  ClientSttMode,
   LatestClientReleasesDTO,
+  OAuthExchangeInput,
+  OAuthProviderPreset,
   ScheduledMessageDTO,
   ConnectExchangeInput,
   ConversationMemberDTO,
@@ -56,8 +63,14 @@ import type {
   RecordingDTO,
   RecordingMode,
   RegisterAgentInput,
+  RoomFloorUpdateInput,
+  ScaleAgentPoolInput,
   SendExchangeMailInput,
+  SubmitTranscriptUtteranceInput,
   SystemSettingsDTO,
+  TranscriptUtteranceDTO,
+  TtsEngine,
+  UpdateAiAgentConfigInput,
   UpdateClientReleaseInput,
   UpdateMeetingInput,
   UpdateMeetingOccurrenceInput,
@@ -66,6 +79,28 @@ import type {
   UpsertPushSubscriptionInput,
   WebhookDeliveryDTO,
 } from "@lsm/shared";
+
+export interface OAuthPresetDTO {
+  id: OAuthProviderPreset;
+  label: string;
+  description: string;
+  apiProtocol: "openai" | "anthropic" | "gemini";
+  authorizeUrl: string;
+  tokenUrl: string;
+  apiBaseUrl: string;
+  defaultScopes: string;
+  defaultModel: string;
+}
+
+export interface AiClientSettingsDTO {
+  agentName: string;
+  wakeWords: string[];
+  clientSttDefault: ClientSttMode;
+  clientWhisperModel: string;
+  heartbeatIntervalSec: number;
+  silenceWaitMs: number;
+  ttsEngine: TtsEngine;
+}
 
 export interface RegisteredAgentDTO {
   id: string;
@@ -1143,4 +1178,115 @@ export const api = {
 
   deleteAdminRelease: (token: string, releaseId: string) =>
     request<{ ok: boolean }>(`/api/v1/admin/releases/${releaseId}`, { method: "DELETE" }, token),
+
+  // --- Phase 4: ИИ-агент «Плюшкин», локализованный STT, Floor Control и Админ-настройки ---
+  getAiClientSettings: () => request<AiClientSettingsDTO>("/api/v1/ai/client-settings"),
+
+  submitTranscriptUtterance: (
+    token: string,
+    meetingId: string,
+    body: SubmitTranscriptUtteranceInput,
+  ) =>
+    request<{ utterance: TranscriptUtteranceDTO }>(
+      `/api/v1/meetings/${meetingId}/transcript/utterances`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  getMeetingTranscript: (token: string, meetingId: string) =>
+    request<{
+      segments: TranscriptUtteranceDTO[];
+      latestHeartbeat: AgentHeartbeatEventDTO | null;
+      toolLogs: AgentToolExecutionDTO[];
+    }>(`/api/v1/meetings/${meetingId}/transcript`, {}, token),
+
+  updateAgentFloor: (token: string, meetingId: string, body: RoomFloorUpdateInput) =>
+    request<{ ok: boolean }>(
+      `/api/v1/meetings/${meetingId}/agent/floor`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  stopAgentSpeech: (token: string, meetingId: string) =>
+    request<{ ok: boolean }>(
+      `/api/v1/meetings/${meetingId}/agent/stop-speech`,
+      { method: "POST" },
+      token,
+    ),
+
+  switchAgentMode: (token: string, meetingId: string, mode: AgentMode) =>
+    request<{ ok: boolean; mode: AgentMode }>(
+      `/api/v1/meetings/${meetingId}/agent/mode`,
+      { method: "POST", body: JSON.stringify({ mode }) },
+      token,
+    ),
+
+  getAdminAiConfig: (token: string) =>
+    request<{ config: AiAgentPublicConfigDTO; oauthPresets: OAuthPresetDTO[] }>(
+      "/api/v1/admin/ai-config",
+      {},
+      token,
+    ),
+
+  updateAdminAiConfig: (token: string, body: UpdateAiAgentConfigInput) =>
+    request<{ config: AiAgentPublicConfigDTO }>(
+      "/api/v1/admin/ai-config",
+      { method: "PUT", body: JSON.stringify(body) },
+      token,
+    ),
+
+  testAdminAiLlm: (token: string) =>
+    request<{ ok: boolean; provider?: string; model?: string; detail?: string; error?: string }>(
+      "/api/v1/admin/ai-config/test-llm",
+      { method: "POST" },
+      token,
+    ),
+
+  testAdminAiJira: (token: string) =>
+    request<{ ok: boolean; deployment?: string; account?: string; detail?: string; error?: string }>(
+      "/api/v1/admin/ai-config/test-jira",
+      { method: "POST" },
+      token,
+    ),
+
+  testAdminAiConfluence: (token: string) =>
+    request<{ ok: boolean; deployment?: string; detail?: string; error?: string }>(
+      "/api/v1/admin/ai-config/test-confluence",
+      { method: "POST" },
+      token,
+    ),
+
+  startAdminAiOAuth: (token: string) =>
+    request<{ authorizeUrl: string; state: string; redirectUri: string }>(
+      "/api/v1/admin/ai-config/oauth/start",
+      { method: "POST" },
+      token,
+    ),
+
+  exchangeAdminAiOAuth: (token: string, body: OAuthExchangeInput) =>
+    request<{ ok: boolean; config: AiAgentPublicConfigDTO }>(
+      "/api/v1/admin/ai-config/oauth/exchange",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  disconnectAdminAiOAuth: (token: string) =>
+    request<{ ok: boolean; config: AiAgentPublicConfigDTO }>(
+      "/api/v1/admin/ai-config/oauth/disconnect",
+      { method: "POST" },
+      token,
+    ),
+
+  getAdminAiToolLogs: (token: string) =>
+    request<{ logs: AgentToolExecutionDTO[] }>("/api/v1/admin/ai-config/tool-logs", {}, token),
+
+  getAdminAiPool: (token: string) =>
+    request<{ pool: AgentPoolStatusDTO }>("/api/v1/admin/ai-config/pool", {}, token),
+
+  scaleAdminAiPool: (token: string, body: ScaleAgentPoolInput) =>
+    request<{ ok: boolean; pool: AgentPoolStatusDTO }>(
+      "/api/v1/admin/ai-config/pool/scale",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
 };

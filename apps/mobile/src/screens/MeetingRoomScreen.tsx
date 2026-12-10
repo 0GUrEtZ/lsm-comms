@@ -29,8 +29,27 @@ import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
 import { mobileApi, resolveLivekitUrlForDevice } from "../api";
 import { attachMobileAppStateRecovery, setMobileKeepScreenOn } from "../callResilience";
+import {
+  buildMobileAudioCaptureOptions,
+  DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
+  getNoiseSuppressionMode,
+  saveNoiseSuppressionMode,
+  type MobileNoiseSuppressionMode,
+} from "../storage";
 import { COLORS, getAvatarColor, getInitials } from "../theme";
-import type { ActiveCallState, CallInviteDTO, PublicUser } from "../types";
+import type {
+  ActiveAgentSessionDTO,
+  ActiveCallState,
+  AgentHeartbeatEventDTO,
+  AgentMode,
+  AgentSpeechEventDTO,
+  AgentToolExecutionDTO,
+  CallInviteDTO,
+  PublicUser,
+  RegisteredAgentDTO,
+  TranscriptUtteranceDTO,
+} from "../types";
+import { PlushkinModal } from "../components/PlushkinModal";
 import { ChatDetailScreen } from "./ChatDetailScreen";
 
 interface MeetingRoomScreenProps {
@@ -91,10 +110,15 @@ function RoomContent({
   onCancelInvite,
   onOpenInvite,
   onOpenChat,
+  onOpenPlushkin,
+  hasActiveAgent,
+  onFloorUpdate,
   onMinimize,
   onExpand,
   onLeave,
   onParticipantsChange,
+  noiseMode,
+  onChangeNoiseMode,
 }: {
   title: string;
   directCallRinging: boolean;
@@ -108,10 +132,15 @@ function RoomContent({
   onCancelInvite: (inviteId: string) => void;
   onOpenInvite: () => void;
   onOpenChat: () => void;
+  onOpenPlushkin: () => void;
+  hasActiveAgent: boolean;
+  onFloorUpdate: (speakingIdentities: string[]) => void;
   onMinimize: () => void;
   onExpand: () => void;
   onLeave: () => void;
   onParticipantsChange: (identities: string[]) => void;
+  noiseMode: MobileNoiseSuppressionMode;
+  onChangeNoiseMode: (mode: MobileNoiseSuppressionMode) => void;
 }) {
   const room = useRoomContext();
   const participants = useParticipants();
@@ -120,11 +149,15 @@ function RoomContent({
   });
   const { localParticipant, isMicrophoneEnabled, isCameraEnabled } = useLocalParticipant();
   const [speakerEnabled, setSpeakerEnabled] = useState(true);
+  const [micSettingsOpen, setMicSettingsOpen] = useState(false);
+  const [noiseApplying, setNoiseApplying] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
 
   const desiredMicRef = useRef(initialAudio);
   const desiredCamRef = useRef(initialVideo);
+  const noiseModeRef = useRef<MobileNoiseSuppressionMode>(noiseMode);
+  noiseModeRef.current = noiseMode;
   const syncInFlightRef = useRef(false);
 
   useEffect(() => {
@@ -144,7 +177,9 @@ function RoomContent({
         const micPub = localParticipant.getTrackPublication(Track.Source.Microphone);
         const mst = micPub?.track?.mediaStreamTrack;
         if (!micPub || micPub.isMuted || !mst || mst.readyState !== "live") {
-          await localParticipant.setMicrophoneEnabled(true).catch(() => {});
+          await localParticipant
+            .setMicrophoneEnabled(true, buildMobileAudioCaptureOptions(noiseModeRef.current))
+            .catch(() => {});
         }
       }
       if (desiredCamRef.current) {
@@ -173,12 +208,18 @@ function RoomContent({
     room.on(RoomEvent.Reconnecting, handleReconnecting);
     room.on(RoomEvent.Reconnected, handleReconnected);
     room.on(RoomEvent.Connected, handleConnected);
+    const handleActiveSpeakers = (speakers: Array<{ identity: string }>) => {
+      const humans = speakers.map((s) => s.identity).filter((id) => !id.startsWith("agent:"));
+      onFloorUpdate(humans);
+    };
+    room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
     return () => {
       room.off(RoomEvent.Reconnecting, handleReconnecting);
       room.off(RoomEvent.Reconnected, handleReconnected);
       room.off(RoomEvent.Connected, handleConnected);
+      room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
     };
-  }, [room, resyncLocalMedia, onSyncInvites]);
+  }, [room, resyncLocalMedia, onSyncInvites, onFloorUpdate]);
 
   useEffect(() => {
     return attachMobileAppStateRecovery(socket, () => {
@@ -192,7 +233,48 @@ function RoomContent({
   const toggleMic = async () => {
     const next = !isMicrophoneEnabled;
     desiredMicRef.current = next;
-    await localParticipant.setMicrophoneEnabled(next);
+    if (next) {
+      await localParticipant.setMicrophoneEnabled(
+        true,
+        buildMobileAudioCaptureOptions(noiseModeRef.current),
+      );
+    } else {
+      await localParticipant.setMicrophoneEnabled(false);
+    }
+  };
+
+  const handleSelectNoiseMode = async (nextMode: MobileNoiseSuppressionMode) => {
+    if (noiseApplying) return;
+    setNoiseApplying(true);
+    noiseModeRef.current = nextMode;
+    onChangeNoiseMode(nextMode);
+    try {
+      await saveNoiseSuppressionMode(nextMode);
+      try {
+        await AudioSession.configureAudio({
+          android: {
+            preferredOutputList: speakerEnabled ? ["speaker", "earpiece"] : ["earpiece", "speaker"],
+            audioTypeOptions:
+              nextMode === "off"
+                ? AndroidAudioTypePresets.media
+                : AndroidAudioTypePresets.communication,
+          },
+          ios: {
+            defaultOutput: speakerEnabled ? "speaker" : "earpiece",
+          },
+        });
+      } catch {
+        // Ignore on unsupported devices
+      }
+      if (isMicrophoneEnabled && desiredMicRef.current) {
+        await localParticipant.setMicrophoneEnabled(false).catch(() => {});
+        await localParticipant
+          .setMicrophoneEnabled(true, buildMobileAudioCaptureOptions(nextMode))
+          .catch(() => {});
+      }
+    } finally {
+      setNoiseApplying(false);
+    }
   };
 
   const toggleCam = async () => {
@@ -393,6 +475,16 @@ function RoomContent({
             </View>
           )}
         </Pressable>
+        <Pressable
+          testID="call-plushkin-open-btn"
+          style={[
+            styles.headerChatBtn,
+            hasActiveAgent && { backgroundColor: "rgba(139, 92, 246, 0.4)" },
+          ]}
+          onPress={onOpenPlushkin}
+        >
+          <Ionicons name="sparkles-outline" size={18} color={hasActiveAgent ? "#ddd6fe" : "#fff"} />
+        </Pressable>
         <Pressable style={styles.headerChatBtn} onPress={onOpenChat}>
           <Ionicons name="chatbubble-ellipses-outline" size={18} color="#fff" />
           <Text style={styles.headerChatText}>Чат</Text>
@@ -557,6 +649,14 @@ function RoomContent({
         </Pressable>
 
         <Pressable
+          testID="call-mic-settings-btn"
+          style={[styles.ctrlBtn, noiseMode === "enhanced" && styles.ctrlBtnActive]}
+          onPress={() => setMicSettingsOpen(true)}
+        >
+          <Ionicons name="options-outline" size={22} color="#fff" />
+        </Pressable>
+
+        <Pressable
           testID="call-hangup-btn"
           style={[styles.ctrlBtn, styles.hangupBtn]}
           onPress={onLeave}
@@ -569,6 +669,153 @@ function RoomContent({
           />
         </Pressable>
       </View>
+
+      <Modal
+        visible={micSettingsOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMicSettingsOpen(false)}
+      >
+        <Pressable
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(0,0,0,0.6)",
+            justifyContent: "flex-end",
+          }}
+          onPress={() => setMicSettingsOpen(false)}
+        >
+          <Pressable
+            style={{
+              backgroundColor: COLORS.surface,
+              borderTopLeftRadius: 20,
+              borderTopRightRadius: 20,
+              padding: 18,
+              borderTopWidth: 1,
+              borderColor: COLORS.surfaceBorder,
+              gap: 14,
+            }}
+            onPress={() => {}}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Ionicons name="mic-outline" size={18} color="#6ee7b7" />
+                <Text style={{ color: COLORS.text, fontSize: 16, fontWeight: "700" }}>
+                  Настройки микрофона
+                </Text>
+              </View>
+              <Pressable onPress={() => setMicSettingsOpen(false)} hitSlop={8}>
+                <Ionicons name="close" size={22} color={COLORS.textMuted} />
+              </Pressable>
+            </View>
+
+            <View style={{ gap: 8 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <Text style={{ color: COLORS.textMuted, fontSize: 12, fontWeight: "600" }}>
+                  Шумоподавление
+                </Text>
+                {noiseApplying ? (
+                  <ActivityIndicator size="small" color="#6ee7b7" />
+                ) : (
+                  <Text style={{ color: "#6ee7b7", fontSize: 12, fontWeight: "600" }}>
+                    {noiseMode === "off"
+                      ? "Выкл"
+                      : noiseMode === "standard"
+                        ? "Стандарт"
+                        : "Усиленный"}
+                  </Text>
+                )}
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                {(
+                  [
+                    { id: "off", label: "Выкл" },
+                    { id: "standard", label: "Стандарт" },
+                    { id: "enhanced", label: "Усиленный" },
+                  ] as const
+                ).map((item) => {
+                  const selected = noiseMode === item.id;
+                  return (
+                    <Pressable
+                      key={item.id}
+                      testID={`call-ns-${item.id}`}
+                      disabled={noiseApplying}
+                      onPress={() => void handleSelectNoiseMode(item.id)}
+                      style={{
+                        flex: 1,
+                        paddingVertical: 10,
+                        borderRadius: 12,
+                        alignItems: "center",
+                        backgroundColor: selected ? "rgba(16,185,129,0.22)" : COLORS.bg,
+                        borderWidth: 1,
+                        borderColor: selected ? "rgba(52,211,153,0.7)" : COLORS.surfaceBorder,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: selected ? "#6ee7b7" : COLORS.text,
+                          fontSize: 13,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {item.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={{ color: COLORS.textMuted, fontSize: 12, lineHeight: 17 }}>
+                {noiseMode === "off"
+                  ? "Без фильтрации — подходит для музыки и тихих помещений."
+                  : noiseMode === "standard"
+                    ? "Встроенное шумоподавление WebRTC с минимальной нагрузкой."
+                    : "Аппаратная изоляция голоса ОС (Voice Isolation + режим голосовой связи)."}
+              </Text>
+            </View>
+
+            <Pressable
+              onPress={() => void toggleSpeaker()}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: 12,
+                borderRadius: 12,
+                backgroundColor: COLORS.bg,
+                borderWidth: 1,
+                borderColor: COLORS.surfaceBorder,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                <Ionicons
+                  name={speakerEnabled ? "volume-high" : "ear-outline"}
+                  size={18}
+                  color={COLORS.text}
+                />
+                <Text style={{ color: COLORS.text, fontSize: 14, fontWeight: "600" }}>
+                  Вывод звука: {speakerEnabled ? "Громкая связь" : "Разговорный динамик"}
+                </Text>
+              </View>
+              <Text style={{ color: COLORS.primary, fontSize: 12, fontWeight: "600" }}>
+                Переключить
+              </Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -585,16 +832,201 @@ export function MeetingRoomScreen({
   onLeave,
 }: MeetingRoomScreenProps) {
   const [permissionsReady, setPermissionsReady] = useState(Platform.OS !== "android");
+  const [noiseMode, setNoiseMode] = useState<MobileNoiseSuppressionMode>(
+    DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
+  );
   const [chatOpen, setChatOpen] = useState(false);
+  const [plushkinOpen, setPlushkinOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteQuery, setInviteQuery] = useState("");
   const [inviteUsers, setInviteUsers] = useState<PublicUser[]>([]);
   const [inviteLoading, setInviteLoading] = useState(false);
   const [callInvites, setCallInvites] = useState<CallInviteDTO[]>([]);
   const [participantIdentities, setParticipantIdentities] = useState<string[]>([]);
+  const [agents, setAgents] = useState<RegisteredAgentDTO[]>([]);
+  const [activeAgent, setActiveAgent] = useState<ActiveAgentSessionDTO | null>(
+    callState.session.meeting.activeAgentSession ?? null,
+  );
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [transcriptSegments, setTranscriptSegments] = useState<TranscriptUtteranceDTO[]>([]);
+  const [latestHeartbeat, setLatestHeartbeat] = useState<AgentHeartbeatEventDTO | null>(null);
+  const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
+  const [lastSpeechBanner, setLastSpeechBanner] = useState<AgentSpeechEventDTO | null>(null);
   const startedAtRef = useRef(Date.now());
+  const activeAgentRef = useRef(activeAgent);
+  activeAgentRef.current = activeAgent;
 
   const callSessionId = callState.session.meeting.id;
+  const conversationId = callState.session.meeting.conversationId;
+  const isHost = callState.session.meeting.isOrganizer;
+
+  useEffect(() => {
+    void mobileApi
+      .listAgents(serverUrl, token)
+      .then((res) => setAgents(res.agents))
+      .catch(() => {});
+    void mobileApi
+      .getMeetingTranscript(serverUrl, token, callSessionId)
+      .then((res) => {
+        setTranscriptSegments(res.segments);
+        if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
+        setToolLogs(res.toolLogs);
+      })
+      .catch(() => {});
+  }, [callSessionId, serverUrl, token]);
+
+  useEffect(() => {
+    if (!socket) return;
+    const joinConv = () => {
+      socket.emit("conversation:join", conversationId);
+    };
+    if (socket.connected) joinConv();
+
+    const onAgentStatus = (ev: {
+      meetingId: string;
+      sessionId: string;
+      agentId: string;
+      displayName: string;
+      mode: AgentMode;
+      status: ActiveAgentSessionDTO["status"];
+      detail?: string | null;
+    }) => {
+      if (ev.meetingId !== callSessionId) return;
+      if (ev.status === "disconnected" || ev.status === "error") {
+        setActiveAgent(null);
+      } else {
+        setActiveAgent({
+          sessionId: ev.sessionId,
+          agentId: ev.agentId,
+          displayName: ev.displayName,
+          mode: ev.mode,
+          status: ev.status,
+          detail: ev.detail ?? null,
+        });
+      }
+    };
+    const onSegment = (seg: TranscriptUtteranceDTO) => {
+      if (seg.meetingId !== callSessionId) return;
+      setTranscriptSegments((prev) =>
+        prev.some((s) => s.id === seg.id) ? prev : [...prev.slice(-149), seg],
+      );
+    };
+    const onHeartbeat = (hb: AgentHeartbeatEventDTO) => {
+      if (hb.meetingId !== callSessionId) return;
+      setLatestHeartbeat(hb);
+    };
+    const onToolLog = (log: AgentToolExecutionDTO) => {
+      if (log.meetingId !== callSessionId) return;
+      setToolLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)].slice(0, 30));
+    };
+    const onSpeech = (sp: AgentSpeechEventDTO) => {
+      if (sp.meetingId !== callSessionId) return;
+      setLastSpeechBanner(sp);
+      setTimeout(() => {
+        setLastSpeechBanner((cur) => (cur?.speechId === sp.speechId ? null : cur));
+      }, 7000);
+    };
+    const onSpeechCancel = (ev: { meetingId: string }) => {
+      if (ev.meetingId !== callSessionId) return;
+      setLastSpeechBanner(null);
+    };
+
+    socket.on("connect", joinConv);
+    socket.on("meeting:agent_status", onAgentStatus);
+    socket.on("meeting:transcript_segment", onSegment);
+    socket.on("meeting:agent_heartbeat", onHeartbeat);
+    socket.on("meeting:agent_tool_log", onToolLog);
+    socket.on("meeting:agent_speech", onSpeech);
+    socket.on("meeting:agent_speech_cancel", onSpeechCancel);
+
+    return () => {
+      socket.off("connect", joinConv);
+      socket.off("meeting:agent_status", onAgentStatus);
+      socket.off("meeting:transcript_segment", onSegment);
+      socket.off("meeting:agent_heartbeat", onHeartbeat);
+      socket.off("meeting:agent_tool_log", onToolLog);
+      socket.off("meeting:agent_speech", onSpeech);
+      socket.off("meeting:agent_speech_cancel", onSpeechCancel);
+    };
+  }, [callSessionId, conversationId, socket]);
+
+  const handleFloorUpdate = useCallback(
+    (speakingIdentities: string[]) => {
+      if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") return;
+      const bargeIn =
+        activeAgentRef.current.status === "speaking" && speakingIdentities.length > 0;
+      void mobileApi
+        .updateAgentFloor(serverUrl, token, callSessionId, {
+          speakingIdentities,
+          bargeIn,
+        })
+        .catch(() => {});
+    },
+    [callSessionId, serverUrl, token],
+  );
+
+  const handleInviteAgent = useCallback(
+    async (mode: AgentMode) => {
+      if (agentBusy) return;
+      const target = agents.find((a) => a.slug === "plushkin") ?? agents[0];
+      if (!target) return;
+      setAgentBusy(true);
+      try {
+        const res = await mobileApi.inviteAgent(serverUrl, token, callSessionId, target.id, mode);
+        setActiveAgent({
+          sessionId: res.session.id,
+          agentId: target.id,
+          displayName: target.displayName,
+          mode,
+          status: "requested",
+        });
+      } finally {
+        setAgentBusy(false);
+      }
+    },
+    [agentBusy, agents, callSessionId, serverUrl, token],
+  );
+
+  const handleSwitchAgentMode = useCallback(
+    async (mode: AgentMode) => {
+      if (agentBusy || !activeAgent || activeAgent.mode === mode) return;
+      setAgentBusy(true);
+      try {
+        await mobileApi.switchAgentMode(serverUrl, token, callSessionId, mode);
+        setActiveAgent((prev) => (prev ? { ...prev, mode } : prev));
+      } finally {
+        setAgentBusy(false);
+      }
+    },
+    [activeAgent, agentBusy, callSessionId, serverUrl, token],
+  );
+
+  const handleDisconnectAgent = useCallback(async () => {
+    if (agentBusy || !activeAgent) return;
+    setAgentBusy(true);
+    try {
+      await mobileApi.disconnectAgent(serverUrl, token, callSessionId, activeAgent.sessionId);
+      setActiveAgent(null);
+    } finally {
+      setAgentBusy(false);
+    }
+  }, [activeAgent, agentBusy, callSessionId, serverUrl, token]);
+
+  const handleStopAgentSpeech = useCallback(() => {
+    setLastSpeechBanner(null);
+    void mobileApi.stopAgentSpeech(serverUrl, token, callSessionId).catch(() => {});
+  }, [callSessionId, serverUrl, token]);
+
+  const handleSendMobileUtterance = useCallback(
+    async (text: string) => {
+      await mobileApi.submitTranscriptUtterance(serverUrl, token, callSessionId, {
+        text,
+        source: "client_mobile",
+        forceDirect: true,
+      });
+    },
+    [callSessionId, serverUrl, token],
+  );
 
   const refreshInvites = useCallback(() => {
     void mobileApi
@@ -741,11 +1173,16 @@ export function MeetingRoomScreen({
         }
       }
       if (active) setPermissionsReady(true);
+      const savedNoiseMode = await getNoiseSuppressionMode();
+      if (active) setNoiseMode(savedNoiseMode);
       try {
         await AudioSession.configureAudio({
           android: {
             preferredOutputList: ["speaker", "earpiece"],
-            audioTypeOptions: AndroidAudioTypePresets.communication,
+            audioTypeOptions:
+              savedNoiseMode === "off"
+                ? AndroidAudioTypePresets.media
+                : AndroidAudioTypePresets.communication,
           },
           ios: {
             defaultOutput: "speaker",
@@ -805,7 +1242,10 @@ export function MeetingRoomScreen({
         connect={true}
         audio={callState.initialAudio}
         video={callState.initialVideo}
-        options={{ adaptiveStream: true }}
+        options={{
+          adaptiveStream: true,
+          audioCaptureDefaults: buildMobileAudioCaptureOptions(noiseMode),
+        }}
         onDisconnected={() => {
           // Leave handled explicitly by button or call:ended socket event
         }}
@@ -823,12 +1263,58 @@ export function MeetingRoomScreen({
           onCancelInvite={(id) => void handleCancelInvite(id)}
           onOpenInvite={() => setInviteOpen(true)}
           onOpenChat={() => setChatOpen(true)}
+          onOpenPlushkin={() => setPlushkinOpen(true)}
+          hasActiveAgent={Boolean(activeAgent)}
+          onFloorUpdate={handleFloorUpdate}
           onMinimize={onMinimize}
           onExpand={onExpand}
           onLeave={onLeave}
           onParticipantsChange={setParticipantIdentities}
+          noiseMode={noiseMode}
+          onChangeNoiseMode={setNoiseMode}
         />
       </LiveKitRoom>
+
+      {!minimized && lastSpeechBanner && (
+        <Pressable
+          onPress={() => setPlushkinOpen(true)}
+          style={{
+            position: "absolute",
+            left: 14,
+            right: 14,
+            bottom: 96,
+            borderRadius: 14,
+            padding: 12,
+            backgroundColor: "rgba(91, 33, 182, 0.92)",
+            borderWidth: 1,
+            borderColor: "rgba(196, 181, 253, 0.45)",
+          }}
+        >
+          <Text style={{ color: "#ede9fe", fontSize: 11, fontWeight: "700" }}>
+            {lastSpeechBanner.agentName}
+          </Text>
+          <Text style={{ color: "#fff", fontSize: 13, marginTop: 2 }} numberOfLines={3}>
+            {lastSpeechBanner.text}
+          </Text>
+        </Pressable>
+      )}
+
+      <PlushkinModal
+        visible={!minimized && plushkinOpen}
+        onClose={() => setPlushkinOpen(false)}
+        isHost={isHost}
+        agents={agents}
+        activeAgent={activeAgent}
+        busy={agentBusy}
+        onInvite={(mode) => void handleInviteAgent(mode)}
+        onSwitchMode={(mode) => void handleSwitchAgentMode(mode)}
+        onDisconnect={() => void handleDisconnectAgent()}
+        onStopSpeech={handleStopAgentSpeech}
+        segments={transcriptSegments}
+        latestHeartbeat={latestHeartbeat}
+        toolLogs={toolLogs}
+        onSendUtterance={handleSendMobileUtterance}
+      />
 
       <Modal visible={!minimized && inviteOpen} animationType="slide">
         <View style={styles.inviteModal}>
