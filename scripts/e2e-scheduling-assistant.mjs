@@ -192,6 +192,23 @@ function startMockEwsAvailabilityServer({ targetDate, aliceEmail, bobEmail, caro
       }
 
       if (rawBody.includes("GetUserAvailabilityRequest")) {
+        // Guard against the real Exchange ErrorInvalidTimeZone bug:
+        // require TimeZoneContext Id="UTC" header (or valid non-overlapping legacy TimeZone)
+        const hasUtcHeader =
+          rawBody.includes("TimeZoneContext") && rawBody.includes('Id="UTC"');
+        const hasBadLegacyTz =
+          rawBody.includes("<t:StandardTime>") &&
+          rawBody.includes("<t:DaylightTime>") &&
+          extractTag(extractAllBlocks(rawBody, "StandardTime")[0] || "", "Month") ===
+            extractTag(extractAllBlocks(rawBody, "DaylightTime")[0] || "", "Month");
+        if (!hasUtcHeader || hasBadLegacyTz) {
+          res.writeHead(500, { "Content-Type": "text/xml; charset=utf-8" });
+          res.end(
+            `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultstring>The specified time zone isn't valid.</faultstring></s:Fault></s:Body></s:Envelope>`,
+          );
+          return;
+        }
+
         const mailboxBlocks = extractAllBlocks(rawBody, "MailboxData");
         const requestedEmails = mailboxBlocks
           .map((b) => (extractTag(b, "Address") || "").toLowerCase())

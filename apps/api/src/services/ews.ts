@@ -416,14 +416,14 @@ function sendHttpRequest(
   });
 }
 
-function buildSoapEnvelope(bodyXml: string): string {
+function buildSoapEnvelope(bodyXml: string, extraHeaderXml = ""): string {
   return `<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
                xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"
                xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
   <soap:Header>
-    <t:RequestServerVersion Version="Exchange2013_SP1" />
+    <t:RequestServerVersion Version="Exchange2013_SP1" />${extraHeaderXml ? `\n    ${extraHeaderXml}` : ""}
   </soap:Header>
   <soap:Body>
     ${bodyXml}
@@ -537,7 +537,7 @@ async function callEwsSoap(
   config: EwsConnectionConfig,
   soapAction: string,
   bodyXml: string,
-  options?: { allowPartialErrors?: boolean; allowAllErrors?: boolean },
+  options?: { allowPartialErrors?: boolean; allowAllErrors?: boolean; extraHeaderXml?: string },
 ): Promise<string> {
   const urlCheck = await validateOutboundUrl(config.ewsUrl, {
     requireHttps: false,
@@ -557,7 +557,7 @@ async function callEwsSoap(
         })
       : new http.Agent({ keepAlive: true, maxSockets: 1 });
 
-  const envelope = buildSoapEnvelope(bodyXml);
+  const envelope = buildSoapEnvelope(bodyXml, options?.extraHeaderXml ?? "");
   let agent = makeAgent();
 
   try {
@@ -1818,25 +1818,9 @@ export async function ewsGetUserAvailability(
     )
     .join("");
 
-  const body = `
+  const buildAvailabilityBody = (legacyTimeZoneXml: string): string => `
     <m:GetUserAvailabilityRequest>
-      <t:TimeZone>
-        <t:Bias>0</t:Bias>
-        <t:StandardTime>
-          <t:Bias>0</t:Bias>
-          <t:Time>00:00:00</t:Time>
-          <t:DayOrder>1</t:DayOrder>
-          <t:Month>1</t:Month>
-          <t:DayOfWeek>Sunday</t:DayOfWeek>
-        </t:StandardTime>
-        <t:DaylightTime>
-          <t:Bias>0</t:Bias>
-          <t:Time>00:00:00</t:Time>
-          <t:DayOrder>1</t:DayOrder>
-          <t:Month>1</t:Month>
-          <t:DayOfWeek>Sunday</t:DayOfWeek>
-        </t:DaylightTime>
-      </t:TimeZone>
+      ${legacyTimeZoneXml}
       <m:MailboxDataArray>
         ${mailboxDataXml}
       </m:MailboxDataArray>
@@ -1850,12 +1834,48 @@ export async function ewsGetUserAvailability(
       </t:FreeBusyViewOptions>
     </m:GetUserAvailabilityRequest>`;
 
-  const xml = await callEwsSoap(
-    config,
-    "http://schemas.microsoft.com/exchange/services/2006/messages/GetUserAvailability",
-    body,
-    { allowPartialErrors: true, allowAllErrors: true },
-  );
+  const soapAction =
+    "http://schemas.microsoft.com/exchange/services/2006/messages/GetUserAvailability";
+
+  // Exchange 2010+/2013/2016/2019 official pattern (matches Microsoft EWS Managed API):
+  // send <t:TimeZoneContext><t:TimeZoneDefinition Id="UTC" /></t:TimeZoneContext> in SOAP Header
+  // and omit legacy <t:TimeZone>. Fall back to valid non-overlapping UTC <t:TimeZone> if needed.
+  let xml: string;
+  try {
+    xml = await callEwsSoap(config, soapAction, buildAvailabilityBody(""), {
+      allowPartialErrors: true,
+      allowAllErrors: true,
+      extraHeaderXml:
+        '<t:TimeZoneContext><t:TimeZoneDefinition Id="UTC" /></t:TimeZoneContext>',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/time\s*zone|schema|TimeZone/i.test(msg)) {
+      throw err;
+    }
+    const legacyUtcTz = `
+      <t:TimeZone>
+        <t:Bias>0</t:Bias>
+        <t:StandardTime>
+          <t:Bias>0</t:Bias>
+          <t:Time>02:00:00</t:Time>
+          <t:DayOrder>5</t:DayOrder>
+          <t:Month>10</t:Month>
+          <t:DayOfWeek>Sunday</t:DayOfWeek>
+        </t:StandardTime>
+        <t:DaylightTime>
+          <t:Bias>0</t:Bias>
+          <t:Time>02:00:00</t:Time>
+          <t:DayOrder>5</t:DayOrder>
+          <t:Month>3</t:Month>
+          <t:DayOfWeek>Sunday</t:DayOfWeek>
+        </t:DaylightTime>
+      </t:TimeZone>`;
+    xml = await callEwsSoap(config, soapAction, buildAvailabilityBody(legacyUtcTz), {
+      allowPartialErrors: true,
+      allowAllErrors: true,
+    });
+  }
 
   const responseBlocks = extractBlocks(xml, "FreeBusyResponse");
   const results: EwsMailboxAvailability[] = [];
