@@ -201,6 +201,9 @@ async function buildDirectCallSessionSummary(
       : [],
     transcriptAccessUsers: [],
     participants: [],
+    externalAttendeeEmails: Array.isArray(callRow.externalAttendeeEmails)
+      ? callRow.externalAttendeeEmails
+      : [],
     organizerName: null,
     createdById: callRow.createdById,
     createdAt: callRow.createdAt.toISOString(),

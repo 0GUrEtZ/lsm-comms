@@ -5,6 +5,7 @@ import type {
   AvailabilityBusyType,
   ExchangeAuthType,
   ExchangeCalendarAttendeeDTO,
+  ExchangeContactDTO,
   ExchangeEmailAddressDTO,
   ExchangeMailAttachmentDTO,
   ExchangeMailFolder,
@@ -1938,4 +1939,149 @@ export async function ewsGetUserAvailability(
   }
 
   return results;
+}
+
+// ---------------------------------------------------------------------------
+// EWS Address Book / Global Address List (ResolveNames) & Personal Contacts
+// ---------------------------------------------------------------------------
+
+function extractBestSmtpEmail(mailboxBlock: string, contactBlock: string): string | null {
+  const cleanEmail = (raw: string | null): string | null => {
+    if (!raw) return null;
+    const stripped = raw.trim().replace(/^smtp:/i, "").trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(stripped) ? stripped.toLowerCase() : null;
+  };
+
+  const fromMailbox = cleanEmail(extractTagText(mailboxBlock, "EmailAddress"));
+  if (fromMailbox) return fromMailbox;
+
+  if (contactBlock) {
+    const entryBlocks = extractBlocks(contactBlock, "Entry");
+    for (const eb of entryBlocks) {
+      const candidate = cleanEmail(extractTagText(eb, "Entry"));
+      if (candidate) return candidate;
+    }
+  }
+  return null;
+}
+
+export async function ewsResolveNames(
+  config: EwsConnectionConfig,
+  query: string,
+  limit = 25,
+): Promise<ExchangeContactDTO[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const body = `
+    <m:ResolveNames ReturnFullContactData="true" SearchScope="ActiveDirectoryContacts">
+      <m:UnresolvedEntry>${escapeXml(trimmed)}</m:UnresolvedEntry>
+    </m:ResolveNames>`;
+
+  const xml = await callEwsSoap(
+    config,
+    "http://schemas.microsoft.com/exchange/services/2006/messages/ResolveNames",
+    body,
+    { allowPartialErrors: true, allowAllErrors: true },
+  );
+
+  const responseCode = extractTagText(xml, "ResponseCode");
+  if (responseCode === "ErrorNameResolutionNoResults") {
+    return [];
+  }
+
+  const resolutions = extractBlocks(xml, "Resolution");
+  const seen = new Set<string>();
+  const out: ExchangeContactDTO[] = [];
+
+  for (const resBlock of resolutions) {
+    const mailboxBlock = extractBlocks(resBlock, "Mailbox")[0] ?? "";
+    const contactBlock = extractBlocks(resBlock, "Contact")[0] ?? "";
+
+    const email = extractBestSmtpEmail(mailboxBlock, contactBlock);
+    if (!email || seen.has(email)) continue;
+    seen.add(email);
+
+    const mailboxName = extractTagText(mailboxBlock, "Name");
+    const contactDisplayName = contactBlock
+      ? extractTagText(contactBlock, "DisplayName") ||
+        [extractTagText(contactBlock, "GivenName"), extractTagText(contactBlock, "Surname")]
+          .filter(Boolean)
+          .join(" ")
+          .trim() ||
+        null
+      : null;
+
+    const mailboxType = extractTagText(mailboxBlock, "MailboxType");
+    const source: ExchangeContactDTO["source"] =
+      mailboxType?.toLowerCase() === "contact" ? "exchange_contacts" : "exchange_gal";
+
+    out.push({
+      email,
+      displayName: contactDisplayName || mailboxName || email,
+      jobTitle: contactBlock ? extractTagText(contactBlock, "JobTitle") : null,
+      department: contactBlock ? extractTagText(contactBlock, "Department") : null,
+      company: contactBlock ? extractTagText(contactBlock, "CompanyName") : null,
+      mailboxType,
+      source,
+    });
+
+    if (out.length >= limit) break;
+  }
+
+  return out;
+}
+
+export async function ewsFindPersonalContacts(
+  config: EwsConnectionConfig,
+  limit = 100,
+): Promise<ExchangeContactDTO[]> {
+  const body = `
+    <m:FindItem Traversal="Shallow">
+      <m:ItemShape>
+        <t:BaseShape>AllProperties</t:BaseShape>
+      </m:ItemShape>
+      <m:IndexedPageItemView MaxEntriesReturned="${Math.min(200, Math.max(1, limit))}" Offset="0" BasePoint="Beginning" />
+      <m:ParentFolderIds>
+        <t:DistinguishedFolderId Id="contacts" />
+      </m:ParentFolderIds>
+    </m:FindItem>`;
+
+  const xml = await callEwsSoap(
+    config,
+    "http://schemas.microsoft.com/exchange/services/2006/messages/FindItem",
+    body,
+    { allowPartialErrors: true },
+  );
+
+  const contactBlocks = extractBlocks(xml, "Contact");
+  const seen = new Set<string>();
+  const out: ExchangeContactDTO[] = [];
+
+  for (const block of contactBlocks) {
+    const email = extractBestSmtpEmail("", block);
+    if (!email || seen.has(email)) continue;
+    seen.add(email);
+
+    const displayName =
+      extractTagText(block, "DisplayName") ||
+      extractTagText(block, "FileAs") ||
+      [extractTagText(block, "GivenName"), extractTagText(block, "Surname")]
+        .filter(Boolean)
+        .join(" ")
+        .trim() ||
+      email;
+
+    out.push({
+      email,
+      displayName,
+      jobTitle: extractTagText(block, "JobTitle"),
+      department: extractTagText(block, "Department"),
+      company: extractTagText(block, "CompanyName"),
+      mailboxType: "Contact",
+      source: "exchange_contacts",
+    });
+  }
+
+  return out;
 }

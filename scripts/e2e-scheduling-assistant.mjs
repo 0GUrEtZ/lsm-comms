@@ -102,9 +102,40 @@ function startMockEwsAvailabilityServer({ targetDate, aliceEmail, bobEmail, caro
   const state = {
     calls: [],
     availabilityRequests: [],
+    resolveNamesQueries: [],
+    createdCalendarInvites: [],
   };
 
   let nextId = 1;
+
+  const galDirectory = [
+    {
+      email: "d.sokolov@company.local",
+      displayName: "Дмитрий Соколов",
+      jobTitle: "Ведущий архитектор",
+      department: "Архитектура",
+      company: "ООО ЛСМ",
+      mailboxType: "Mailbox",
+    },
+    {
+      email: "room-402@company.local",
+      displayName: "Переговорная 402",
+      jobTitle: "Конференц-зал (12 мест)",
+      department: "4 этаж",
+      company: "ООО ЛСМ",
+      mailboxType: "Mailbox",
+    },
+  ];
+
+  const personalContacts = [
+    {
+      email: "elena@partner.org",
+      displayName: "Елена Партнёр",
+      jobTitle: "Руководитель проекта",
+      department: "Подрядчик",
+      company: "Партнёр Софт",
+    },
+  ];
 
   const carolStartMs = new Date(
     targetDate.getFullYear(),
@@ -290,6 +321,31 @@ function startMockEwsAvailabilityServer({ targetDate, aliceEmail, bobEmail, caro
                 </m:FreeBusyResponse>`;
             }
 
+            if (email === "d.sokolov@company.local") {
+              return `
+                <m:FreeBusyResponse>
+                  <m:ResponseMessage ResponseClass="Success">
+                    <m:ResponseCode>NoError</m:ResponseCode>
+                  </m:ResponseMessage>
+                  <m:FreeBusyView>
+                    <t:FreeBusyViewType>DetailedMerged</t:FreeBusyViewType>
+                    <t:CalendarEventArray>
+                      <t:CalendarEvent>
+                        <t:StartTime>${localTimeToUtcNoZ(targetDate, 12, 0)}</t:StartTime>
+                        <t:EndTime>${localTimeToUtcNoZ(targetDate, 13, 0)}</t:EndTime>
+                        <t:BusyType>Busy</t:BusyType>
+                        <t:CalendarEventDetails>
+                          <t:Subject>Архсовет (только Outlook)</t:Subject>
+                          <t:Location>Outlook</t:Location>
+                          <t:IsPrivate>false</t:IsPrivate>
+                        </t:CalendarEventDetails>
+                      </t:CalendarEvent>
+                    </t:CalendarEventArray>
+                    ${workingHoursXml}
+                  </m:FreeBusyView>
+                </m:FreeBusyResponse>`;
+            }
+
             return `
               <m:FreeBusyResponse>
                 <m:ResponseMessage ResponseClass="Error">
@@ -306,6 +362,89 @@ function startMockEwsAvailabilityServer({ targetDate, aliceEmail, bobEmail, caro
               ${responsesXml}
             </m:FreeBusyResponseArray>
           </m:GetUserAvailabilityResponse>`);
+        return;
+      }
+
+      if (rawBody.includes("ResolveNames")) {
+        const q = (extractTag(rawBody, "UnresolvedEntry") || "").trim().toLowerCase();
+        state.calls.push("ResolveNames");
+        state.resolveNamesQueries.push(q);
+        const matches = galDirectory.filter(
+          (c) =>
+            c.displayName.toLowerCase().includes(q) ||
+            c.email.toLowerCase().includes(q) ||
+            c.department.toLowerCase().includes(q) ||
+            c.jobTitle.toLowerCase().includes(q),
+        );
+        if (matches.length === 0) {
+          sendSoap(`
+            <m:ResolveNamesResponse>
+              <m:ResponseMessages>
+                <m:ResolveNamesResponseMessage ResponseClass="Error">
+                  <m:MessageText>No results were found.</m:MessageText>
+                  <m:ResponseCode>ErrorNameResolutionNoResults</m:ResponseCode>
+                </m:ResolveNamesResponseMessage>
+              </m:ResponseMessages>
+            </m:ResolveNamesResponse>`);
+          return;
+        }
+        const resXml = matches
+          .map(
+            (c) => `
+            <t:Resolution>
+              <t:Mailbox>
+                <t:Name>${escapeXml(c.displayName)}</t:Name>
+                <t:EmailAddress>${escapeXml(c.email)}</t:EmailAddress>
+                <t:RoutingType>SMTP</t:RoutingType>
+                <t:MailboxType>${escapeXml(c.mailboxType)}</t:MailboxType>
+              </t:Mailbox>
+              <t:Contact>
+                <t:DisplayName>${escapeXml(c.displayName)}</t:DisplayName>
+                <t:CompanyName>${escapeXml(c.company)}</t:CompanyName>
+                <t:Department>${escapeXml(c.department)}</t:Department>
+                <t:JobTitle>${escapeXml(c.jobTitle)}</t:JobTitle>
+              </t:Contact>
+            </t:Resolution>`,
+          )
+          .join("");
+        sendSoap(`
+          <m:ResolveNamesResponse>
+            <m:ResponseMessages>
+              <m:ResolveNamesResponseMessage ResponseClass="${matches.length > 1 ? "Warning" : "Success"}">
+                <m:ResponseCode>${matches.length > 1 ? "ErrorNameResolutionMultipleResults" : "NoError"}</m:ResponseCode>
+                <m:ResolutionSet TotalItemsInView="${matches.length}" IncludesLastItemInRange="true">
+                  ${resXml}
+                </m:ResolutionSet>
+              </m:ResolveNamesResponseMessage>
+            </m:ResponseMessages>
+          </m:ResolveNamesResponse>`);
+        return;
+      }
+
+      if (rawBody.includes("FindItem") && rawBody.includes('Id="contacts"')) {
+        state.calls.push("FindContacts");
+        const itemsXml = personalContacts
+          .map(
+            (c) => `
+            <t:Contact>
+              <t:DisplayName>${escapeXml(c.displayName)}</t:DisplayName>
+              <t:CompanyName>${escapeXml(c.company)}</t:CompanyName>
+              <t:Department>${escapeXml(c.department)}</t:Department>
+              <t:JobTitle>${escapeXml(c.jobTitle)}</t:JobTitle>
+              <t:EmailAddresses>
+                <t:Entry Key="EmailAddress1">SMTP:${escapeXml(c.email)}</t:Entry>
+              </t:EmailAddresses>
+            </t:Contact>`,
+          )
+          .join("");
+        sendSoap(`
+          <m:FindItemResponse>
+            <m:ResponseMessages>
+              <m:FindItemResponseMessage ResponseClass="Success">
+                <m:RootFolder><t:Items>${itemsXml}</t:Items></m:RootFolder>
+              </m:FindItemResponseMessage>
+            </m:ResponseMessages>
+          </m:FindItemResponse>`);
         return;
       }
 
@@ -338,6 +477,17 @@ function startMockEwsAvailabilityServer({ targetDate, aliceEmail, bobEmail, caro
       if (rawBody.includes("CreateItem")) {
         state.calls.push("CreateItem");
         const id = `ews-sa-cal-${nextId++}`;
+        const sendMode = /SendMeetingInvitations="([^"]+)"/.exec(rawBody)?.[1] || "";
+        const attendeeBlocks = extractAllBlocks(rawBody, "Attendee");
+        const attendeeEmails = attendeeBlocks
+          .map((b) => (extractTag(b, "EmailAddress") || "").toLowerCase())
+          .filter(Boolean);
+        state.createdCalendarInvites.push({
+          id,
+          subject: extractTag(rawBody, "Subject") || "",
+          sendMode,
+          attendeeEmails,
+        });
         sendSoap(`
           <m:CreateItemResponse>
             <m:ResponseMessages>
@@ -591,6 +741,40 @@ async function main() {
       freeSuggestedSlotsCount: avail.suggestedSlots.filter((s) => s.allFree).length,
     };
 
+    // 4b. Direct API verification of Exchange Address Book (GAL ResolveNames + Personal Contacts)
+    const galRes = await apiJson(
+      `${API_BASE}/api/v1/exchange/contacts?q=${encodeURIComponent("Соколов")}`,
+      { headers: { authorization: `Bearer ${aliceToken}` } },
+    );
+    assert(
+      galRes.status === 200 &&
+        galRes.json.exchangeConnected === true &&
+        galRes.json.contacts.some(
+          (c) =>
+            c.email === "d.sokolov@company.local" &&
+            c.displayName === "Дмитрий Соколов" &&
+            c.source === "exchange_gal",
+        ),
+      `GAL ResolveNames should return Dmitry Sokolov: ${galRes.text}`,
+    );
+
+    const personalContactsRes = await apiJson(`${API_BASE}/api/v1/exchange/contacts`, {
+      headers: { authorization: `Bearer ${aliceToken}` },
+    });
+    assert(
+      personalContactsRes.status === 200 &&
+        personalContactsRes.json.contacts.some(
+          (c) => c.email === "elena@partner.org" && c.source === "exchange_contacts",
+        ),
+      `Personal Outlook contacts should return elena@partner.org: ${personalContactsRes.text}`,
+    );
+
+    results.checks.exchangeAddressBookApi = {
+      pass: true,
+      galResolvedSokolov: true,
+      personalContactsLoaded: true,
+    };
+
     // 5. Open Browser as Alice
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 920 } });
     const page = await ctx.newPage();
@@ -619,6 +803,16 @@ async function main() {
     await page.getByTestId(`meeting-modal-participant-${bobId}`).click();
     await page.getByTestId(`meeting-modal-participant-${carolId}`).click();
 
+    // Add Outlook-only colleague (NOT registered in LSM.Comms!) via Exchange GAL autocomplete on Details tab!
+    await page.getByTestId("meeting-modal-exchange-contact-input").fill("Соколов");
+    await page.waitForSelector('[data-testid="exchange-contact-option-d.sokolov@company.local"]', {
+      timeout: 8_000,
+    });
+    await page.getByTestId("exchange-contact-option-d.sokolov@company.local").click();
+    await page.waitForSelector('[data-testid="meeting-modal-external-chip-d.sokolov@company.local"]', {
+      timeout: 5_000,
+    });
+
     // Wait for conflict badge on Details tab
     await page.waitForSelector('[data-testid="availability-status-strip"]', { timeout: 8_000 });
     await page.waitForFunction(
@@ -634,14 +828,20 @@ async function main() {
     await page.screenshot({ path: shot1 });
     results.screenshots.push(shot1);
 
-    // Jump into Scheduling Assistant tab
+    // Jump into Scheduling Assistant tab — verify d.sokolov@company.local is already synced from Details tab!
     await page.getByTestId("open-scheduling-assistant-btn").click();
     await page.waitForSelector('[data-testid="scheduling-assistant"]', { timeout: 5_000 });
     await page.waitForSelector('[data-testid="sa-ews-live-badge"]', { timeout: 8_000 });
+    await page.waitForSelector('[data-testid="sa-attendee-row-d.sokolov@company.local"]', {
+      timeout: 8_000,
+    });
 
-    // Add external Exchange meeting room mailbox
-    await page.getByTestId("sa-external-email-input").fill("room-402@company.local");
-    await page.getByTestId("sa-external-email-add-btn").click();
+    // Add external Exchange meeting room via Exchange GAL search ("Переговорн") inside Scheduling Assistant!
+    await page.getByTestId("sa-external-email-input").fill("Переговорн");
+    await page.waitForSelector('[data-testid="exchange-contact-option-room-402@company.local"]', {
+      timeout: 8_000,
+    });
+    await page.getByTestId("exchange-contact-option-room-402@company.local").click();
     await page.waitForSelector('[data-testid="sa-attendee-row-room-402@company.local"]', {
       timeout: 8_000,
     });
@@ -649,20 +849,20 @@ async function main() {
 
     const conflictSummaryText = await page.getByTestId("sa-selected-summary").textContent();
     assert(
-      conflictSummaryText && conflictSummaryText.includes("Конфликт у 2 из 4"),
-      `Expected "Конфликт у 2 из 4", got "${conflictSummaryText}"`,
+      conflictSummaryText && conflictSummaryText.includes("Конфликт у 2 из 5"),
+      `Expected "Конфликт у 2 из 5", got "${conflictSummaryText}"`,
     );
 
     const shot2 = path.join(OUT_DIR, "02-scheduling-assistant-conflict-grid.png");
     await page.screenshot({ path: shot2 });
     results.screenshots.push(shot2);
 
-    // Click Auto-pick ("Автоподбор") -> picks a 100% free slot (e.g., 09:00 or 16:00)
+    // Click Auto-pick ("Автоподбор") -> picks a 100% free slot for ALL 5 (incl. Outlook-only Sokolov & room-402)
     await page.getByTestId("sa-find-free-btn").click();
     await page.waitForFunction(
       () => {
         const el = document.querySelector('[data-testid="sa-selected-summary"]');
-        return el && el.textContent && el.textContent.includes("Все 4 участников свободны");
+        return el && el.textContent && el.textContent.includes("Все 5 участников свободны");
       },
       { timeout: 8_000 },
     );
@@ -681,12 +881,26 @@ async function main() {
       timeout: 10_000,
     });
 
+    // Verify Exchange CreateItem actually sent invites to BOTH Outlook-only addresses!
+    const createdEwsInvite = ews.state.createdCalendarInvites.find(
+      (c) => c.subject === meetingTitle,
+    );
+    assert(
+      createdEwsInvite &&
+        createdEwsInvite.sendMode === "SendToAllAndSaveCopy" &&
+        createdEwsInvite.attendeeEmails.includes("d.sokolov@company.local") &&
+        createdEwsInvite.attendeeEmails.includes("room-402@company.local"),
+      `Exchange CreateItem must invite Outlook-only attendees: ${JSON.stringify(createdEwsInvite)}`,
+    );
+
     results.checks.meetingModalSchedulingAssistant = {
       pass: true,
       conflictDetectedOnDetailsTab: true,
-      externalRoomAddedInGrid: true,
+      sokolovAddedViaExchangeGalOnDetailsTab: true,
+      roomAddedViaExchangeGalInAssistant: true,
       autoPickedFreeTime: pickedTime,
       meetingCreatedFromAssistant: true,
+      ewsInvitedOutlookOnlyAttendees: createdEwsInvite.attendeeEmails,
     };
 
     // 7. Test Standalone Calendar "Помощник" view mode
@@ -730,21 +944,45 @@ async function main() {
     });
     const createdMeeting = meetingsApi.json.meetings.find((m) => m.title === meetingTitle);
     assert(createdMeeting, "Created meeting must exist");
+    assert(
+      Array.isArray(createdMeeting.externalAttendeeEmails) &&
+        createdMeeting.externalAttendeeEmails.includes("d.sokolov@company.local") &&
+        createdMeeting.externalAttendeeEmails.includes("room-402@company.local"),
+      `Created meeting must store externalAttendeeEmails: ${JSON.stringify(createdMeeting.externalAttendeeEmails)}`,
+    );
+
+    // Verify .ics export includes Outlook-only attendees as ATTENDEE lines
+    const icsRes = await fetch(`${API_BASE}/api/v1/meetings/${createdMeeting.id}/ics`, {
+      headers: { authorization: `Bearer ${aliceToken}` },
+    });
+    const icsText = await icsRes.text();
+    assert(
+      icsRes.status === 200 &&
+        icsText.includes("mailto:d.sokolov@company.local") &&
+        icsText.includes("mailto:room-402@company.local"),
+      "Single meeting .ics must contain ATTENDEE lines for Outlook-only emails",
+    );
 
     const agendaItem = page.locator(`[data-testid="calendar-agenda-event-${createdMeeting.id}"]`).first();
     await agendaItem.waitFor({ state: "visible", timeout: 8_000 });
     await agendaItem.click();
+    await page.waitForSelector('[data-testid="calendar-detail-external-attendee-d.sokolov@company.local"]', {
+      timeout: 5_000,
+    });
+    await page.waitForSelector('[data-testid="calendar-detail-external-attendee-room-402@company.local"]', {
+      timeout: 5_000,
+    });
     await page.waitForSelector('[data-testid="calendar-detail-reschedule-btn"]', { timeout: 5_000 });
     await page.getByTestId("calendar-detail-reschedule-btn").click();
     await page.waitForSelector('[data-testid="calendar-reschedule-modal"]', { timeout: 5_000 });
 
-    // Move reschedule time to 11:00 (conflict with Bob's OOF!)
-    await page.getByTestId("reschedule-time").fill("11:00");
+    // Move reschedule time to 12:00 (conflict with Bob's OOF AND Outlook-only Dmitry Sokolov's 12:00-13:00 Busy!)
+    await page.getByTestId("reschedule-time").fill("12:00");
     await page.waitForFunction(
       () => {
         const modal = document.querySelector('[data-testid="calendar-reschedule-modal"]');
         const strip = modal?.querySelector('[data-testid="availability-status-strip"]');
-        return strip && strip.textContent && strip.textContent.includes("Конфликт в расписании");
+        return strip && strip.textContent && strip.textContent.includes("заняты 2 из 5");
       },
       { timeout: 8_000 },
     );

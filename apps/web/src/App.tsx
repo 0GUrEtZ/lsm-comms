@@ -411,6 +411,7 @@ export function App() {
     title?: string;
     description?: string;
     participantIds?: string[];
+    externalAttendeeEmails?: string[];
     durationMinutes?: number;
   } | null>(null);
   const [meetingModalBusy, setMeetingModalBusy] = useState(false);
@@ -4344,10 +4345,19 @@ export function App() {
               reschedulingMeetingId={reschedulingMeetingId}
               syncingMeetingId={syncingMeetingId}
               onCreateMeetingAt={handleOpenCreateMeetingModal}
-              onCreateMeetingFromAssistant={({ startDate, durationMinutes, participantIds }) => {
+              onCreateMeetingFromAssistant={({
+                startDate,
+                durationMinutes,
+                participantIds,
+                externalAttendeeEmails,
+              }) => {
                 setMeetingModalInitial(null);
                 setMeetingModalDate(startDate);
-                setMeetingModalDraft({ durationMinutes, participantIds });
+                setMeetingModalDraft({
+                  durationMinutes,
+                  participantIds,
+                  externalAttendeeEmails,
+                });
                 setMeetingModalOpen(true);
               }}
               onEditMeeting={handleOpenEditMeetingModal}

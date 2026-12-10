@@ -40,6 +40,7 @@ import {
   callSessions,
   conversationMembers,
   conversations,
+  exchangeAccounts,
   exchangeExternalEvents,
   exchangeMeetingLinks,
   lobbyRequests,
@@ -130,6 +131,60 @@ async function resolveValidEmployeeIds(rawIds: string[] | undefined): Promise<st
     .where(and(inArray(users.id, unique), inArray(users.role, ["admin", "employee"])));
   const validSet = new Set(rows.map((r) => r.id));
   return unique.filter((id) => validSet.has(id));
+}
+
+async function splitExternalAttendeeEmails(
+  rawEmails: string[] | undefined,
+  organizerId: string | null,
+): Promise<{ matchedUserIds: string[]; externalEmails: string[] }> {
+  if (!rawEmails || rawEmails.length === 0) {
+    return { matchedUserIds: [], externalEmails: [] };
+  }
+  const normalized = Array.from(
+    new Set(rawEmails.map((e) => e.trim().toLowerCase()).filter(Boolean)),
+  ).slice(0, 100);
+  if (normalized.length === 0) {
+    return { matchedUserIds: [], externalEmails: [] };
+  }
+
+  const [matchedUsers, matchedExchangeAccounts, organizerRows] = await Promise.all([
+    db
+      .select({ id: users.id, email: users.email })
+      .from(users)
+      .where(and(inArray(users.email, normalized), inArray(users.role, ["admin", "employee"]))),
+    db
+      .select({ userId: exchangeAccounts.userId, email: exchangeAccounts.email })
+      .from(exchangeAccounts)
+      .where(inArray(exchangeAccounts.email, normalized)),
+    organizerId
+      ? db
+          .select({ email: users.email })
+          .from(users)
+          .where(eq(users.id, organizerId))
+          .limit(1)
+      : Promise.resolve([]),
+  ]);
+
+  const matchedUserIds = new Set<string>();
+  const matchedEmails = new Set<string>();
+
+  if (organizerRows[0]?.email) {
+    matchedEmails.add(organizerRows[0].email.toLowerCase());
+  }
+  for (const u of matchedUsers) {
+    if (u.id !== organizerId) matchedUserIds.add(u.id);
+    if (u.email) matchedEmails.add(u.email.toLowerCase());
+  }
+  for (const a of matchedExchangeAccounts) {
+    if (a.userId !== organizerId) matchedUserIds.add(a.userId);
+    if (a.email) matchedEmails.add(a.email.toLowerCase());
+  }
+
+  const validMatchedIds =
+    matchedUserIds.size > 0 ? await resolveValidEmployeeIds(Array.from(matchedUserIds)) : [];
+  const externalEmails = normalized.filter((email) => !matchedEmails.has(email));
+
+  return { matchedUserIds: validMatchedIds, externalEmails };
 }
 
 function evaluateArtifactAccess(params: {
@@ -457,6 +512,9 @@ async function buildMeetingSummary(
     transcriptAccessUserIds: transAccessIds,
     transcriptAccessUsers,
     participants,
+    externalAttendeeEmails: Array.isArray(row.externalAttendeeEmails)
+      ? row.externalAttendeeEmails
+      : [],
     organizerName,
     createdById: row.createdById,
     createdAt: row.createdAt.toISOString(),
@@ -777,13 +835,18 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     const allowExternalGuests = data.allowExternalGuests;
     const lobbyEnabled = allowExternalGuests ? data.lobbyEnabled : false;
 
-    const [validParticipantIds, validRecAccessIds, validTransAccessIds] = await Promise.all([
-      resolveValidEmployeeIds(data.participantIds),
-      resolveValidEmployeeIds(data.recordingAccessUserIds),
-      resolveValidEmployeeIds(data.transcriptAccessUserIds),
-    ]);
+    const [validParticipantIds, validRecAccessIds, validTransAccessIds, splitExt] =
+      await Promise.all([
+        resolveValidEmployeeIds(data.participantIds),
+        resolveValidEmployeeIds(data.recordingAccessUserIds),
+        resolveValidEmployeeIds(data.transcriptAccessUserIds),
+        splitExternalAttendeeEmails(data.externalAttendeeEmails, auth.sub),
+      ]);
 
-    const invitedIds = validParticipantIds.filter((uid) => uid !== auth.sub);
+    const invitedIds = Array.from(
+      new Set([...validParticipantIds, ...splitExt.matchedUserIds]),
+    ).filter((uid) => uid !== auth.sub);
+    const externalAttendeeEmails = splitExt.externalEmails;
     const recordingAccessUserIds =
       data.recordingAccess === "selected_users" ? validRecAccessIds : [];
     const transcriptAccessUserIds =
@@ -834,6 +897,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         recordingAccessUserIds,
         transcriptAccess: data.transcriptAccess,
         transcriptAccessUserIds,
+        externalAttendeeEmails,
         createdById: auth.sub,
       })
       .returning();
@@ -990,6 +1054,20 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
           : [];
     }
 
+    let extraMatchedParticipantIds: string[] = [];
+    let externalEmailsChanged = false;
+    if (data.externalAttendeeEmails !== undefined) {
+      const splitExt = await splitExternalAttendeeEmails(
+        data.externalAttendeeEmails,
+        meeting.createdById ?? auth.sub,
+      );
+      extraMatchedParticipantIds = splitExt.matchedUserIds;
+      const oldSorted = [...(meeting.externalAttendeeEmails ?? [])].map((e) => e.toLowerCase()).sort();
+      const newSorted = [...splitExt.externalEmails].sort();
+      externalEmailsChanged = JSON.stringify(oldSorted) !== JSON.stringify(newSorted);
+      updates.externalAttendeeEmails = splitExt.externalEmails;
+    }
+
     let updatedMeeting = meeting;
     if (Object.keys(updates).length > 0) {
       const [row] = await db
@@ -1018,11 +1096,15 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
     if (meeting.createdById) affectedUserIds.add(meeting.createdById);
     affectedUserIds.add(auth.sub);
 
-    let participantsChanged = false;
+    let participantsChanged = externalEmailsChanged;
     let finalParticipantIds = new Set<string>(existingParticipants.map((p) => p.userId));
 
-    if (data.participantIds !== undefined) {
-      const validIds = await resolveValidEmployeeIds(data.participantIds);
+    if (data.participantIds !== undefined || extraMatchedParticipantIds.length > 0) {
+      const baseIds =
+        data.participantIds !== undefined
+          ? await resolveValidEmployeeIds(data.participantIds)
+          : existingParticipants.filter((p) => p.role !== "organizer").map((p) => p.userId);
+      const validIds = Array.from(new Set([...baseIds, ...extraMatchedParticipantIds]));
       const organizerId = meeting.createdById;
       const desiredNonOrganizers = new Set(validIds.filter((uid) => uid !== organizerId));
       const existingByUserId = new Map(existingParticipants.map((p) => [p.userId, p]));
@@ -1166,7 +1248,12 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       .limit(1);
 
     if (existingExchangeLink) {
-      const hasAttendees = Array.from(finalParticipantIds).some((uid) => uid !== syncUserId);
+      const finalExternalEmails = Array.isArray(updatedMeeting.externalAttendeeEmails)
+        ? updatedMeeting.externalAttendeeEmails
+        : [];
+      const hasAttendees =
+        Array.from(finalParticipantIds).some((uid) => uid !== syncUserId) ||
+        finalExternalEmails.length > 0;
       const resolvedSendMode = resolveAntiSpamUpdateMode({
         notifyMode: data.notifyAttendees ?? "auto",
         scheduleChanged,

@@ -175,10 +175,15 @@ export async function pushMeetingToExchangeForUser(
     .innerJoin(users, eq(meetingParticipants.userId, users.id))
     .where(eq(meetingParticipants.callSessionId, meeting.id));
 
-  const attendeeEmails = participantRows
+  const internalEmails = participantRows
     .filter((p) => p.userId !== userId && p.email)
-    .map((p) => p.email!)
-    .filter((email) => email.toLowerCase() !== account.email.toLowerCase());
+    .map((p) => p.email!.trim().toLowerCase());
+  const externalEmails = Array.isArray(meeting.externalAttendeeEmails)
+    ? meeting.externalAttendeeEmails.map((e) => e.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const attendeeEmails = Array.from(new Set([...internalEmails, ...externalEmails])).filter(
+    (email) => email !== account.email.toLowerCase(),
+  );
 
   const payload: EwsCalendarItemInput = {
     subject: meeting.title,

@@ -15,6 +15,7 @@ import {
   SYSTEM_MAIL_FOLDERS,
   updateExchangeMailFolderSchema,
   type CalendarFeedInfoDTO,
+  type ExchangeContactDTO,
   type ExchangeMailFolder,
   type ExchangeMailFolderDTO,
   type ExchangeMailMessageDTO,
@@ -41,10 +42,12 @@ import {
   ewsCreateMailFolder,
   ewsDeleteMailFolder,
   ewsDeleteMailItem,
+  ewsFindPersonalContacts,
   ewsGetMailMessage,
   ewsMarkMailRead,
   ewsMoveMailItem,
   ewsRenameMailFolder,
+  ewsResolveNames,
   ewsSendMail,
   testEwsConnection,
 } from "../services/ews.js";
@@ -189,6 +192,9 @@ async function loadMeetingsForIcs(
     recurrence: m.recurrence ?? null,
     overrides: overridesByMeeting.get(m.id) ?? [],
     participants: byMeeting.get(m.id) ?? [],
+    externalAttendeeEmails: Array.isArray(m.externalAttendeeEmails)
+      ? m.externalAttendeeEmails
+      : [],
   }));
 }
 
@@ -1357,4 +1363,168 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
       });
     }
   });
+
+  // -------------------------------------------------------------------------
+  // 5. Exchange Address Book / Global Address List (GAL) & Personal Contacts
+  // -------------------------------------------------------------------------
+
+  const personalContactsCache = new Map<
+    string,
+    { expiresAt: number; contacts: ExchangeContactDTO[] }
+  >();
+
+  app.get<{ Querystring: { q?: string; limit?: string } }>(
+    "/api/v1/exchange/contacts",
+    async (request, reply) => {
+      const auth = await requireEmployee(request, reply);
+      if (!auth) return;
+
+      const query = (request.query.q ?? "").trim();
+      const limit = Math.max(5, Math.min(50, Number(request.query.limit) || 25));
+
+      const [account] = await db
+        .select()
+        .from(exchangeAccounts)
+        .where(eq(exchangeAccounts.userId, auth.sub))
+        .limit(1);
+
+      if (!account || account.status === "disconnected") {
+        return reply.send({
+          exchangeConnected: false,
+          contacts: [] as ExchangeContactDTO[],
+          warning: null,
+        });
+      }
+
+      const config = accountRowToEwsConfig(account);
+      let warning: string | null = null;
+
+      // 1. Personal Outlook Contacts (cached 60s per user)
+      let personalContacts: ExchangeContactDTO[] = [];
+      const cached = personalContactsCache.get(auth.sub);
+      if (cached && cached.expiresAt > Date.now()) {
+        personalContacts = cached.contacts;
+      } else {
+        try {
+          personalContacts = await ewsFindPersonalContacts(config, 100);
+          personalContactsCache.set(auth.sub, {
+            expiresAt: Date.now() + 60_000,
+            contacts: personalContacts,
+          });
+        } catch (err) {
+          warning =
+            err instanceof Error
+              ? err.message
+              : "Не удалось загрузить личные контакты Exchange";
+        }
+      }
+
+      // 2. Active Directory GAL + Contacts resolution via EWS ResolveNames when query >= 2 chars
+      let galContacts: ExchangeContactDTO[] = [];
+      if (query.length >= 2) {
+        try {
+          galContacts = await ewsResolveNames(config, query, limit);
+          warning = null;
+        } catch (err) {
+          warning =
+            err instanceof Error
+              ? err.message
+              : "Не удалось выполнить поиск в адресной книге Exchange (GAL)";
+        }
+      }
+
+      // 3. Supplement with recent Exchange mail/calendar contacts cached in DB
+      const [recentMailRows, recentCalRows] = await Promise.all([
+        db
+          .select({
+            fromName: exchangeMailMessages.fromName,
+            fromEmail: exchangeMailMessages.fromEmail,
+            toRecipients: exchangeMailMessages.toRecipients,
+            ccRecipients: exchangeMailMessages.ccRecipients,
+          })
+          .from(exchangeMailMessages)
+          .where(eq(exchangeMailMessages.userId, auth.sub))
+          .orderBy(desc(exchangeMailMessages.receivedAt))
+          .limit(60),
+        db
+          .select({
+            organizerName: exchangeExternalEvents.organizerName,
+            organizerEmail: exchangeExternalEvents.organizerEmail,
+            attendees: exchangeExternalEvents.attendees,
+          })
+          .from(exchangeExternalEvents)
+          .where(eq(exchangeExternalEvents.userId, auth.sub))
+          .limit(60),
+      ]);
+
+      const recentMap = new Map<string, ExchangeContactDTO>();
+      const addRecent = (emailRaw: string | null | undefined, nameRaw: string | null | undefined) => {
+        const email = emailRaw?.trim().toLowerCase();
+        if (!email || !email.includes("@") || email === account.email.toLowerCase()) return;
+        if (recentMap.has(email)) return;
+        recentMap.set(email, {
+          email,
+          displayName: nameRaw?.trim() || email,
+          jobTitle: null,
+          department: null,
+          company: null,
+          mailboxType: "Mailbox",
+          source: "exchange_recent",
+        });
+      };
+
+      for (const m of recentMailRows) {
+        addRecent(m.fromEmail, m.fromName);
+        if (Array.isArray(m.toRecipients)) {
+          for (const r of m.toRecipients) addRecent(r.email, r.name);
+        }
+        if (Array.isArray(m.ccRecipients)) {
+          for (const r of m.ccRecipients) addRecent(r.email, r.name);
+        }
+      }
+      for (const c of recentCalRows) {
+        addRecent(c.organizerEmail, c.organizerName);
+        if (Array.isArray(c.attendees)) {
+          for (const a of c.attendees) addRecent(a.email, a.name);
+        }
+      }
+
+      // Merge in priority order: GAL ResolveNames -> Personal Contacts -> Recent Exchange
+      const merged = new Map<string, ExchangeContactDTO>();
+      for (const item of galContacts) {
+        merged.set(item.email.toLowerCase(), item);
+      }
+
+      const qLower = query.toLowerCase();
+      const matchesQuery = (c: ExchangeContactDTO) => {
+        if (!qLower) return true;
+        return (
+          c.displayName.toLowerCase().includes(qLower) ||
+          c.email.toLowerCase().includes(qLower) ||
+          (c.department?.toLowerCase().includes(qLower) ?? false) ||
+          (c.jobTitle?.toLowerCase().includes(qLower) ?? false) ||
+          (c.company?.toLowerCase().includes(qLower) ?? false)
+        );
+      };
+
+      for (const item of personalContacts) {
+        const key = item.email.toLowerCase();
+        if (!merged.has(key) && matchesQuery(item)) {
+          merged.set(key, item);
+        }
+      }
+      for (const item of recentMap.values()) {
+        const key = item.email.toLowerCase();
+        if (!merged.has(key) && matchesQuery(item)) {
+          merged.set(key, item);
+        }
+      }
+
+      return reply.send({
+        exchangeConnected: true,
+        contacts: Array.from(merged.values()).slice(0, limit),
+        warning,
+      });
+    },
+  );
 }

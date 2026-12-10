@@ -89,6 +89,7 @@ export const createMeetingSchema = z.object({
   timezone: z.string().trim().min(1).max(64).default("UTC"),
   recurrence: meetingRecurrenceSchema.nullable().optional(),
   participantIds: z.array(z.string().uuid()).max(200).default([]),
+  externalAttendeeEmails: z.array(z.string().trim().email()).max(100).default([]),
   allowExternalGuests: z.boolean().default(true),
   lobbyEnabled: z.boolean().default(false),
   recordingMode: recordingModeSchema.default("audio_video"),
@@ -143,6 +144,7 @@ export interface MeetingSummary {
   transcriptAccessUserIds: string[];
   transcriptAccessUsers: MeetingAccessUserDTO[];
   participants: MeetingParticipantDTO[];
+  externalAttendeeEmails: string[];
   organizerName: string | null;
   createdById?: string | null;
   createdAt: string;
@@ -277,6 +279,7 @@ export const updateMeetingSchema = z.object({
   timezone: z.string().trim().min(1).max(64).optional(),
   recurrence: meetingRecurrenceSchema.nullable().optional(),
   participantIds: z.array(z.string().uuid()).max(200).optional(),
+  externalAttendeeEmails: z.array(z.string().trim().email()).max(100).optional(),
   allowExternalGuests: z.boolean().optional(),
   lobbyEnabled: z.boolean().optional(),
   recordingMode: recordingModeSchema.optional(),
@@ -989,6 +992,16 @@ export interface ExchangeExternalEventDTO {
 export interface ExchangeEmailAddressDTO {
   name: string;
   email: string;
+}
+
+export interface ExchangeContactDTO {
+  email: string;
+  displayName: string;
+  jobTitle: string | null;
+  department: string | null;
+  company: string | null;
+  mailboxType: string | null;
+  source: "exchange_gal" | "exchange_contacts" | "exchange_recent";
 }
 
 export interface ExchangeMailAttachmentDTO {

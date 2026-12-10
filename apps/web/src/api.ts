@@ -24,6 +24,7 @@ import type {
   CreateMeetingInput,
   DirectCallDTO,
   ExchangeAccountDTO,
+  ExchangeContactDTO,
   ExchangeExternalEventDTO,
   ExchangeMailFolder,
   ExchangeMailFolderDTO,
@@ -484,6 +485,17 @@ export const api = {
       { method: "POST" },
       token,
     ),
+
+  searchExchangeContacts: (token: string, query?: string, limit = 25) => {
+    const params = new URLSearchParams();
+    if (query?.trim()) params.set("q", query.trim());
+    params.set("limit", String(limit));
+    return request<{
+      exchangeConnected: boolean;
+      contacts: ExchangeContactDTO[];
+      warning: string | null;
+    }>(`/api/v1/exchange/contacts?${params.toString()}`, {}, token);
+  },
 
   updateExchangeMailSettings: (token: string, body: Partial<ExchangeMailSettingsDTO>) =>
     request<{ mailSettings: ExchangeMailSettingsDTO; account: ExchangeAccountDTO }>(

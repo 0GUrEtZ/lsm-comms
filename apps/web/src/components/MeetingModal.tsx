@@ -26,6 +26,7 @@ import {
   zonedPartsToUtcDate,
   type CalendarAvailabilityResponseDTO,
   type CreateMeetingInput,
+  type ExchangeContactDTO,
   type ExchangeNotifyMode,
   type MeetingAccessPolicy,
   type MeetingRecurrenceRule,
@@ -38,6 +39,7 @@ import {
 } from "@lsm/shared";
 import { api } from "../api";
 import { getAvatarGradient, getInitials, getTagBadgeClass } from "../lib/uiHelpers";
+import { ExchangeContactInput } from "./ExchangeContactInput";
 import {
   AvailabilityStatusStrip,
   getDayWindowInTimezone,
@@ -187,6 +189,7 @@ export interface MeetingModalProps {
     title?: string;
     description?: string;
     participantIds?: string[];
+    externalAttendeeEmails?: string[];
     durationMinutes?: number;
   } | null;
   defaultScheduled?: boolean;
@@ -338,6 +341,7 @@ export function MeetingModal({
   // Participants & Scheduling Assistant state
   const [participantIds, setParticipantIds] = useState<string[]>([]);
   const [extraEmails, setExtraEmails] = useState<string[]>([]);
+  const [externalContactNames, setExternalContactNames] = useState<Record<string, string>>({});
   const [participantSearch, setParticipantSearch] = useState("");
   const [availabilityData, setAvailabilityData] = useState<CalendarAvailabilityResponseDTO | null>(
     null,
@@ -418,6 +422,7 @@ export function MeetingModal({
           .filter((p) => p.role !== "organizer" && p.userId !== currentUserId)
           .map((p) => p.userId),
       );
+      setExtraEmails(initialMeeting.externalAttendeeEmails ?? []);
       setAllowExternalGuests(initialMeeting.allowExternalGuests);
       setLobbyEnabled(initialMeeting.lobbyEnabled);
       setRecordingMode(initialMeeting.recordingMode ?? "audio_video");
@@ -443,6 +448,7 @@ export function MeetingModal({
       setRecurrenceUntilDate(toLocalDateInput(untilDefault));
       setRecurrenceCount(10);
       setParticipantIds(initialDraft?.participantIds ?? []);
+      setExtraEmails(initialDraft?.externalAttendeeEmails ?? []);
       setAllowExternalGuests(true);
       setLobbyEnabled(false);
       setRecordingMode("audio_video");
@@ -714,6 +720,7 @@ export function MeetingModal({
       timezone,
       recurrence: builtRecurrence,
       participantIds,
+      externalAttendeeEmails: extraEmails,
       allowExternalGuests,
       lobbyEnabled: allowExternalGuests ? lobbyEnabled : false,
       recordingMode,
@@ -1168,13 +1175,13 @@ export function MeetingModal({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
                   <Users className="h-3.5 w-3.5 text-sky-400" />
-                  <span>Участники ({participantIds.length + 1})</span>
+                  <span>Участники ({participantIds.length + extraEmails.length + 1})</span>
                 </div>
                 <span className="text-[11px] text-slate-400">Вы добавлены как организатор</span>
               </div>
 
-              {/* Выбранные чипы */}
-              {selectedParticipantUsers.length > 0 && (
+              {/* Выбранные чипы (сотрудники LSM + внешние участники Exchange/Outlook) */}
+              {(selectedParticipantUsers.length > 0 || extraEmails.length > 0) && (
                 <div className="flex flex-wrap gap-1.5">
                   {selectedParticipantUsers.map((u) => (
                     <span
@@ -1192,8 +1199,80 @@ export function MeetingModal({
                       </button>
                     </span>
                   ))}
+                  {extraEmails.map((email) => {
+                    const resolvedName = externalContactNames[email.toLowerCase()];
+                    return (
+                      <span
+                        key={email}
+                        data-testid={`meeting-modal-external-chip-${email}`}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/35 bg-cyan-500/15 pl-2 pr-1.5 py-0.5 text-xs text-cyan-100"
+                      >
+                        <span className="truncate max-w-[220px]">
+                          {resolvedName ? `${resolvedName} (${email})` : email}
+                        </span>
+                        <span className="rounded bg-cyan-500/25 px-1 py-0 text-[9px] font-semibold text-cyan-200">
+                          Outlook
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExtraEmails((prev) =>
+                              prev.filter((e) => e.toLowerCase() !== email.toLowerCase()),
+                            )
+                          }
+                          className="rounded-full p-0.5 text-cyan-300 hover:bg-cyan-500/30 hover:text-white"
+                          aria-label={`Удалить ${email}`}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    );
+                  })}
                 </div>
               )}
+
+              {/* Добавление коллег из адресной книги Exchange / Outlook (даже если их нет в LSM.Comms) */}
+              <div className="space-y-1.5 rounded-xl border border-cyan-500/20 bg-cyan-500/[0.04] p-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-cyan-100">
+                    Пригласить из адресной книги Exchange / по email
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {exchangeConnected
+                      ? "GAL + контакты Outlook • уйдёт приглашение"
+                      : "Добавится в .ics и приглашение Exchange"}
+                  </span>
+                </div>
+                <ExchangeContactInput
+                  token={token}
+                  exchangeConnected={exchangeConnected}
+                  users={users}
+                  currentUserId={currentUserId}
+                  selectedParticipantIds={participantIds}
+                  selectedEmails={extraEmails}
+                  onAddEmail={(email: string, contact?: ExchangeContactDTO) => {
+                    const lower = email.trim().toLowerCase();
+                    if (contact?.displayName && contact.displayName !== lower) {
+                      setExternalContactNames((prev) => ({ ...prev, [lower]: contact.displayName }));
+                    }
+                    setExtraEmails((prev) =>
+                      prev.some((e) => e.toLowerCase() === lower) ? prev : [...prev, lower],
+                    );
+                  }}
+                  onSelectRegisteredUser={(uid) => {
+                    setParticipantIds((prev) => (prev.includes(uid) ? prev : [...prev, uid]));
+                  }}
+                  placeholder={
+                    exchangeConnected
+                      ? "Имя, фамилия, переговорная или email из Exchange..."
+                      : "Введите email коллеги из Outlook..."
+                  }
+                  buttonLabel="Добавить"
+                  dropdownDirection="down"
+                  inputTestId="meeting-modal-exchange-contact-input"
+                  addButtonTestId="meeting-modal-exchange-contact-add-btn"
+                />
+              </div>
 
               {/* Быстрое добавление по тегу */}
               {availableTags.length > 0 && (

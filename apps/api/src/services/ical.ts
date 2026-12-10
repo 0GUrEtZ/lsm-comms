@@ -22,6 +22,7 @@ export interface IcsMeetingInput {
   recurrence: MeetingRecurrenceRule | null;
   overrides?: MeetingOccurrenceOverrideDTO[];
   participants: IcsMeetingParticipant[];
+  externalAttendeeEmails?: string[];
 }
 
 const ICS_WEEKDAYS: Record<number, string> = {
@@ -185,10 +186,26 @@ function buildVEventLines(meeting: IcsMeetingInput, webBaseUrl: string): string[
     lines.push(`ORGANIZER;CN="${escapeIcsParam(organizer.displayName)}":mailto:${organizer.email}`);
   }
 
+  const seenAttendeeEmails = new Set<string>();
+  if (organizer?.email) {
+    seenAttendeeEmails.add(organizer.email.toLowerCase());
+  }
+
   for (const p of meeting.participants) {
     if (!p.email || p.role === "organizer") continue;
+    const lower = p.email.toLowerCase();
+    if (seenAttendeeEmails.has(lower)) continue;
+    seenAttendeeEmails.add(lower);
     lines.push(
       `ATTENDEE;CN="${escapeIcsParam(p.displayName)}";ROLE=REQ-PARTICIPANT;PARTSTAT=${mapRsvpToPartstat(p.rsvpStatus)}:mailto:${p.email}`,
+    );
+  }
+  for (const extEmail of meeting.externalAttendeeEmails ?? []) {
+    const clean = extEmail.trim().toLowerCase();
+    if (!clean || seenAttendeeEmails.has(clean)) continue;
+    seenAttendeeEmails.add(clean);
+    lines.push(
+      `ATTENDEE;CN="${escapeIcsParam(clean)}";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION:mailto:${clean}`,
     );
   }
 
@@ -225,10 +242,25 @@ function buildVEventLines(meeting: IcsMeetingInput, webBaseUrl: string): string[
     if (organizer?.email) {
       lines.push(`ORGANIZER;CN="${escapeIcsParam(organizer.displayName)}":mailto:${organizer.email}`);
     }
+    const seenOverrideEmails = new Set<string>();
+    if (organizer?.email) {
+      seenOverrideEmails.add(organizer.email.toLowerCase());
+    }
     for (const p of meeting.participants) {
       if (!p.email || p.role === "organizer") continue;
+      const lower = p.email.toLowerCase();
+      if (seenOverrideEmails.has(lower)) continue;
+      seenOverrideEmails.add(lower);
       lines.push(
         `ATTENDEE;CN="${escapeIcsParam(p.displayName)}";ROLE=REQ-PARTICIPANT;PARTSTAT=${mapRsvpToPartstat(p.rsvpStatus)}:mailto:${p.email}`,
+      );
+    }
+    for (const extEmail of meeting.externalAttendeeEmails ?? []) {
+      const clean = extEmail.trim().toLowerCase();
+      if (!clean || seenOverrideEmails.has(clean)) continue;
+      seenOverrideEmails.add(clean);
+      lines.push(
+        `ATTENDEE;CN="${escapeIcsParam(clean)}";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION:mailto:${clean}`,
       );
     }
     lines.push("END:VEVENT");

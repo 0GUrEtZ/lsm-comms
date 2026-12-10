@@ -261,6 +261,10 @@ export const callSessions = pgTable(
       .$type<string[]>()
       .notNull()
       .default([]),
+    externalAttendeeEmails: jsonb("external_attendee_emails")
+      .$type<string[]>()
+      .notNull()
+      .default([]),
     createdById: uuid("created_by_id").references(() => users.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     endedAt: timestamp("ended_at", { withTimezone: true }),

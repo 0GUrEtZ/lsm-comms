@@ -9,7 +9,6 @@ import {
   Clock,
   HelpCircle,
   Loader2,
-  MailPlus,
   Plus,
   RefreshCw,
   Search,
@@ -26,11 +25,13 @@ import {
   type AvailabilityBlockDTO,
   type AvailabilityBusyType,
   type CalendarAvailabilityResponseDTO,
+  type ExchangeContactDTO,
   type PublicUser,
   type SuggestedTimeSlotDTO,
 } from "@lsm/shared";
 import { api } from "../api";
 import { getAvatarGradient, getInitials, getTagBadgeClass } from "../lib/uiHelpers";
+import { ExchangeContactInput } from "./ExchangeContactInput";
 
 export const BUSY_META: Record<
   AvailabilityBusyType,
@@ -420,8 +421,7 @@ export function SchedulingAssistant({
   const [showFullDay, setShowFullDay] = useState(false);
   const [addSearch, setAddSearch] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
-  const [emailInput, setEmailInput] = useState("");
-  const [emailError, setEmailError] = useState<string | null>(null);
+  const [resolvedNamesByEmail, setResolvedNamesByEmail] = useState<Record<string, string>>({});
 
   // Internal fetch state used when externalData is not managed by parent
   const isControlled = externalData !== undefined;
@@ -645,28 +645,16 @@ export function SchedulingAssistant({
     onChangeParticipants(Array.from(new Set([...participantIds, ...matched])));
   }
 
-  function handleAddExternalEmail() {
+  function handleAddExternalEmailValue(email: string, contact?: ExchangeContactDTO) {
     if (!onChangeExtraEmails) return;
-    const cleaned = emailInput.trim().toLowerCase();
+    const cleaned = email.trim().toLowerCase();
     if (!cleaned) return;
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) {
-      setEmailError("Введите корректный email (например, room-a@company.local)");
-      return;
+    if (contact?.displayName && contact.displayName !== cleaned) {
+      setResolvedNamesByEmail((prev) => ({ ...prev, [cleaned]: contact.displayName }));
     }
-    setEmailError(null);
-    // If email matches a directory colleague, add them as participant instead
-    const matchedUser = users.find((u) => u.email?.toLowerCase() === cleaned);
-    if (matchedUser && matchedUser.id !== currentUserId) {
-      if (!participantSet.has(matchedUser.id)) {
-        onChangeParticipants([...participantIds, matchedUser.id]);
-      }
-      setEmailInput("");
-      return;
-    }
-    if (!extraEmails.includes(cleaned)) {
+    if (!extraEmails.some((e) => e.toLowerCase() === cleaned)) {
       onChangeExtraEmails([...extraEmails, cleaned]);
     }
-    setEmailInput("");
   }
 
   function handleRemoveAttendee(att: AttendeeAvailabilityDTO) {
@@ -1059,18 +1047,30 @@ export function SchedulingAssistant({
                       <div className="sticky left-0 z-10 flex w-[220px] shrink-0 items-center justify-between gap-2 border-r border-white/[0.08] bg-[#131c26] px-3 py-2 group-hover:bg-[#172230]">
                         <div className="flex min-w-0 items-center gap-2">
                           <div
-                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[10px] font-semibold text-white ${getAvatarGradient(att.displayName)}`}
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[10px] font-semibold text-white ${getAvatarGradient(
+                              (att.email && resolvedNamesByEmail[att.email.toLowerCase()]) ||
+                                att.displayName,
+                            )}`}
                           >
-                            {getInitials(att.displayName)}
+                            {getInitials(
+                              (att.email && resolvedNamesByEmail[att.email.toLowerCase()]) ||
+                                att.displayName,
+                            )}
                           </div>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1">
                               <span className="truncate text-xs font-medium text-slate-100">
-                                {att.displayName}
+                                {(att.email && resolvedNamesByEmail[att.email.toLowerCase()]) ||
+                                  att.displayName}
                               </span>
                               {att.isOrganizer && (
                                 <span className="shrink-0 rounded bg-sky-500/20 px-1 py-0.2 text-[9px] font-semibold text-sky-300">
                                   Вы
+                                </span>
+                              )}
+                              {att.isExternalMailbox && (
+                                <span className="shrink-0 rounded bg-cyan-500/20 px-1 py-0.2 text-[9px] font-semibold text-cyan-200">
+                                  Outlook
                                 </span>
                               )}
                             </div>
@@ -1281,42 +1281,34 @@ export function SchedulingAssistant({
                 )}
               </div>
 
-              {/* External Exchange Mailbox / Meeting Room Email Input */}
+              {/* External Exchange Address Book (GAL + Contacts) / Meeting Room Picker */}
               {onChangeExtraEmails && (
-                <div className="flex items-center gap-1.5">
-                  <div className="relative">
-                    <MailPlus className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-cyan-400" />
-                    <input
-                      type="email"
-                      data-testid="sa-external-email-input"
-                      value={emailInput}
-                      onChange={(e) => {
-                        setEmailInput(e.target.value);
-                        if (emailError) setEmailError(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          handleAddExternalEmail();
-                        }
-                      }}
-                      placeholder="Ящик Exchange / переговорная..."
-                      className="w-56 rounded-xl border border-white/[0.08] bg-[#0e1621] py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="sa-external-email-add-btn"
-                    onClick={handleAddExternalEmail}
-                    className="rounded-xl border border-cyan-500/35 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 transition"
-                  >
-                    Проверить
-                  </button>
-                </div>
+                <ExchangeContactInput
+                  token={token}
+                  exchangeConnected={exchangeConnected}
+                  users={users}
+                  currentUserId={currentUserId}
+                  selectedParticipantIds={participantIds}
+                  selectedEmails={extraEmails}
+                  onAddEmail={handleAddExternalEmailValue}
+                  onSelectRegisteredUser={(uid) => {
+                    if (!participantSet.has(uid)) {
+                      onChangeParticipants([...participantIds, uid]);
+                    }
+                  }}
+                  placeholder={
+                    exchangeConnected
+                      ? "Адресная книга Exchange / переговорная..."
+                      : "Email коллеги из Outlook..."
+                  }
+                  buttonLabel="Добавить"
+                  dropdownDirection="up"
+                  inputTestId="sa-external-email-input"
+                  addButtonTestId="sa-external-email-add-btn"
+                  className="flex-1 min-w-[260px]"
+                />
               )}
             </div>
-
-            {emailError && <div className="text-[11px] text-rose-300">{emailError}</div>}
 
             {/* Department tags + Legend */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
