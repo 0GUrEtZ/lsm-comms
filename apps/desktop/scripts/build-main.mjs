@@ -44,9 +44,14 @@ await Promise.all([
     entryPoints: [path.join(ROOT, "src/connect-preload.ts")],
     outfile: path.join(outDir, "connect-preload.cjs"),
   }),
+  build({
+    ...common,
+    entryPoints: [path.join(ROOT, "src/updater-preload.ts")],
+    outfile: path.join(outDir, "updater-preload.cjs"),
+  }),
 ]);
 
-for (const htmlFile of ["connect.html", "screen-picker.html"]) {
+for (const htmlFile of ["connect.html", "screen-picker.html", "updater.html"]) {
   fs.copyFileSync(path.join(ROOT, "src/ui", htmlFile), path.join(outDir, "ui", htmlFile));
 }
 

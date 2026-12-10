@@ -3,7 +3,9 @@ import type { FastifyInstance } from "fastify";
 import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
+  inviteToCallSchema,
   startDirectCallSchema,
+  type CallInviteDTO,
   type ChatMessageDTO,
   type DirectCallDTO,
   type JoinMeetingResponse,
@@ -14,9 +16,11 @@ import { db } from "../db/index.js";
 import {
   aiAgents,
   aiAgentSessions,
+  callInvites,
   callSessions,
   conversationMembers,
   conversations,
+  meetingParticipants,
   messages,
   recordings,
   users,
@@ -31,11 +35,13 @@ import {
   startIncomingCallPushPulse,
 } from "../services/web-push.js";
 import { requireUser } from "./auth.js";
+import { buildMeetingSummary } from "./meetings.js";
 
 const MISSED_CALL_TIMEOUT_MS = 40_000;
 const uuidSchema = z.string().uuid();
 
 const missedTimers = new Map<string, NodeJS.Timeout>();
+const inviteMissedTimers = new Map<string, NodeJS.Timeout>();
 const callWithVideoMap = new Map<string, boolean>();
 
 function clearMissedTimer(callId: string): void {
@@ -44,6 +50,18 @@ function clearMissedTimer(callId: string): void {
     clearTimeout(timer);
     missedTimers.delete(callId);
   }
+}
+
+function clearInviteMissedTimer(inviteId: string): void {
+  const timer = inviteMissedTimers.get(inviteId);
+  if (timer) {
+    clearTimeout(timer);
+    inviteMissedTimers.delete(inviteId);
+  }
+}
+
+function invitePulseKey(inviteId: string): string {
+  return `invite:${inviteId}`;
 }
 
 function emitToRooms<E extends keyof ServerToClientEvents>(
@@ -295,6 +313,164 @@ async function handleMissedCallTimeout(
   }
 }
 
+async function canUserAccessCallSession(
+  call: typeof callSessions.$inferSelect,
+  auth: UserTokenPayload,
+): Promise<{ allowed: boolean; isConversationMember: boolean }> {
+  const member = await isConversationMember(call.conversationId, auth.sub);
+  if (member) {
+    return { allowed: true, isConversationMember: true };
+  }
+  if (auth.role === "admin" || call.createdById === auth.sub) {
+    return { allowed: true, isConversationMember: false };
+  }
+  if (call.kind === "meeting") {
+    const [participant] = await db
+      .select({ id: meetingParticipants.id })
+      .from(meetingParticipants)
+      .where(
+        and(
+          eq(meetingParticipants.callSessionId, call.id),
+          eq(meetingParticipants.userId, auth.sub),
+        ),
+      )
+      .limit(1);
+    if (participant) {
+      return { allowed: true, isConversationMember: false };
+    }
+  }
+  const [invite] = await db
+    .select({ id: callInvites.id })
+    .from(callInvites)
+    .where(and(eq(callInvites.callSessionId, call.id), eq(callInvites.inviteeId, auth.sub)))
+    .limit(1);
+  if (invite) {
+    return { allowed: true, isConversationMember: false };
+  }
+  return { allowed: false, isConversationMember: false };
+}
+
+async function hydrateCallInvites(
+  rows: (typeof callInvites.$inferSelect)[],
+): Promise<CallInviteDTO[]> {
+  if (rows.length === 0) return [];
+  const userIds = Array.from(
+    new Set(rows.flatMap((r) => [r.inviterId, r.inviteeId]).filter(Boolean)),
+  );
+  const userRows =
+    userIds.length > 0
+      ? await db
+          .select({
+            id: users.id,
+            displayName: users.displayName,
+            email: users.email,
+          })
+          .from(users)
+          .where(inArray(users.id, userIds))
+      : [];
+  const userMap = new Map(userRows.map((u) => [u.id, u]));
+
+  return rows.map((row) => {
+    const inviter = userMap.get(row.inviterId);
+    const invitee = userMap.get(row.inviteeId);
+    return {
+      id: row.id,
+      callSessionId: row.callSessionId,
+      inviterId: row.inviterId,
+      inviterName: inviter?.displayName ?? "Коллега",
+      inviteeId: row.inviteeId,
+      inviteeName: invitee?.displayName ?? "Сотрудник",
+      inviteeEmail: invitee?.email ?? null,
+      withVideo: row.withVideo,
+      status: row.status,
+      createdAt: row.createdAt.toISOString(),
+      respondedAt: row.respondedAt ? row.respondedAt.toISOString() : null,
+    };
+  });
+}
+
+function emitCallInviteUpdated(
+  call: Pick<typeof callSessions.$inferSelect, "id" | "conversationId">,
+  invite: CallInviteDTO,
+): void {
+  const rooms = Array.from(
+    new Set([
+      `call:${call.id}`,
+      `conversation:${call.conversationId}`,
+      `user:${invite.inviterId}`,
+      `user:${invite.inviteeId}`,
+    ]),
+  );
+  emitToRooms(rooms, "call:invite_updated", {
+    callSessionId: call.id,
+    invite,
+  });
+}
+
+async function handleMissedInviteTimeout(
+  inviteId: string,
+  call: Pick<typeof callSessions.$inferSelect, "id" | "conversationId" | "kind" | "title">,
+  inviterName: string,
+): Promise<void> {
+  inviteMissedTimers.delete(inviteId);
+  try {
+    const [updated] = await db
+      .update(callInvites)
+      .set({ status: "missed", respondedAt: new Date() })
+      .where(and(eq(callInvites.id, inviteId), eq(callInvites.status, "ringing")))
+      .returning();
+
+    if (!updated) return;
+
+    const [dto] = await hydrateCallInvites([updated]);
+    if (dto) {
+      emitCallInviteUpdated(call, dto);
+    }
+
+    emitToRooms([`user:${updated.inviteeId}`], "call:ended", {
+      callId: call.id,
+      reason: "missed",
+    });
+
+    void sendCallMissedPush({
+      recipientUserIds: [updated.inviteeId],
+      callId: call.id,
+      conversationId: call.conversationId,
+      callerName: inviterName,
+      callKind: call.kind,
+      conversationTitle: call.title,
+      pulseKey: invitePulseKey(inviteId),
+    });
+  } catch {
+    // ignore background timeout errors
+  }
+}
+
+export async function cancelAllRingingInvitesForCall(
+  call: Pick<typeof callSessions.$inferSelect, "id" | "conversationId">,
+): Promise<void> {
+  const cancelledRows = await db
+    .update(callInvites)
+    .set({ status: "cancelled", respondedAt: new Date() })
+    .where(and(eq(callInvites.callSessionId, call.id), eq(callInvites.status, "ringing")))
+    .returning();
+
+  if (cancelledRows.length === 0) return;
+
+  const dtos = await hydrateCallInvites(cancelledRows);
+  for (const dto of dtos) {
+    clearInviteMissedTimer(dto.id);
+    emitCallInviteUpdated(call, dto);
+    emitToRooms([`user:${dto.inviteeId}`], "call:ended", {
+      callId: call.id,
+      reason: "cancelled",
+    });
+    void sendCallEndedPush([dto.inviteeId], call.id, call.conversationId, {
+      pulseKey: invitePulseKey(dto.id),
+    });
+  }
+}
+
 export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Params: { id: string } }>(
     "/api/v1/conversations/:id/call",
@@ -460,21 +636,33 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
       const [call] = await db
         .select()
         .from(callSessions)
-        .where(and(eq(callSessions.id, parsedCallId.data), eq(callSessions.kind, "direct_call")))
+        .where(eq(callSessions.id, parsedCallId.data))
         .limit(1);
 
       if (!call) {
         return reply.code(404).send({ error: "Звонок не найден" });
       }
 
-      const member = await isConversationMember(call.conversationId, auth.sub);
-      if (!member) {
+      const access = await canUserAccessCallSession(call, auth);
+      if (!access.allowed) {
         return reply.code(403).send({ error: "Вы не являетесь участником этого звонка" });
       }
 
       if (call.status === "ended") {
         return reply.code(409).send({ error: "Звонок уже завершен" });
       }
+
+      // Проверяем, есть ли активное входящее приглашение (звонок из созвона) для этого пользователя
+      const ringingInvites = await db
+        .select()
+        .from(callInvites)
+        .where(
+          and(
+            eq(callInvites.callSessionId, call.id),
+            eq(callInvites.inviteeId, auth.sub),
+            eq(callInvites.status, "ringing"),
+          ),
+        );
 
       let activeCall = call;
       if (call.status === "ringing") {
@@ -498,32 +686,119 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
-      clearMissedTimer(call.id);
-
       const chatToken = extractBearerToken(request.headers.authorization)!;
-      const session = await buildParticipantJoinResponse(activeCall, auth, chatToken);
+
+      // Помечаем приглашение(я) принятым(и)
+      if (ringingInvites.length > 0) {
+        const acceptedRows = await db
+          .update(callInvites)
+          .set({ status: "accepted", respondedAt: new Date() })
+          .where(
+            and(
+              eq(callInvites.callSessionId, call.id),
+              eq(callInvites.inviteeId, auth.sub),
+              eq(callInvites.status, "ringing"),
+            ),
+          )
+          .returning();
+
+        const dtos = await hydrateCallInvites(acceptedRows);
+        for (const dto of dtos) {
+          clearInviteMissedTimer(dto.id);
+          emitCallInviteUpdated(activeCall, dto);
+          void sendCallEndedPush([auth.sub], activeCall.id, activeCall.conversationId, {
+            pulseKey: invitePulseKey(dto.id),
+          });
+        }
+      }
 
       const io = getSocketServer();
-      io?.to(`user:${auth.sub}`).emit("call:answered_elsewhere", { callId: call.id });
+      io?.to(`user:${auth.sub}`).emit("call:answered_elsewhere", { callId: activeCall.id });
 
-      const memberIds = await getMemberUserIds(call.conversationId);
+      if (activeCall.kind === "meeting") {
+        await Promise.all([
+          db
+            .insert(conversationMembers)
+            .values({
+              conversationId: activeCall.conversationId,
+              userId: auth.sub,
+              role: "member",
+            })
+            .onConflictDoNothing(),
+          db
+            .insert(meetingParticipants)
+            .values({
+              callSessionId: activeCall.id,
+              userId: auth.sub,
+              role: activeCall.createdById === auth.sub ? "organizer" : "participant",
+              rsvpStatus: "accepted",
+            })
+            .onConflictDoUpdate({
+              target: [meetingParticipants.callSessionId, meetingParticipants.userId],
+              set: { rsvpStatus: "accepted" },
+            }),
+        ]);
+
+        const identity = `user:${auth.sub}`;
+        const lkToken = await createLivekitParticipantToken({
+          roomName: activeCall.livekitRoomName,
+          identity,
+          name: auth.displayName,
+          isExternal: auth.role === "guest",
+        });
+        const meeting = await buildMeetingSummary(activeCall, auth);
+        const session: JoinMeetingResponse = {
+          meeting,
+          livekit: {
+            url: env.LIVEKIT_PUBLIC_URL,
+            roomName: activeCall.livekitRoomName,
+            token: lkToken,
+          },
+          chatToken,
+          participant: {
+            identity,
+            displayName: auth.displayName,
+            isExternal: auth.role === "guest",
+          },
+        };
+
+        io?.to(`user:${auth.sub}`).emit("meeting:updated", { meetingId: activeCall.id });
+
+        return reply.send({
+          session,
+          callKind: "meeting" as const,
+          isInvitedParticipant: true,
+        });
+      }
+
+      clearMissedTimer(activeCall.id);
+
+      const session = await buildParticipantJoinResponse(activeCall, auth, chatToken);
+
+      const memberIds = await getMemberUserIds(activeCall.conversationId);
       emitToRooms(
         memberIds.map((uid) => `user:${uid}`),
         "call:accepted",
         {
-          callId: call.id,
-          conversationId: call.conversationId,
+          callId: activeCall.id,
+          conversationId: activeCall.conversationId,
           acceptedByName: auth.displayName,
         },
       );
-      void sendCallEndedPush(memberIds, call.id, call.conversationId);
+      if (access.isConversationMember) {
+        void sendCallEndedPush(memberIds, activeCall.id, activeCall.conversationId);
+      }
 
-      return reply.send({ session });
+      return reply.send({
+        session,
+        callKind: "direct_call" as const,
+        isInvitedParticipant: !access.isConversationMember,
+      });
     },
   );
 
   app.post<{ Params: { callId: string } }>(
-    "/api/v1/calls/:callId/decline",
+    "/api/v1/calls/:callId/rejoin",
     async (request, reply) => {
       const auth = await requireUser(request, reply);
       if (!auth) return;
@@ -543,9 +818,82 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(404).send({ error: "Звонок не найден" });
       }
 
-      const member = await isConversationMember(call.conversationId, auth.sub);
-      if (!member) {
+      const access = await canUserAccessCallSession(call, auth);
+      if (!access.allowed) {
         return reply.code(403).send({ error: "Вы не являетесь участником этого звонка" });
+      }
+
+      if (call.status === "ended") {
+        return reply.code(409).send({ error: "Звонок уже завершен" });
+      }
+
+      const chatToken = extractBearerToken(request.headers.authorization)!;
+      const session = await buildParticipantJoinResponse(call, auth, chatToken);
+
+      return reply.send({ session, status: call.status });
+    },
+  );
+
+  app.post<{ Params: { callId: string } }>(
+    "/api/v1/calls/:callId/decline",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+
+      const parsedCallId = uuidSchema.safeParse(request.params.callId);
+      if (!parsedCallId.success) {
+        return reply.code(404).send({ error: "Звонок не найден" });
+      }
+
+      const [call] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, parsedCallId.data))
+        .limit(1);
+
+      if (!call) {
+        return reply.code(404).send({ error: "Звонок не найден" });
+      }
+
+      const access = await canUserAccessCallSession(call, auth);
+      if (!access.allowed) {
+        return reply.code(403).send({ error: "Вы не являетесь участником этого звонка" });
+      }
+
+      // Если пользователь отклоняет входящее приглашение в уже идущий созвон / встречу —
+      // отклоняем ТОЛЬКО его приглашение, не завершая сам созвон
+      const declinedInvites = await db
+        .update(callInvites)
+        .set({ status: "declined", respondedAt: new Date() })
+        .where(
+          and(
+            eq(callInvites.callSessionId, call.id),
+            eq(callInvites.inviteeId, auth.sub),
+            eq(callInvites.status, "ringing"),
+          ),
+        )
+        .returning();
+
+      if (declinedInvites.length > 0) {
+        const dtos = await hydrateCallInvites(declinedInvites);
+        for (const dto of dtos) {
+          clearInviteMissedTimer(dto.id);
+          emitCallInviteUpdated(call, dto);
+          void sendCallEndedPush([auth.sub], call.id, call.conversationId, {
+            pulseKey: invitePulseKey(dto.id),
+          });
+        }
+        getSocketServer()
+          ?.to(`user:${auth.sub}`)
+          .emit("call:answered_elsewhere", { callId: call.id });
+        return reply.send({ ok: true });
+      }
+
+      if (call.kind !== "direct_call") {
+        getSocketServer()
+          ?.to(`user:${auth.sub}`)
+          .emit("call:answered_elsewhere", { callId: call.id });
+        return reply.send({ ok: true });
       }
 
       const memberIds = await getMemberUserIds(call.conversationId);
@@ -568,6 +916,7 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
 
         if (updated) {
           callWithVideoMap.delete(call.id);
+          await cancelAllRingingInvitesForCall(call);
           await postCallLogMessage(call.conversationId, `Звонок отклонен (${auth.displayName})`);
 
           const rooms = [
@@ -604,9 +953,14 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(404).send({ error: "Звонок не найден" });
       }
 
-      const member = await isConversationMember(call.conversationId, auth.sub);
-      if (!member) {
+      const access = await canUserAccessCallSession(call, auth);
+      if (!access.allowed) {
         return reply.code(403).send({ error: "Вы не являетесь участником этого звонка" });
+      }
+
+      // Если выходит 3-й участник, добавленный через звонок из созвона, не обрываем основной звонок
+      if (!access.isConversationMember) {
+        return reply.send({ ok: true });
       }
 
       clearMissedTimer(call.id);
@@ -623,6 +977,7 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
 
         if (updated) {
           callWithVideoMap.delete(call.id);
+          await cancelAllRingingInvitesForCall(call);
 
           const logContent = wasRinging
             ? "Отмененный звонок"
@@ -646,50 +1001,377 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
+  // --- Звонок из созвона: пригласить и позвонить коллеге прямо во время активного звонка/встречи ---
+
+  app.post<{ Params: { callId: string } }>(
+    "/api/v1/calls/:callId/invite",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+      if (auth.role === "guest") {
+        return reply.code(403).send({ error: "Доступно только сотрудникам" });
+      }
+
+      const parsedCallId = uuidSchema.safeParse(request.params.callId);
+      if (!parsedCallId.success) {
+        return reply.code(404).send({ error: "Созвон не найден" });
+      }
+
+      const parsedBody = inviteToCallSchema.safeParse(request.body ?? {});
+      if (!parsedBody.success) {
+        return reply
+          .code(400)
+          .send({ error: "Validation error", details: parsedBody.error.flatten() });
+      }
+
+      const [call] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, parsedCallId.data))
+        .limit(1);
+
+      if (!call) {
+        return reply.code(404).send({ error: "Созвон не найден" });
+      }
+      if (call.status === "ended") {
+        return reply.code(409).send({ error: "Созвон уже завершен" });
+      }
+
+      const access = await canUserAccessCallSession(call, auth);
+      if (!access.allowed) {
+        return reply.code(403).send({ error: "Нет доступа к этому созвону" });
+      }
+
+      const requestedIds = Array.from(
+        new Set(parsedBody.data.userIds.filter((uid) => uid !== auth.sub)),
+      );
+      if (requestedIds.length === 0) {
+        return reply.code(400).send({ error: "Выберите хотя бы одного коллегу" });
+      }
+
+      const targetUsers = await db
+        .select({
+          id: users.id,
+          displayName: users.displayName,
+          email: users.email,
+          role: users.role,
+          isBlocked: users.isBlocked,
+        })
+        .from(users)
+        .where(inArray(users.id, requestedIds));
+
+      const validUsers = targetUsers.filter((u) => !u.isBlocked && u.role !== "guest");
+      if (validUsers.length === 0) {
+        return reply.code(404).send({ error: "Указанные сотрудники не найдены" });
+      }
+
+      const existingRinging = await db
+        .select()
+        .from(callInvites)
+        .where(
+          and(
+            eq(callInvites.callSessionId, call.id),
+            eq(callInvites.status, "ringing"),
+            inArray(
+              callInvites.inviteeId,
+              validUsers.map((u) => u.id),
+            ),
+          ),
+        );
+      const existingByInvitee = new Map(existingRinging.map((r) => [r.inviteeId, r]));
+
+      const createdRows: (typeof callInvites.$inferSelect)[] = [];
+      for (const target of validUsers) {
+        const existing = existingByInvitee.get(target.id);
+        if (existing) {
+          createdRows.push(existing);
+          continue;
+        }
+
+        const [inserted] = await db
+          .insert(callInvites)
+          .values({
+            callSessionId: call.id,
+            inviterId: auth.sub,
+            inviteeId: target.id,
+            withVideo: parsedBody.data.withVideo,
+            status: "ringing",
+          })
+          .returning();
+
+        if (inserted) {
+          createdRows.push(inserted);
+        }
+
+        // Для ВКС-встречи сразу добавляем приглашённого в участники встречи и чат встречи
+        if (call.kind === "meeting") {
+          await Promise.all([
+            db
+              .insert(meetingParticipants)
+              .values({
+                callSessionId: call.id,
+                userId: target.id,
+                role: "participant",
+                rsvpStatus: "pending",
+              })
+              .onConflictDoNothing(),
+            db
+              .insert(conversationMembers)
+              .values({
+                conversationId: call.conversationId,
+                userId: target.id,
+                role: "member",
+              })
+              .onConflictDoNothing(),
+          ]);
+          emitToRooms([`user:${target.id}`], "meeting:updated", { meetingId: call.id });
+        }
+      }
+
+      const dtos = await hydrateCallInvites(createdRows);
+      const callTitle = call.title?.trim() || "Созвон";
+
+      for (const dto of dtos) {
+        if (existingByInvitee.has(dto.inviteeId)) {
+          continue;
+        }
+
+        emitCallInviteUpdated(call, dto);
+
+        // Входящий дозвон в открытых клиентах (Web/PWA, Desktop Electron, Mobile)
+        emitToRooms([`user:${dto.inviteeId}`], "call:incoming", {
+          callId: call.id,
+          conversationId: call.conversationId,
+          conversationTitle: callTitle,
+          callerId: auth.sub,
+          callerName: auth.displayName,
+          withVideo: dto.withVideo,
+          callKind: call.kind,
+          inviteId: dto.id,
+        });
+
+        // High-priority Web Push уведомление (для свёрнутого браузера/PWA)
+        startIncomingCallPushPulse({
+          callId: call.id,
+          conversationId: call.conversationId,
+          conversationTitle: callTitle,
+          callerName: auth.displayName,
+          withVideo: dto.withVideo,
+          recipientUserIds: [dto.inviteeId],
+          callKind: call.kind,
+          pulseKey: invitePulseKey(dto.id),
+        });
+
+        // Таймаут неответа 40 сек — только для этого приглашения
+        const timer = setTimeout(() => {
+          void handleMissedInviteTimeout(dto.id, call, auth.displayName);
+        }, MISSED_CALL_TIMEOUT_MS);
+        timer.unref();
+        inviteMissedTimers.set(dto.id, timer);
+      }
+
+      return reply.code(201).send({ invites: dtos });
+    },
+  );
+
+  app.get<{ Params: { callId: string } }>(
+    "/api/v1/calls/:callId/invites",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+
+      const parsedCallId = uuidSchema.safeParse(request.params.callId);
+      if (!parsedCallId.success) {
+        return reply.code(404).send({ error: "Созвон не найден" });
+      }
+
+      const [call] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, parsedCallId.data))
+        .limit(1);
+
+      if (!call) {
+        return reply.code(404).send({ error: "Созвон не найден" });
+      }
+
+      const access = await canUserAccessCallSession(call, auth);
+      if (!access.allowed) {
+        return reply.code(403).send({ error: "Нет доступа к этому созвону" });
+      }
+
+      const rows = await db
+        .select()
+        .from(callInvites)
+        .where(eq(callInvites.callSessionId, call.id))
+        .orderBy(desc(callInvites.createdAt))
+        .limit(50);
+
+      const invites = await hydrateCallInvites(rows);
+      return reply.send({ invites });
+    },
+  );
+
+  app.post<{ Params: { callId: string; inviteId: string } }>(
+    "/api/v1/calls/:callId/invites/:inviteId/cancel",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+      if (auth.role === "guest") {
+        return reply.code(403).send({ error: "Доступно только сотрудникам" });
+      }
+
+      const parsedCallId = uuidSchema.safeParse(request.params.callId);
+      const parsedInviteId = uuidSchema.safeParse(request.params.inviteId);
+      if (!parsedCallId.success || !parsedInviteId.success) {
+        return reply.code(404).send({ error: "Приглашение не найдено" });
+      }
+
+      const [call] = await db
+        .select()
+        .from(callSessions)
+        .where(eq(callSessions.id, parsedCallId.data))
+        .limit(1);
+
+      if (!call) {
+        return reply.code(404).send({ error: "Созвон не найден" });
+      }
+
+      const access = await canUserAccessCallSession(call, auth);
+      if (!access.allowed) {
+        return reply.code(403).send({ error: "Нет доступа к этому созвону" });
+      }
+
+      const [updated] = await db
+        .update(callInvites)
+        .set({ status: "cancelled", respondedAt: new Date() })
+        .where(
+          and(
+            eq(callInvites.id, parsedInviteId.data),
+            eq(callInvites.callSessionId, call.id),
+            eq(callInvites.status, "ringing"),
+          ),
+        )
+        .returning();
+
+      if (!updated) {
+        return reply.send({ ok: true });
+      }
+
+      clearInviteMissedTimer(updated.id);
+      const [dto] = await hydrateCallInvites([updated]);
+      if (dto) {
+        emitCallInviteUpdated(call, dto);
+      }
+
+      emitToRooms([`user:${updated.inviteeId}`], "call:ended", {
+        callId: call.id,
+        reason: "cancelled",
+      });
+      void sendCallEndedPush([updated.inviteeId], call.id, call.conversationId, {
+        pulseKey: invitePulseKey(updated.id),
+      });
+
+      return reply.send({ ok: true, invite: dto ?? null });
+    },
+  );
+
   app.get("/api/v1/calls/active", async (request, reply) => {
     const auth = await requireUser(request, reply);
     if (!auth) return;
 
-    const rows = await db
-      .select({
-        callId: callSessions.id,
-        conversationId: callSessions.conversationId,
-        callTitle: callSessions.title,
-        conversationTitle: conversations.title,
-        callerId: users.id,
-        callerName: users.displayName,
-        status: callSessions.status,
-        createdAt: callSessions.createdAt,
-      })
-      .from(callSessions)
-      .innerJoin(
-        conversationMembers,
-        and(
-          eq(conversationMembers.conversationId, callSessions.conversationId),
-          eq(conversationMembers.userId, auth.sub),
-        ),
-      )
-      .innerJoin(conversations, eq(conversations.id, callSessions.conversationId))
-      .innerJoin(users, eq(users.id, callSessions.createdById))
-      .where(
-        and(
-          eq(callSessions.kind, "direct_call"),
-          eq(callSessions.status, "ringing"),
-          ne(callSessions.createdById, auth.sub),
-        ),
-      )
-      .orderBy(desc(callSessions.createdAt));
+    const [directRows, inviteRows] = await Promise.all([
+      db
+        .select({
+          callId: callSessions.id,
+          conversationId: callSessions.conversationId,
+          callTitle: callSessions.title,
+          conversationTitle: conversations.title,
+          callerId: users.id,
+          callerName: users.displayName,
+          status: callSessions.status,
+          createdAt: callSessions.createdAt,
+        })
+        .from(callSessions)
+        .innerJoin(
+          conversationMembers,
+          and(
+            eq(conversationMembers.conversationId, callSessions.conversationId),
+            eq(conversationMembers.userId, auth.sub),
+          ),
+        )
+        .innerJoin(conversations, eq(conversations.id, callSessions.conversationId))
+        .innerJoin(users, eq(users.id, callSessions.createdById))
+        .where(
+          and(
+            eq(callSessions.kind, "direct_call"),
+            eq(callSessions.status, "ringing"),
+            ne(callSessions.createdById, auth.sub),
+          ),
+        )
+        .orderBy(desc(callSessions.createdAt)),
 
-    const incomingCalls: DirectCallDTO[] = rows.map((row) => ({
-      callId: row.callId,
-      conversationId: row.conversationId,
-      conversationTitle: row.conversationTitle?.trim() || row.callTitle || row.callerName,
-      callerId: row.callerId,
-      callerName: row.callerName,
-      withVideo: callWithVideoMap.get(row.callId) ?? true,
-      status: row.status,
-      createdAt: row.createdAt.toISOString(),
-    }));
+      db
+        .select({
+          inviteId: callInvites.id,
+          callId: callSessions.id,
+          callKind: callSessions.kind,
+          conversationId: callSessions.conversationId,
+          callTitle: callSessions.title,
+          callerId: users.id,
+          callerName: users.displayName,
+          withVideo: callInvites.withVideo,
+          createdAt: callInvites.createdAt,
+        })
+        .from(callInvites)
+        .innerJoin(callSessions, eq(callSessions.id, callInvites.callSessionId))
+        .innerJoin(users, eq(users.id, callInvites.inviterId))
+        .where(
+          and(
+            eq(callInvites.inviteeId, auth.sub),
+            eq(callInvites.status, "ringing"),
+            ne(callSessions.status, "ended"),
+          ),
+        )
+        .orderBy(desc(callInvites.createdAt)),
+    ]);
+
+    const byCallId = new Map<string, DirectCallDTO>();
+
+    for (const row of inviteRows) {
+      byCallId.set(row.callId, {
+        callId: row.callId,
+        conversationId: row.conversationId,
+        conversationTitle: row.callTitle?.trim() || row.callerName,
+        callerId: row.callerId,
+        callerName: row.callerName,
+        withVideo: row.withVideo,
+        status: "ringing",
+        createdAt: row.createdAt.toISOString(),
+        callKind: row.callKind,
+        inviteId: row.inviteId,
+      });
+    }
+
+    for (const row of directRows) {
+      if (byCallId.has(row.callId)) continue;
+      byCallId.set(row.callId, {
+        callId: row.callId,
+        conversationId: row.conversationId,
+        conversationTitle: row.conversationTitle?.trim() || row.callTitle || row.callerName,
+        callerId: row.callerId,
+        callerName: row.callerName,
+        withVideo: callWithVideoMap.get(row.callId) ?? true,
+        status: row.status,
+        createdAt: row.createdAt.toISOString(),
+        callKind: "direct_call",
+        inviteId: null,
+      });
+    }
+
+    const incomingCalls = Array.from(byCallId.values()).sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
+    );
 
     return reply.send({ incomingCalls });
   });

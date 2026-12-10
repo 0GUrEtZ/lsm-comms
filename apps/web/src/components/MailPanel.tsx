@@ -278,7 +278,7 @@ export function MailSidebar({
   return (
     <div className="flex flex-1 min-h-0 flex-col">
       {/* Compose & sync bar */}
-      <div className="border-b border-white/[0.06] p-3 space-y-2.5">
+      <div className="shrink-0 border-b border-white/[0.06] p-3 space-y-2.5">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -525,7 +525,10 @@ export function MailSidebar({
       </div>
 
       {/* Messages / Threads list */}
-      <div className="lsm-scroll flex-1 overflow-y-auto p-1.5 space-y-1">
+      <div
+        data-testid="mail-sidebar-list"
+        className="lsm-scroll flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1"
+      >
         {loading && messages.length === 0 ? (
           <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
             <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
@@ -1003,7 +1006,7 @@ export function MailPanel({
           className="flex flex-1 min-h-0 flex-col"
         >
           {/* Compose Header */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#17212b] px-5 py-3">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#17212b] px-5 py-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
               <PenSquare className="h-4 w-4 text-sky-400" />
               <span>{composeModeLabel}</span>
@@ -1056,7 +1059,7 @@ export function MailPanel({
           </div>
 
           {/* Compose Form Body */}
-          <div className="lsm-scroll flex-1 overflow-y-auto p-5 space-y-3">
+          <div className="lsm-scroll flex-1 min-h-0 overflow-y-auto p-5 space-y-3">
             {composeError && (
               <div className="rounded-xl border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
                 {composeError}
@@ -1218,7 +1221,7 @@ export function MailPanel({
           </div>
 
           {/* Compose Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-[#17212b] px-5 py-3">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-[#17212b] px-5 py-3">
             <button
               type="button"
               data-testid="mail-compose-draft-btn"
@@ -1256,7 +1259,7 @@ export function MailPanel({
       ) : selectedMessage && latestInThread ? (
         <div data-testid="mail-reader" className="flex flex-1 min-h-0 flex-col">
           {/* Thread / Message Top Bar */}
-          <div className="border-b border-white/[0.06] bg-[#17212b] px-5 py-3.5 space-y-2.5">
+          <div className="shrink-0 border-b border-white/[0.06] bg-[#17212b] px-5 py-3.5 space-y-2.5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1391,7 +1394,10 @@ export function MailPanel({
           </div>
 
           {/* Thread Messages List */}
-          <div className="lsm-scroll flex-1 overflow-y-auto p-4 sm:p-5 space-y-3">
+          <div
+            data-testid="mail-reader-scroll"
+            className="lsm-scroll flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-3"
+          >
             <div className="mx-auto max-w-4xl space-y-3">
               {displayedMessages.map((msg) => {
                 const isExpanded = expandedIds.has(msg.id);

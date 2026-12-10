@@ -62,6 +62,7 @@ import {
 } from "../services/exchange-sync.js";
 import { generateCalendarFeedIcs, generateMeetingIcs, type IcsMeetingInput } from "../services/ical.js";
 import { requireUser } from "./auth.js";
+import { canUserViewMeeting, listVisibleMeetingsForUser } from "./meetings.js";
 
 const uuidSchema = z.string().uuid();
 
@@ -227,6 +228,11 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
         return reply.code(404).send({ error: "Встреча не найдена" });
       }
 
+      const canView = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
+      if (!canView) {
+        return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+      }
+
       const [icsInput] = await loadMeetingsForIcs([meeting]);
       const icsContent = generateMeetingIcs(icsInput!, env.WEB_URL, "PUBLISH");
 
@@ -312,23 +318,8 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
         return reply.code(404).send({ error: "Календарная подписка не найдена или отозвана" });
       }
 
-      const allMeetings = await db
-        .select()
-        .from(callSessions)
-        .where(eq(callSessions.kind, "meeting"))
-        .orderBy(desc(callSessions.createdAt))
-        .limit(300);
-
-      let scheduled = allMeetings.filter((m) => m.scheduledAt !== null);
-
-      const myPartRows = await db
-        .select({ callSessionId: meetingParticipants.callSessionId })
-        .from(meetingParticipants)
-        .where(eq(meetingParticipants.userId, tokenRow.userId));
-      const myMeetingIds = new Set(myPartRows.map((r) => r.callSessionId));
-      scheduled = scheduled.filter(
-        (m) => m.createdById === tokenRow.userId || myMeetingIds.has(m.id),
-      );
+      const visibleMeetings = await listVisibleMeetingsForUser(tokenRow.userId, 300);
+      const scheduled = visibleMeetings.filter((m) => m.scheduledAt !== null);
 
       const icsInputs = await loadMeetingsForIcs(scheduled);
       const ics = generateCalendarFeedIcs(
@@ -596,6 +587,21 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
       if (!auth) return;
       if (!uuidSchema.safeParse(request.params.id).success) {
         return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const canView = await canUserViewMeeting(auth, meeting, { allowAdminOverride: false });
+      if (!canView) {
+        return reply.code(403).send({ error: "Нет доступа к этой встрече" });
       }
 
       const result = await pushMeetingToExchangeForUser(auth.sub, request.params.id, {

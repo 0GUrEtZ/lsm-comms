@@ -8,7 +8,6 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { io, type Socket } from "socket.io-client";
 import {
   ArrowLeft,
   Bot,
@@ -48,6 +47,7 @@ import type {
   ServerToClientEvents,
 } from "@lsm/shared";
 import { api } from "../api";
+import { attachSocketLifecycleRecovery, createResilientSocket } from "../lib/callResilience";
 import { prepareFileForUpload, type PhotoUploadQuality } from "../lib/imageUpload";
 import {
   formatDateSeparator,
@@ -435,12 +435,25 @@ export function ChatPanel({
 
     loadScheduled();
 
-    const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io("/", {
-      auth: { token },
-    });
+    const socket = createResilientSocket({ token });
 
+    const refreshOnReconnect = () => {
+      if (!active || activeSearchQueryRef.current) return;
+      api
+        .listMessages(token, conversationId)
+        .then((res) => {
+          if (active) setMessages(res.messages);
+        })
+        .catch(() => {});
+    };
+
+    let hasConnectedOnce = false;
     socket.on("connect", () => {
       socket.emit("conversation:join", conversationId);
+      if (hasConnectedOnce) {
+        refreshOnReconnect();
+      }
+      hasConnectedOnce = true;
     });
 
     socket.on("message:new", (msg) => {
@@ -493,8 +506,11 @@ export function ChatPanel({
       onAgentStatusEventRef.current?.(payload);
     });
 
+    const detachLifecycle = attachSocketLifecycleRecovery(socket, refreshOnReconnect);
+
     return () => {
       active = false;
+      detachLifecycle();
       socket.emit("conversation:leave", conversationId);
       socket.disconnect();
     };

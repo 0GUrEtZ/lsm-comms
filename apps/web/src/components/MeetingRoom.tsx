@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
-import { io, type Socket } from "socket.io-client";
 import {
-  LiveKitRoom,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MutableRefObject,
+} from "react";
+import {
   RoomAudioRenderer,
+  RoomContext,
   TrackRefContext,
   VideoTrack,
   isTrackReference,
@@ -16,12 +23,16 @@ import {
 } from "@livekit/components-react";
 import {
   ConnectionState,
+  DisconnectReason,
+  MediaDeviceFailure,
+  Room,
   RoomEvent,
   Track,
   type LocalVideoTrack,
+  type Participant,
   type RemoteParticipant,
   type RemoteTrackPublication,
-  type RoomOptions,
+  type TrackPublication,
 } from "livekit-client";
 import {
   AlertTriangle,
@@ -34,45 +45,69 @@ import {
   Hand,
   LayoutGrid,
   Link2,
+  Maximize2,
   MessageCircle,
   Mic,
   MicOff,
+  Minimize2,
   Monitor,
   MonitorOff,
   MonitorUp,
   MoreVertical,
   Phone,
+  PhoneCall,
+  PhoneOff,
   RefreshCw,
   Settings,
   Shield,
   SmilePlus,
   Sparkles,
+  Sun,
   Timer,
   User,
+  UserPlus,
   Users,
   Video,
   VideoOff,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from "lucide-react";
 import type {
-  ClientToServerEvents,
+  CallInviteDTO,
   JoinMeetingResponse,
   LobbyRequestDTO,
   RecordingMode,
-  ServerToClientEvents,
   UserRole,
 } from "@lsm/shared";
-import { api, type RegisteredAgentDTO } from "../api";
+import { api, ApiError, type RegisteredAgentDTO } from "../api";
+import {
+  MOBILE_CONNECT_OPTIONS,
+  attachSocketLifecycleRecovery,
+  classifyDisconnectReason,
+  createMobileRoomOptions,
+  createResilientSocket,
+  disableCameraResilient,
+  disableMicrophoneResilient,
+  enableCameraResilient,
+  enableMicrophoneResilient,
+  getOuterReconnectDelayMs,
+  isLocalAudioTrackHealthy,
+  isLocalVideoTrackHealthy,
+  withTimeout,
+} from "../lib/callResilience";
 import {
   DEFAULT_BACKGROUND_EFFECT,
   DEFAULT_MEDIA_CONFIG,
+  saveMediaConfig,
   useAudioLevel,
   useBackgroundEffectManager,
   type PreJoinMediaConfig,
 } from "../lib/mediaStudio";
+import { useScreenWakeLock, type ScreenWakeLockState } from "../lib/screenWakeLock";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { computeVideoGridLayout } from "../lib/videoGridLayout";
 import {
   CALL_REACTION_EMOJIS,
   CLOWN_EMOJI,
@@ -84,9 +119,20 @@ import {
   type FloatingReactionItem,
 } from "./CallReactionsLayer";
 import { ChatPanel } from "./ChatPanel";
+import { CallInviteModal } from "./CallInviteModal";
 import { ClownMaskOverlay } from "./ClownMaskOverlay";
 import { DeviceSettingsPopover } from "./DeviceSettingsPopover";
 import { MediaEffectsModal } from "./MediaEffectsModal";
+import { MinimizedCallOverlay } from "./MinimizedCallOverlay";
+
+type ReconnectPhase =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "offline"
+  | "disconnected"
+  | "duplicate"
+  | "ended";
 
 interface MeetingRoomProps {
   session: JoinMeetingResponse;
@@ -95,6 +141,14 @@ interface MeetingRoomProps {
   initialMediaConfig?: PreJoinMediaConfig;
   directCallId?: string | null;
   directCallRinging?: boolean;
+  canMinimize?: boolean;
+  isMinimized?: boolean;
+  onMinimize?: () => void;
+  onExpand?: () => void;
+  desktopHeaderSlot?: HTMLElement | null;
+  mobileHeaderSlot?: HTMLElement | null;
+  onSessionRefreshed?: (session: JoinMeetingResponse, directCallStatus?: string) => void;
+  onCallEndedRemotely?: (reasonMessage?: string) => void;
   onLeave: () => void;
 }
 
@@ -130,6 +184,12 @@ function formatMediaError(kind: "mic" | "camera" | "screen", err: unknown): stri
   if (name === "NotFoundError") {
     return "Микрофон не найден на этом устройстве.";
   }
+  if (name === "NotReadableError" || name === "AbortError" || name === "TrackStartError") {
+    return "Микрофон временно занят системой (например, после звонка или блокировки экрана). Нажмите «Повторить».";
+  }
+  if (name === "TimeoutError") {
+    return "Браузер слишком долго отвечает на запрос микрофона. Нажмите «Повторить».";
+  }
   return `Ошибка микрофона (${name || "error"}): ${msg}`;
 }
 
@@ -141,6 +201,30 @@ function formatCallDuration(totalSeconds: number): string {
     return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   }
   return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+/** Isolated timer so 1s ticks never re-render the video grid or LiveKitRoom tree */
+function CallDurationBadge({ startedAt }: { startedAt: number }) {
+  const [elapsedSec, setElapsedSec] = useState(() =>
+    Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+  );
+  useEffect(() => {
+    setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+
+  return (
+    <div
+      className="inline-flex items-center gap-1.5 px-1.5 sm:px-2 text-[13px] font-medium tabular-nums text-zinc-200"
+      title="Длительность звонка"
+    >
+      <span>{formatCallDuration(elapsedSec)}</span>
+      <Timer className="h-4 w-4 text-zinc-400" />
+    </div>
+  );
 }
 
 function parseAvatarFromMetadata(metadata?: string): string | null {
@@ -161,6 +245,8 @@ interface CallParticipantTileProps {
   recentReaction?: string;
   isClownTarget: boolean;
   compact?: boolean;
+  fit?: "cover" | "contain";
+  style?: CSSProperties;
   className?: string;
 }
 
@@ -170,6 +256,8 @@ function CallParticipantTile({
   recentReaction,
   isClownTarget,
   compact = false,
+  fit = "cover",
+  style,
   className = "",
 }: CallParticipantTileProps) {
   const tileRef = useRef<HTMLDivElement>(null);
@@ -186,11 +274,22 @@ function CallParticipantTile({
     Boolean(trackRef.publication?.track) &&
     !trackRef.publication.isMuted;
 
+  const videoDimensions = isTrackReference(trackRef)
+    ? trackRef.publication?.dimensions
+    : undefined;
+  const isPortraitVideo = Boolean(
+    videoDimensions &&
+      videoDimensions.width > 0 &&
+      videoDimensions.height > videoDimensions.width,
+  );
+  const useContainFit = fit === "contain" || isPortraitVideo;
+
   return (
     <div
       ref={tileRef}
+      style={style}
       data-testid="participant-tile"
-      className={`relative overflow-hidden rounded-2xl bg-[#323336] transition-all duration-200 ${
+      className={`relative min-h-0 min-w-0 overflow-hidden rounded-2xl bg-[#323336] transition-[box-shadow,border-color] duration-200 ${
         isSpeaking
           ? "ring-2 ring-emerald-400/80 shadow-[0_0_24px_rgba(52,211,153,0.2)]"
           : "ring-1 ring-white/[0.05]"
@@ -218,9 +317,9 @@ function CallParticipantTile({
         <TrackRefContext.Provider value={trackRef}>
           <VideoTrack
             trackRef={trackRef}
-            className={`h-full w-full object-cover ${
-              isLocal && trackRef.source === Track.Source.Camera ? "-scale-x-100" : ""
-            }`}
+            className={`h-full w-full ${
+              useContainFit ? "lsm-video-contain object-contain" : "object-cover object-center"
+            } ${isLocal && trackRef.source === Track.Source.Camera ? "-scale-x-100" : ""}`}
           />
         </TrackRefContext.Provider>
       ) : (
@@ -230,7 +329,7 @@ function CallParticipantTile({
               src={avatarUrl}
               alt={participantName}
               className={`rounded-full object-cover shadow-xl ring-1 ring-white/10 ${
-                compact ? "h-14 w-14" : "h-32 w-32 sm:h-44 sm:w-44"
+                compact ? "h-12 w-12" : "h-24 w-24 sm:h-32 sm:w-32"
               }`}
             />
           ) : (
@@ -238,7 +337,7 @@ function CallParticipantTile({
               className={`flex items-center justify-center rounded-full bg-gradient-to-br font-semibold text-white shadow-xl ring-1 ring-white/10 select-none ${getAvatarGradient(
                 participant.identity || participantName,
               )} ${
-                compact ? "h-14 w-14 text-lg" : "h-32 w-32 text-4xl sm:h-44 sm:w-44 sm:text-5xl"
+                compact ? "h-12 w-12 text-base" : "h-24 w-24 text-3xl sm:h-32 sm:w-32 sm:text-4xl"
               }`}
             >
               {getInitials(participantName)}
@@ -288,8 +387,15 @@ interface MeetingWorkspaceProps {
   mediaConfig: PreJoinMediaConfig;
   onChangeMediaConfig: (next: PreJoinMediaConfig) => void;
   onLeave: () => void;
+  leavingRef: MutableRefObject<boolean>;
   leaveHandlerRef: MutableRefObject<(() => Promise<void>) | null>;
-  callDurationSec: number;
+  suppressMediaDeviceErrorRef: MutableRefObject<boolean>;
+  wakeLock: ScreenWakeLockState;
+  reconnectPhase: ReconnectPhase;
+  reconnectAttempt: number;
+  reconnectMessage: string | null;
+  reconnectBusy: boolean;
+  onManualReconnect: () => void;
   toasts: CallToastItem[];
   pushToast: PushToastFn;
   actionError: string | null;
@@ -313,6 +419,13 @@ interface MeetingWorkspaceProps {
   onToggleLobby: () => void;
   onAdmitGuest: (requestId: string) => void;
   onRejectGuest: (requestId: string) => void;
+  callStartedAt: number;
+  canMinimize: boolean;
+  isMinimized: boolean;
+  onMinimize?: () => void;
+  onExpand?: () => void;
+  desktopHeaderSlot: HTMLElement | null;
+  mobileHeaderSlot: HTMLElement | null;
 }
 
 const CONTROL_DATA_TOPIC = "lsm.room.control";
@@ -329,8 +442,15 @@ function MeetingWorkspace({
   mediaConfig,
   onChangeMediaConfig,
   onLeave,
+  leavingRef,
   leaveHandlerRef,
-  callDurationSec,
+  suppressMediaDeviceErrorRef,
+  wakeLock,
+  reconnectPhase,
+  reconnectAttempt,
+  reconnectMessage,
+  reconnectBusy,
+  onManualReconnect,
   toasts,
   pushToast,
   actionError,
@@ -354,6 +474,13 @@ function MeetingWorkspace({
   onToggleLobby,
   onAdmitGuest,
   onRejectGuest,
+  callStartedAt,
+  canMinimize,
+  isMinimized,
+  onMinimize,
+  onExpand,
+  desktopHeaderSlot,
+  mobileHeaderSlot,
 }: MeetingWorkspaceProps) {
   const [recordingMenuOpen, setRecordingMenuOpen] = useState(false);
   const recordingMenuRef = useRef<HTMLDivElement | null>(null);
@@ -382,9 +509,126 @@ function MeetingWorkspace({
     }
   }, [recordingActive]);
 
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [callInvites, setCallInvites] = useState<CallInviteDTO[]>([]);
+
+  // Подписка на статусы звонков из созвона (дозвон, принял, отклонил, нет ответа)
+  useEffect(() => {
+    if (!isEmployee || !userToken) return;
+    let active = true;
+
+    const refreshInvites = () => {
+      api
+        .listCallInvites(userToken, session.meeting.id)
+        .then((res) => {
+          if (active) setCallInvites(res.invites);
+        })
+        .catch(() => {});
+    };
+    refreshInvites();
+
+    const socket = createResilientSocket({ token: userToken });
+    socket.on("connect", () => {
+      socket.emit("call:join", session.meeting.id);
+      refreshInvites();
+    });
+
+    socket.on("call:invite_updated", (payload) => {
+      if (!active || payload.callSessionId !== session.meeting.id) return;
+      const updated = payload.invite;
+      setCallInvites((prev) => {
+        const exists = prev.some((item) => item.id === updated.id);
+        return exists
+          ? prev.map((item) => (item.id === updated.id ? updated : item))
+          : [updated, ...prev];
+      });
+      if (updated.status === "declined") {
+        pushToast({
+          message: `${updated.inviteeName} отклонил(а) приглашение`,
+          tone: "warning",
+          icon: "leave",
+        });
+      } else if (updated.status === "missed") {
+        pushToast({
+          message: `${updated.inviteeName} не ответил(а) на вызов`,
+          tone: "info",
+          icon: "leave",
+        });
+      } else if (updated.status === "accepted") {
+        pushToast({
+          message: `${updated.inviteeName} подключается к созвону`,
+          tone: "success",
+          icon: "join",
+        });
+      }
+    });
+
+    const detachLifecycle = attachSocketLifecycleRecovery(socket, refreshInvites);
+
+    return () => {
+      active = false;
+      detachLifecycle();
+      socket.emit("call:leave", session.meeting.id);
+      socket.disconnect();
+    };
+  }, [isEmployee, userToken, session.meeting.id, pushToast]);
+
+  const handleInvitesCreated = useCallback(
+    (created: CallInviteDTO[]) => {
+      setCallInvites((prev) => {
+        const byId = new Map(prev.map((i) => [i.id, i]));
+        for (const item of created) {
+          byId.set(item.id, item);
+        }
+        return Array.from(byId.values()).sort(
+          (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt),
+        );
+      });
+      if (created.length === 1 && created[0]) {
+        pushToast({
+          message: `Дозвон до ${created[0].inviteeName}...`,
+          tone: "info",
+          icon: "join",
+        });
+      } else if (created.length > 1) {
+        pushToast({
+          message: `Вызываем коллег (${created.length})...`,
+          tone: "info",
+          icon: "join",
+        });
+      }
+    },
+    [pushToast],
+  );
+
+  const handleCancelCallInvite = useCallback(
+    async (inviteId: string) => {
+      if (!userToken) return;
+      const res = await api.cancelCallInvite(userToken, session.meeting.id, inviteId);
+      if (res.invite) {
+        setCallInvites((prev) =>
+          prev.map((item) => (item.id === res.invite!.id ? res.invite! : item)),
+        );
+      } else {
+        setCallInvites((prev) =>
+          prev.map((item) => (item.id === inviteId ? { ...item, status: "cancelled" } : item)),
+        );
+      }
+    },
+    [session.meeting.id, userToken],
+  );
+
   const room = useRoomContext();
   const connectionState = useConnectionState();
   const participants = useParticipants();
+  const ringingInvites = useMemo(
+    () => callInvites.filter((inv) => inv.status === "ringing"),
+    [callInvites],
+  );
+  const activeParticipantIdentities = useMemo(
+    () => new Set(participants.map((p) => p.identity)),
+    [participants],
+  );
   const {
     localParticipant,
     isMicrophoneEnabled,
@@ -399,9 +643,11 @@ function MeetingWorkspace({
     props: {},
   });
 
-  const [busyControl, setBusyControl] = useState<
-    "mic" | "cam" | "screen" | "reconnect" | "mute_all" | null
-  >(null);
+  const [micBusy, setMicBusy] = useState(false);
+  const [camBusy, setCamBusy] = useState(false);
+  const [screenBusy, setScreenBusy] = useState(false);
+  const [muteAllBusy, setMuteAllBusy] = useState(false);
+  const [micRecoveryPrompt, setMicRecoveryPrompt] = useState(false);
   const [page, setPage] = useState(0);
   const [viewMode, setViewMode] = useState<"grid" | "speaker">("grid");
   const [rightPanel, setRightPanel] = useState<RightPanel>(null);
@@ -418,8 +664,15 @@ function MeetingWorkspace({
   const [clownTarget, setClownTarget] = useState<{ identity: string; name: string } | null>(null);
 
   const initialAppliedRef = useRef(false);
+  const desiredMicRef = useRef<boolean>(mediaConfig.audioEnabled);
+  const desiredCamRef = useRef<boolean>(mediaConfig.videoEnabled);
+  const mediaConfigRef = useRef<PreJoinMediaConfig>(mediaConfig);
+  mediaConfigRef.current = mediaConfig;
+  const micRecoveryNeededRef = useRef(false);
+  const mediaSyncInFlightRef = useRef(false);
+  const micBusyRef = useRef(false);
+  const camBusyRef = useRef(false);
   const effectSeqRef = useRef(0);
-  const leavingRef = useRef(false);
   const bgManager = useBackgroundEffectManager();
 
   const participantsRef = useRef(participants);
@@ -475,39 +728,291 @@ function MeetingWorkspace({
   const micStreamTrack = microphoneTrack?.track?.mediaStreamTrack ?? null;
   const micLevel = useAudioLevel(micStreamTrack, isMicrophoneEnabled);
 
-  // Применяем настройки Pre-Join один раз ПОСЛЕ успешного WebRTC-подключения
-  useEffect(() => {
-    if (connectionState !== ConnectionState.Connected || initialAppliedRef.current) return;
-    initialAppliedRef.current = true;
+  const clearStaleDevicePreference = useCallback(
+    (kind: "audio" | "video") => {
+      const current = mediaConfigRef.current;
+      if (kind === "audio" && current.audioInputDeviceId) {
+        const next: PreJoinMediaConfig = { ...current, audioInputDeviceId: "" };
+        mediaConfigRef.current = next;
+        saveMediaConfig(next);
+        onChangeMediaConfig(next);
+      } else if (kind === "video" && current.videoInputDeviceId) {
+        const next: PreJoinMediaConfig = { ...current, videoInputDeviceId: "" };
+        mediaConfigRef.current = next;
+        saveMediaConfig(next);
+        onChangeMediaConfig(next);
+      }
+    },
+    [onChangeMediaConfig],
+  );
 
-    if (mediaConfig.audioOutputDeviceId) {
-      void room.switchActiveDevice("audiooutput", mediaConfig.audioOutputDeviceId).catch(() => {});
+  // Синхронизация и самовосстановление локальных медиа-треков после подключения,
+  // реконнекта, возврата из фона (iOS/Android), смены Bluetooth или системного завершения/глушения трека
+  const syncDesiredMediaTracks = useCallback(
+    async (
+      reason:
+        | "initial"
+        | "reconnected"
+        | "foreground"
+        | "online"
+        | "track-ended"
+        | "track-muted"
+        | "device-change",
+    ) => {
+      if (leavingRef.current || room.state !== ConnectionState.Connected) return;
+      if (mediaSyncInFlightRef.current) return;
+      mediaSyncInFlightRef.current = true;
+      suppressMediaDeviceErrorRef.current = true;
+
+      try {
+        const cfg = mediaConfigRef.current;
+        if (cfg.audioOutputDeviceId) {
+          void room
+            .switchActiveDevice("audiooutput", cfg.audioOutputDeviceId)
+            .catch(() => {});
+        }
+
+        // Разблокируем воспроизведение удаленного аудио после возврата из фона/реконнекта
+        void room.startAudio().catch(() => {});
+
+        if (desiredMicRef.current && !micBusyRef.current) {
+          const micPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+          const rawMst = micPub?.track?.mediaStreamTrack;
+          const stuckOsMuted =
+            (reason === "foreground" || reason === "track-muted") &&
+            Boolean(rawMst && rawMst.readyState === "live" && rawMst.muted);
+          const needsMicFix =
+            reason === "initial" ||
+            micRecoveryNeededRef.current ||
+            stuckOsMuted ||
+            !isLocalAudioTrackHealthy(micPub);
+
+          if (needsMicFix) {
+            micBusyRef.current = true;
+            setMicBusy(true);
+            try {
+              const res = await enableMicrophoneResilient(room, {
+                deviceId: cfg.audioInputDeviceId || undefined,
+                forceRecreate:
+                  reason !== "initial" &&
+                  (micRecoveryNeededRef.current ||
+                    stuckOsMuted ||
+                    Boolean(micPub && !isLocalAudioTrackHealthy(micPub))),
+              });
+              micRecoveryNeededRef.current = false;
+              setMicRecoveryPrompt(false);
+              onActionError(null);
+              if (res.clearedStaleDeviceId) {
+                clearStaleDevicePreference("audio");
+              }
+              if (reason !== "initial" && res.recreated) {
+                pushToast({ message: "Микрофон восстановлен", tone: "success" }, 3000);
+              }
+            } catch (err) {
+              micRecoveryNeededRef.current = true;
+              setMicRecoveryPrompt(true);
+              onActionError(formatMediaError("mic", err));
+            } finally {
+              micBusyRef.current = false;
+              setMicBusy(false);
+            }
+          }
+        }
+
+        if (desiredCamRef.current && !camBusyRef.current) {
+          const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+          const needsCamFix = reason === "initial" || !isLocalVideoTrackHealthy(camPub);
+          if (needsCamFix) {
+            camBusyRef.current = true;
+            setCamBusy(true);
+            try {
+              const res = await enableCameraResilient(room, {
+                deviceId: cfg.videoInputDeviceId || undefined,
+                forceRecreate:
+                  reason !== "initial" && Boolean(camPub && !isLocalVideoTrackHealthy(camPub)),
+              });
+              if (res.clearedStaleDeviceId) {
+                clearStaleDevicePreference("video");
+              }
+            } catch (err) {
+              // На мобильном при возврате из фона камера может не успеть освободиться — не ломаем аудио
+              if (reason === "initial") {
+                onActionError(formatMediaError("camera", err));
+              }
+            } finally {
+              camBusyRef.current = false;
+              setCamBusy(false);
+            }
+          }
+        }
+      } finally {
+        mediaSyncInFlightRef.current = false;
+        suppressMediaDeviceErrorRef.current = false;
+      }
+    },
+    [clearStaleDevicePreference, leavingRef, onActionError, pushToast, room, suppressMediaDeviceErrorRef],
+  );
+
+  // Применяем настройки Pre-Join при первом подключении и восстанавливаем треки после внешнего реконнекта
+  useEffect(() => {
+    if (connectionState !== ConnectionState.Connected) return;
+    if (!initialAppliedRef.current) {
+      initialAppliedRef.current = true;
+      void syncDesiredMediaTracks("initial");
+    } else {
+      void syncDesiredMediaTracks("reconnected");
     }
-    if (mediaConfig.audioEnabled) {
-      void localParticipant
-        .setMicrophoneEnabled(
-          true,
-          mediaConfig.audioInputDeviceId
-            ? { deviceId: mediaConfig.audioInputDeviceId }
-            : undefined,
-        )
-        .catch((err) => {
-          onActionError(formatMediaError("mic", err));
-        });
-    }
-    if (mediaConfig.videoEnabled) {
-      void localParticipant
-        .setCameraEnabled(
-          true,
-          mediaConfig.videoInputDeviceId
-            ? { deviceId: mediaConfig.videoInputDeviceId }
-            : undefined,
-        )
-        .catch((err) => {
-          onActionError(formatMediaError("camera", err));
-        });
-    }
-  }, [connectionState, localParticipant, mediaConfig, onActionError, room]);
+  }, [connectionState, syncDesiredMediaTracks]);
+
+  // Отслеживаем внутренний реконнект LiveKit, удаленный mute (от хоста) и возврат на экран
+  useEffect(() => {
+    let foregroundTimer: number | null = null;
+
+    const handleRoomReconnected = () => {
+      void syncDesiredMediaTracks("reconnected");
+    };
+
+    const handleTrackMuted = (publication: TrackPublication, participant: Participant) => {
+      if (!participant.isLocal || publication.source !== Track.Source.Microphone) return;
+      const mst = publication.track?.mediaStreamTrack;
+      // Если трек жив и вкладка видна — это осознанный mute (пользователем или модератором)
+      if (
+        room.state === ConnectionState.Connected &&
+        document.visibilityState === "visible" &&
+        !mediaSyncInFlightRef.current &&
+        mst &&
+        mst.readyState === "live"
+      ) {
+        desiredMicRef.current = false;
+      } else if (desiredMicRef.current) {
+        micRecoveryNeededRef.current = true;
+      }
+    };
+
+    const handleForeground = () => {
+      if (document.visibilityState !== "visible") return;
+      void wakeLock.reacquire();
+      void room.startAudio().catch(() => {});
+      if (room.state !== ConnectionState.Connected) return;
+      if (foregroundTimer !== null) {
+        window.clearTimeout(foregroundTimer);
+      }
+      // Небольшая пауза (300ms), чтобы мобильная ОС вернула аудиосессию браузеру после разблокировки
+      foregroundTimer = window.setTimeout(() => {
+        foregroundTimer = null;
+        void syncDesiredMediaTracks("foreground");
+      }, 300);
+    };
+
+    const handleOnline = () => {
+      if (room.state === ConnectionState.Connected) {
+        void syncDesiredMediaTracks("online");
+      }
+    };
+
+    room.on(RoomEvent.Reconnected, handleRoomReconnected);
+    room.on(RoomEvent.TrackMuted, handleTrackMuted);
+    document.addEventListener("visibilitychange", handleForeground);
+    window.addEventListener("pageshow", handleForeground);
+    window.addEventListener("online", handleOnline);
+
+    return () => {
+      if (foregroundTimer !== null) {
+        window.clearTimeout(foregroundTimer);
+      }
+      room.off(RoomEvent.Reconnected, handleRoomReconnected);
+      room.off(RoomEvent.TrackMuted, handleTrackMuted);
+      document.removeEventListener("visibilitychange", handleForeground);
+      window.removeEventListener("pageshow", handleForeground);
+      window.removeEventListener("online", handleOnline);
+    };
+  }, [room, syncDesiredMediaTracks, wakeLock]);
+
+  // Следим за системным завершением/глушением аудиотрека (GSM-звонок, Siri, блокировка экрана, Bluetooth)
+  useEffect(() => {
+    if (!micStreamTrack) return;
+    let mutedRecoveryTimer: number | null = null;
+
+    const clearMutedTimer = () => {
+      if (mutedRecoveryTimer !== null) {
+        window.clearTimeout(mutedRecoveryTimer);
+        mutedRecoveryTimer = null;
+      }
+    };
+
+    const handleTrackEnded = () => {
+      clearMutedTimer();
+      if (leavingRef.current || !desiredMicRef.current) return;
+      micRecoveryNeededRef.current = true;
+      if (document.visibilityState === "visible" && room.state === ConnectionState.Connected) {
+        void syncDesiredMediaTracks("track-ended");
+      }
+    };
+
+    const handleTrackMute = () => {
+      if (leavingRef.current || !desiredMicRef.current) return;
+      clearMutedTimer();
+      // На iOS/Android ОС может временно заглушить трек (уведомление/Siri/Bluetooth-переключение).
+      // Если через 2.5с трек всё ещё заглушён ОС при активном звонке — пересоздаём трек автоматически.
+      mutedRecoveryTimer = window.setTimeout(() => {
+        mutedRecoveryTimer = null;
+        if (
+          leavingRef.current ||
+          !desiredMicRef.current ||
+          room.state !== ConnectionState.Connected
+        ) {
+          return;
+        }
+        if (micStreamTrack.readyState === "ended" || micStreamTrack.muted) {
+          micRecoveryNeededRef.current = true;
+          if (document.visibilityState === "visible") {
+            void syncDesiredMediaTracks("track-muted");
+          }
+        }
+      }, 2500);
+    };
+
+    const handleTrackUnmute = () => {
+      clearMutedTimer();
+    };
+
+    micStreamTrack.addEventListener("ended", handleTrackEnded);
+    micStreamTrack.addEventListener("mute", handleTrackMute);
+    micStreamTrack.addEventListener("unmute", handleTrackUnmute);
+    return () => {
+      clearMutedTimer();
+      micStreamTrack.removeEventListener("ended", handleTrackEnded);
+      micStreamTrack.removeEventListener("mute", handleTrackMute);
+      micStreamTrack.removeEventListener("unmute", handleTrackUnmute);
+    };
+  }, [leavingRef, micStreamTrack, room, syncDesiredMediaTracks]);
+
+  // Реакция на подключение/отключение гарнитуры (Bluetooth AirPods / наушники) во время звонка
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.addEventListener) return;
+    let deviceTimer: number | null = null;
+    const handleDeviceChange = () => {
+      if (leavingRef.current || !desiredMicRef.current || room.state !== ConnectionState.Connected) {
+        return;
+      }
+      if (deviceTimer !== null) window.clearTimeout(deviceTimer);
+      deviceTimer = window.setTimeout(() => {
+        deviceTimer = null;
+        const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+        if (!isLocalAudioTrackHealthy(pub) || pub?.track?.mediaStreamTrack?.muted) {
+          micRecoveryNeededRef.current = true;
+          if (document.visibilityState === "visible") {
+            void syncDesiredMediaTracks("device-change");
+          }
+        }
+      }, 650);
+    };
+    navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
+    return () => {
+      if (deviceTimer !== null) window.clearTimeout(deviceTimer);
+      navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+    };
+  }, [leavingRef, room, syncDesiredMediaTracks]);
 
   // Реактивное применение размытия / виртуального фона к локальному видеотреку
   const localCamVideoTrack =
@@ -790,7 +1295,21 @@ function MeetingWorkspace({
       if (next.audioInputDeviceId !== mediaConfig.audioInputDeviceId) {
         void room
           .switchActiveDevice("audioinput", next.audioInputDeviceId || "default")
-          .catch((err) => onActionError(formatMediaError("mic", err)));
+          .catch(async (err) => {
+            if (desiredMicRef.current && room.state === ConnectionState.Connected) {
+              try {
+                await enableMicrophoneResilient(room, {
+                  deviceId: next.audioInputDeviceId || undefined,
+                  forceRecreate: true,
+                });
+                return;
+              } catch (fallbackErr) {
+                onActionError(formatMediaError("mic", fallbackErr));
+                return;
+              }
+            }
+            onActionError(formatMediaError("mic", err));
+          });
       }
       if (next.videoInputDeviceId !== mediaConfig.videoInputDeviceId) {
         if (next.videoInputDeviceId) {
@@ -798,10 +1317,9 @@ function MeetingWorkspace({
             .switchActiveDevice("videoinput", next.videoInputDeviceId)
             .catch((err) => onActionError(formatMediaError("camera", err)));
         } else if (isCameraEnabled) {
-          void localParticipant
-            .setCameraEnabled(false)
-            .then(() => localParticipant.setCameraEnabled(true))
-            .catch((err) => onActionError(formatMediaError("camera", err)));
+          void enableCameraResilient(room, { forceRecreate: true }).catch((err) =>
+            onActionError(formatMediaError("camera", err)),
+          );
         }
       }
       if (next.audioOutputDeviceId !== mediaConfig.audioOutputDeviceId) {
@@ -812,66 +1330,134 @@ function MeetingWorkspace({
       setEffectWarning(null);
       onChangeMediaConfig(next);
     },
-    [isCameraEnabled, localParticipant, mediaConfig, onChangeMediaConfig, onActionError, room],
+    [isCameraEnabled, mediaConfig, onChangeMediaConfig, onActionError, room],
   );
 
   const toggleMic = useCallback(async () => {
-    if (busyControl) return;
-    setBusyControl("mic");
+    if (micBusyRef.current) return;
+    micBusyRef.current = true;
+    suppressMediaDeviceErrorRef.current = true;
+    setMicBusy(true);
     onActionError(null);
+    void wakeLock.reacquire();
+    void room.startAudio().catch(() => {});
+
     try {
-      const nextEnabled = !isMicrophoneEnabled;
-      await localParticipant.setMicrophoneEnabled(
-        nextEnabled,
-        nextEnabled && mediaConfig.audioInputDeviceId
-          ? { deviceId: mediaConfig.audioInputDeviceId }
-          : undefined,
-      );
+      const currentPub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+      const currentlyLive = isMicrophoneEnabled && isLocalAudioTrackHealthy(currentPub);
+      const nextEnabled = !currentlyLive;
+
+      desiredMicRef.current = nextEnabled;
+      if (nextEnabled) {
+        const res = await enableMicrophoneResilient(room, {
+          deviceId: mediaConfigRef.current.audioInputDeviceId || undefined,
+          forceRecreate: Boolean(currentPub && !isLocalAudioTrackHealthy(currentPub)),
+        });
+        micRecoveryNeededRef.current = false;
+        setMicRecoveryPrompt(false);
+        if (res.clearedStaleDeviceId) {
+          clearStaleDevicePreference("audio");
+        }
+      } else {
+        micRecoveryNeededRef.current = false;
+        setMicRecoveryPrompt(false);
+        await disableMicrophoneResilient(room);
+      }
     } catch (err) {
+      setMicRecoveryPrompt(true);
       onActionError(formatMediaError("mic", err));
     } finally {
-      setBusyControl(null);
+      micBusyRef.current = false;
+      suppressMediaDeviceErrorRef.current = false;
+      setMicBusy(false);
     }
   }, [
-    busyControl,
+    clearStaleDevicePreference,
     isMicrophoneEnabled,
-    localParticipant,
-    mediaConfig.audioInputDeviceId,
     onActionError,
+    room,
+    suppressMediaDeviceErrorRef,
+    wakeLock,
+  ]);
+
+  const handleRestartMic = useCallback(async () => {
+    if (micBusyRef.current || room.state !== ConnectionState.Connected) return;
+    micBusyRef.current = true;
+    suppressMediaDeviceErrorRef.current = true;
+    setMicBusy(true);
+    onActionError(null);
+    void wakeLock.reacquire();
+    void room.startAudio().catch(() => {});
+    desiredMicRef.current = true;
+
+    try {
+      const res = await enableMicrophoneResilient(room, {
+        deviceId: mediaConfigRef.current.audioInputDeviceId || undefined,
+        forceRecreate: true,
+      });
+      micRecoveryNeededRef.current = false;
+      setMicRecoveryPrompt(false);
+      if (res.clearedStaleDeviceId) {
+        clearStaleDevicePreference("audio");
+      }
+      pushToast({ message: "Микрофон перезапущен", tone: "success" }, 2800);
+    } catch (err) {
+      setMicRecoveryPrompt(true);
+      onActionError(formatMediaError("mic", err));
+    } finally {
+      micBusyRef.current = false;
+      suppressMediaDeviceErrorRef.current = false;
+      setMicBusy(false);
+    }
+  }, [
+    clearStaleDevicePreference,
+    onActionError,
+    pushToast,
+    room,
+    suppressMediaDeviceErrorRef,
+    wakeLock,
   ]);
 
   const toggleCamera = useCallback(async () => {
-    if (busyControl) return;
-    setBusyControl("cam");
+    if (camBusyRef.current) return;
+    camBusyRef.current = true;
+    setCamBusy(true);
     onActionError(null);
+    void wakeLock.reacquire();
+    void room.startAudio().catch(() => {});
+
     try {
-      const nextEnabled = !isCameraEnabled;
-      await localParticipant.setCameraEnabled(
-        nextEnabled,
-        nextEnabled && mediaConfig.videoInputDeviceId
-          ? { deviceId: mediaConfig.videoInputDeviceId }
-          : undefined,
-      );
+      const currentPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      const currentlyLive = isCameraEnabled && isLocalVideoTrackHealthy(currentPub);
+      const nextEnabled = !currentlyLive;
+
+      desiredCamRef.current = nextEnabled;
+      if (nextEnabled) {
+        const res = await enableCameraResilient(room, {
+          deviceId: mediaConfigRef.current.videoInputDeviceId || undefined,
+          forceRecreate: Boolean(currentPub && !isLocalVideoTrackHealthy(currentPub)),
+        });
+        if (res.clearedStaleDeviceId) {
+          clearStaleDevicePreference("video");
+        }
+      } else {
+        await disableCameraResilient(room);
+      }
     } catch (err) {
       onActionError(formatMediaError("camera", err));
     } finally {
-      setBusyControl(null);
+      camBusyRef.current = false;
+      setCamBusy(false);
     }
-  }, [
-    busyControl,
-    isCameraEnabled,
-    localParticipant,
-    mediaConfig.videoInputDeviceId,
-    onActionError,
-  ]);
+  }, [clearStaleDevicePreference, isCameraEnabled, onActionError, room, wakeLock]);
 
   const toggleScreenShare = useCallback(async () => {
-    if (busyControl) return;
-    setBusyControl("screen");
+    if (screenBusy) return;
+    setScreenBusy(true);
     onActionError(null);
     try {
       if (isScreenShareEnabled) {
-        await localParticipant.setScreenShareEnabled(false);
+        await withTimeout(localParticipant.setScreenShareEnabled(false), 10_000, "screen-stop");
       } else {
         try {
           await localParticipant.setScreenShareEnabled(true, {
@@ -891,9 +1477,9 @@ function MeetingWorkspace({
     } catch (err) {
       onActionError(formatMediaError("screen", err));
     } finally {
-      setBusyControl(null);
+      setScreenBusy(false);
     }
-  }, [busyControl, isScreenShareEnabled, localParticipant, onActionError]);
+  }, [isScreenShareEnabled, localParticipant, onActionError, screenBusy]);
 
   const toggleRaiseHand = useCallback(() => {
     const next = !handRaised;
@@ -911,8 +1497,8 @@ function MeetingWorkspace({
   }, [handRaised, localParticipant]);
 
   const handleMuteAll = useCallback(async () => {
-    if (!userToken || !isHost || busyControl) return;
-    setBusyControl("mute_all");
+    if (!userToken || !isHost || muteAllBusy) return;
+    setMuteAllBusy(true);
     onActionError(null);
     try {
       await api.moderateMeeting(userToken, session.meeting.id, { action: "mute_all" });
@@ -920,23 +1506,9 @@ function MeetingWorkspace({
     } catch (err) {
       onActionError(err instanceof Error ? err.message : "Не удалось выключить звук участникам");
     } finally {
-      setBusyControl(null);
+      setMuteAllBusy(false);
     }
-  }, [busyControl, isHost, onActionError, pushToast, session.meeting.id, userToken]);
-
-  const handleReconnect = useCallback(async () => {
-    setBusyControl("reconnect");
-    onActionError(null);
-    try {
-      await room.connect(session.livekit.url, session.livekit.token);
-    } catch (err) {
-      onActionError(
-        `Не удалось переподключиться к ВКС: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      setBusyControl(null);
-    }
-  }, [onActionError, room, session.livekit.token, session.livekit.url]);
+  }, [isHost, muteAllBusy, onActionError, pushToast, session.meeting.id, userToken]);
 
   const handleLeaveClick = useCallback(async () => {
     if (leavingRef.current) return;
@@ -955,7 +1527,7 @@ function MeetingWorkspace({
       await api.endCall(userToken, directCallId).catch(() => {});
     }
     onLeave();
-  }, [bgManager, directCallId, onLeave, room, userToken]);
+  }, [bgManager, directCallId, leavingRef, onLeave, room, userToken]);
 
   useEffect(() => {
     leaveHandlerRef.current = handleLeaveClick;
@@ -966,16 +1538,163 @@ function MeetingWorkspace({
     };
   }, [handleLeaveClick, leaveHandlerRef]);
 
-  const gridColsClass =
-    visibleCameraTracks.length <= 1
-      ? "grid-cols-1"
-      : visibleCameraTracks.length === 2
-        ? "grid-cols-1 md:grid-cols-2"
-        : visibleCameraTracks.length <= 4
-          ? "grid-cols-2"
-          : visibleCameraTracks.length <= 6
-            ? "grid-cols-2 lg:grid-cols-3"
-            : "grid-cols-2 lg:grid-cols-3 xl:grid-cols-4";
+  const screenStageRef = useRef<HTMLDivElement | null>(null);
+  const videoGridContainerRef = useRef<HTMLDivElement | null>(null);
+  const [gridBounds, setGridBounds] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [isScreenFullscreen, setIsScreenFullscreen] = useState(false);
+  const [isScreenViewportFallback, setIsScreenViewportFallback] = useState(false);
+
+  const hasActiveScreenShare = Boolean(activeScreenTrack);
+
+  useEffect(() => {
+    if (hasActiveScreenShare || viewMode !== "grid") return;
+    const el = videoGridContainerRef.current;
+    if (!el) return;
+
+    const updateBounds = () => {
+      const rect = el.getBoundingClientRect();
+      const nextW = Math.floor(rect.width);
+      const nextH = Math.floor(rect.height);
+      setGridBounds((prev) =>
+        prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH },
+      );
+    };
+
+    updateBounds();
+
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", updateBounds);
+      return () => window.removeEventListener("resize", updateBounds);
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextW = Math.floor(entry.contentRect.width);
+      const nextH = Math.floor(entry.contentRect.height);
+      setGridBounds((prev) =>
+        prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH },
+      );
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasActiveScreenShare, viewMode]);
+
+  useEffect(() => {
+    const syncFullscreenState = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      const fsEl = document.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+      if (fsEl && screenStageRef.current && fsEl === screenStageRef.current) {
+        setIsScreenFullscreen(true);
+        setIsScreenViewportFallback(false);
+      } else {
+        setIsScreenFullscreen((prev) => (isScreenViewportFallback ? prev : false));
+      }
+    };
+
+    document.addEventListener("fullscreenchange", syncFullscreenState);
+    document.addEventListener("webkitfullscreenchange", syncFullscreenState as EventListener);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullscreenState);
+      document.removeEventListener("webkitfullscreenchange", syncFullscreenState as EventListener);
+    };
+  }, [isScreenViewportFallback]);
+
+  useEffect(() => {
+    if (!isScreenViewportFallback) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsScreenViewportFallback(false);
+        setIsScreenFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isScreenViewportFallback]);
+
+  useEffect(() => {
+    if (hasActiveScreenShare) return;
+    setIsScreenViewportFallback(false);
+    setIsScreenFullscreen(false);
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const fsEl = document.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+    if (fsEl && screenStageRef.current && fsEl === screenStageRef.current) {
+      if (document.exitFullscreen) {
+        void document.exitFullscreen().catch(() => {});
+      } else if (doc.webkitExitFullscreen) {
+        void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+      }
+    }
+  }, [hasActiveScreenShare]);
+
+  const toggleScreenFullscreen = useCallback(async () => {
+    const el = screenStageRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    if (!el) return;
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const fsEl = document.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+
+    if (fsEl === el) {
+      try {
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await Promise.resolve(doc.webkitExitFullscreen());
+        }
+      } catch {
+        // ignore
+      }
+      setIsScreenFullscreen(false);
+      setIsScreenViewportFallback(false);
+      return;
+    }
+
+    if (isScreenViewportFallback) {
+      setIsScreenViewportFallback(false);
+      setIsScreenFullscreen(false);
+      return;
+    }
+
+    try {
+      if (typeof el.requestFullscreen === "function") {
+        await el.requestFullscreen();
+        setIsScreenFullscreen(true);
+        setIsScreenViewportFallback(false);
+        return;
+      }
+      if (typeof el.webkitRequestFullscreen === "function") {
+        await Promise.resolve(el.webkitRequestFullscreen());
+        setIsScreenFullscreen(true);
+        setIsScreenViewportFallback(false);
+        return;
+      }
+    } catch {
+      // Fallback to viewport-wide fullscreen overlay (e.g. iOS Safari / restricted iframe)
+    }
+
+    setIsScreenViewportFallback(true);
+    setIsScreenFullscreen(true);
+  }, [isScreenViewportFallback]);
+
+  const gridLayout = useMemo(
+    () => computeVideoGridLayout(gridBounds.width, gridBounds.height, visibleCameraTracks.length, 12),
+    [gridBounds.height, gridBounds.width, visibleCameraTracks.length],
+  );
+
+  const isCompactGridTile = gridLayout
+    ? gridLayout.tileWidth < 300 || gridLayout.tileHeight < 180
+    : visibleCameraTracks.length > 4;
 
   const isLocalSpeaking = isMicrophoneEnabled && micLevel.level > 0.08;
   const aiActive = Boolean(activeAgent && activeAgent.status !== "disconnected");
@@ -983,56 +1702,149 @@ function MeetingWorkspace({
     setOpenPopover((prev) => (prev === target ? null : target));
 
   return (
-    <div className="flex h-[100dvh] pt-safe pb-safe flex-col bg-[#18191B] text-zinc-100 select-none">
-      {/* Аудио всех удаленных участников + звук расшаренного экрана */}
+    <>
+      {/* Аудио всех удаленных участников + звук расшаренного экрана — всегда активно, даже в свёрнутом режиме */}
       <RoomAudioRenderer />
 
-      {/* Верхняя панель (minimalist header matching reference) */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 bg-[#18191B] px-5">
-        {/* Левая часть: иконка встречи + название + статусные бейджи */}
-        <div className="flex min-w-0 items-center gap-2.5">
-          <Briefcase className="h-4 w-4 shrink-0 text-[#5B9BF8] fill-[#5B9BF8]/25" />
-          <h1 className="truncate text-[15px] font-semibold tracking-tight text-white">
+      {isMinimized && onExpand && (
+        <MinimizedCallOverlay
+          title={session.meeting.title}
+          callStartedAt={callStartedAt}
+          connectionState={connectionState}
+          reconnectPhase={reconnectPhase}
+          participantCount={participants.length}
+          recordingActive={recordingActive}
+          isMicrophoneEnabled={isMicrophoneEnabled}
+          isCameraEnabled={isCameraEnabled}
+          micBusy={micBusy}
+          camBusy={camBusy}
+          screenTracks={screenTracks}
+          cameraTracks={cameraTracks}
+          desktopHeaderSlot={desktopHeaderSlot}
+          mobileHeaderSlot={mobileHeaderSlot}
+          onToggleMicrophone={() => void toggleMic()}
+          onToggleCamera={() => void toggleCamera()}
+          onExpand={onExpand}
+          onLeave={() => void handleLeaveClick()}
+        />
+      )}
+
+      <div
+        className={
+          isMinimized
+            ? "hidden"
+            : "flex h-[100dvh] pt-safe pb-safe flex-col bg-[#18191B] text-zinc-100 select-none"
+        }
+      >
+        {/* Верхняя панель (minimalist header matching reference) */}
+        <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 bg-[#18191B] px-3 sm:px-5 overflow-hidden">
+          {/* Левая часть: свернуть + иконка встречи + название + статусные бейджи */}
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5 overflow-hidden">
+            {canMinimize && onMinimize && (
+              <button
+                type="button"
+                data-testid="minimize-call-btn"
+                onClick={() => {
+                  setOpenPopover(null);
+                  setRecordingMenuOpen(false);
+                  onMinimize();
+                }}
+                title="Свернуть созвон (перейти к чатам и встречам)"
+                aria-label="Свернуть созвон"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.06] px-2 sm:px-2.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.14] hover:text-white transition cursor-pointer"
+              >
+                <Minimize2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Свернуть</span>
+              </button>
+            )}
+            <Briefcase className="h-4 w-4 shrink-0 text-[#5B9BF8] fill-[#5B9BF8]/25" />
+          <h1 className="truncate text-[14px] sm:text-[15px] font-semibold tracking-tight text-white">
             {session.meeting.title}
           </h1>
 
           {/* Статус WebRTC-соединения */}
-          {connectionState === ConnectionState.Connected ? (
+          {reconnectPhase === "offline" ? (
             <span
               data-testid="rtc-status"
+              data-connection-phase="offline"
+              title="Нет сети"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-rose-500/15 px-2 sm:px-2.5 py-0.5 text-xs font-medium text-rose-300"
+            >
+              <WifiOff className="h-3 w-3" />
+              <span className="hidden sm:inline">Нет сети</span>
+            </span>
+          ) : connectionState === ConnectionState.Connected && reconnectPhase !== "reconnecting" ? (
+            <span
+              data-testid="rtc-status"
+              data-connection-phase={reconnectPhase}
               title="Подключено"
-              className="inline-flex items-center gap-1 text-emerald-400"
+              className="inline-flex shrink-0 items-center gap-1 text-emerald-400"
             >
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400/90" />
               <span className="sr-only">Подключено</span>
             </span>
-          ) : connectionState === ConnectionState.Disconnected ? (
+          ) : reconnectPhase === "reconnecting" ||
+            connectionState === ConnectionState.Reconnecting ||
+            connectionState === ConnectionState.Connecting ? (
             <span
               data-testid="rtc-status"
-              className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/15 px-2.5 py-0.5 text-xs font-medium text-rose-300"
+              data-connection-phase={reconnectPhase}
+              title={
+                connectionState === ConnectionState.Reconnecting || reconnectPhase === "reconnecting"
+                  ? "Переподключение..."
+                  : "Подключение..."
+              }
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-amber-500/15 px-2 sm:px-2.5 py-0.5 text-xs font-medium text-amber-300"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
-              Отключено
+              <RefreshCw className="h-3 w-3 animate-spin" />
+              <span className="hidden sm:inline">
+                {connectionState === ConnectionState.Reconnecting || reconnectPhase === "reconnecting"
+                  ? "Переподключение..."
+                  : "Подключение..."}
+              </span>
             </span>
           ) : (
             <span
               data-testid="rtc-status"
-              className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300"
+              data-connection-phase={reconnectPhase}
+              title="Отключено"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-rose-500/15 px-2 sm:px-2.5 py-0.5 text-xs font-medium text-rose-300"
             >
-              <RefreshCw className="h-3 w-3 animate-spin" />
-              {connectionState === ConnectionState.Reconnecting
-                ? "Переподключение..."
-                : "Подключение..."}
+              <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+              <span className="hidden sm:inline">Отключено</span>
             </span>
           )}
+
+          {/* Индикатор активного удержания экрана (Wake Lock) */}
+          <span
+            data-testid="wake-lock-status"
+            data-wake-lock-active={wakeLock.active ? "true" : "false"}
+            data-wake-lock-mode={wakeLock.mode}
+            title={
+              wakeLock.active
+                ? "Экран не погаснет во время звонка"
+                : "Удержание экрана активируется при взаимодействии"
+            }
+            className={`hidden sm:inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] ${
+              wakeLock.active
+                ? "bg-amber-400/10 text-amber-300/90"
+                : "text-zinc-500"
+            }`}
+          >
+            <Sun className="h-3 w-3" />
+            <span className="sr-only">
+              {wakeLock.active ? "Экран удерживается активным" : "Удержание экрана не активно"}
+            </span>
+          </span>
 
           {directCallRinging && participants.length < 2 && (
             <span
               data-testid="direct-call-ringing-badge"
-              className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 px-2.5 py-0.5 text-xs font-medium text-sky-300 animate-pulse"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-sky-500/15 px-2.5 py-0.5 text-xs font-medium text-sky-300 animate-pulse"
             >
               <Phone className="h-3 w-3" />
-              Вызов собеседника...
+              <span className="hidden sm:inline">Вызов собеседника...</span>
+              <span className="sm:hidden">Вызов...</span>
             </span>
           )}
 
@@ -1056,38 +1868,45 @@ function MeetingWorkspace({
           {!canPlayAudio && connectionState === ConnectionState.Connected && (
             <button
               {...startAudioProps}
-              className="inline-flex items-center gap-1.5 rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition cursor-pointer"
+              data-testid="unlock-audio-btn-header"
+              className="hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition cursor-pointer"
             >
               <Volume2 className="h-3.5 w-3.5" />
               Включить звук
             </button>
           )}
-
-          {connectionState === ConnectionState.Disconnected && (
-            <button
-              type="button"
-              onClick={handleReconnect}
-              disabled={busyControl === "reconnect"}
-              className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50 transition cursor-pointer"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Переподключиться
-            </button>
-          )}
         </div>
 
         {/* Правая часть: таймер | участники + чат | запись + ссылка | настройки */}
-        <div className="flex shrink-0 items-center gap-1 text-zinc-200">
-          {/* Таймер */}
-          <div
-            className="inline-flex items-center gap-1.5 px-2 text-[13px] font-medium tabular-nums text-zinc-200"
-            title="Длительность звонка"
-          >
-            <span>{formatCallDuration(callDurationSec)}</span>
-            <Timer className="h-4 w-4 text-zinc-400" />
-          </div>
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1 text-zinc-200">
+          {/* Изолированный таймер звонка */}
+          <CallDurationBadge startedAt={callStartedAt} />
 
           <span className="mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
+
+          {/* Позвонить и добавить участника */}
+          {isEmployee && userToken && (
+            <button
+              type="button"
+              data-testid="invite-to-call-btn"
+              onClick={() => setInviteModalOpen(true)}
+              title="Позвонить коллеге и добавить в созвон"
+              aria-label="Позвонить коллеге и добавить в созвон"
+              className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition cursor-pointer ${
+                inviteModalOpen || ringingInvites.length > 0
+                  ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30"
+                  : "text-zinc-200 hover:bg-white/[0.08]"
+              }`}
+            >
+              <UserPlus className="h-[18px] w-[18px]" />
+              <span className="hidden md:inline">Позвонить</span>
+              {ringingInvites.length > 0 && (
+                <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sky-500 px-1 text-[10px] font-bold text-white animate-pulse">
+                  {ringingInvites.length}
+                </span>
+              )}
+            </button>
+          )}
 
           {/* Участники */}
           <button
@@ -1311,23 +2130,113 @@ function MeetingWorkspace({
         </div>
       )}
 
+      {/* Баннер разблокировки звука собеседников (актуально для iOS Safari после возврата из фона/реконнекта) */}
+      {!canPlayAudio && connectionState === ConnectionState.Connected && (
+        <div
+          data-testid="unlock-audio-banner"
+          className="mx-3 sm:mx-5 mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/75 px-3.5 py-2 text-xs text-amber-100 shrink-0"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Volume2 className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>Браузер приостановил звук собеседников</span>
+          </span>
+          <button
+            {...startAudioProps}
+            data-testid="unlock-audio-btn"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition cursor-pointer"
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            Включить звук
+          </button>
+        </div>
+      )}
+
+      {/* Баннер переподключения / потери сети */}
+      {(reconnectPhase === "reconnecting" ||
+        reconnectPhase === "offline" ||
+        reconnectPhase === "duplicate" ||
+        (connectionState !== ConnectionState.Connected && reconnectPhase === "disconnected")) && (
+        <div
+          data-testid="reconnect-banner"
+          data-reconnect-phase={reconnectPhase}
+          role="status"
+          className={`mx-3 sm:mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs shrink-0 ${
+            reconnectPhase === "offline" || reconnectPhase === "duplicate"
+              ? "border-rose-500/35 bg-rose-950/75 text-rose-100"
+              : "border-amber-500/35 bg-amber-950/70 text-amber-100"
+          }`}
+        >
+            <span className="inline-flex items-center gap-2">
+              {reconnectPhase === "offline" ? (
+                <WifiOff className="h-4 w-4 shrink-0 text-rose-400" />
+              ) : (
+                <RefreshCw
+                  className={`h-4 w-4 shrink-0 ${
+                    reconnectPhase === "reconnecting" || reconnectBusy
+                      ? "animate-spin text-amber-300"
+                      : "text-rose-300"
+                  }`}
+                />
+              )}
+              <span>
+                {reconnectMessage ||
+                  (reconnectPhase === "offline"
+                    ? "Нет подключения к интернету — переподключимся автоматически при появлении сети."
+                    : reconnectPhase === "reconnecting"
+                      ? reconnectAttempt > 0
+                        ? `Связь прервалась — автоматическое переподключение (попытка ${reconnectAttempt})…`
+                        : "Восстанавливаем соединение со звонком…"
+                      : "Соединение прервано.")}
+              </span>
+            </span>
+            <button
+              type="button"
+              data-testid="manual-reconnect-btn"
+              onClick={onManualReconnect}
+              disabled={reconnectBusy}
+              className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50 transition cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${reconnectBusy ? "animate-spin" : ""}`} />
+              {reconnectPhase === "duplicate" ? "Вернуть звонок сюда" : "Переподключиться"}
+            </button>
+          </div>
+        )}
+
       {/* Ошибка действия / медиаустройств */}
       {actionError && (
         <div
           role="alert"
-          className="mx-5 mb-2 flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-950/80 px-4 py-2 text-xs text-rose-200 shrink-0"
+          data-testid="call-action-error"
+          className="mx-3 sm:mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-950/80 px-3.5 py-2 text-xs text-rose-200 shrink-0"
         >
           <span className="inline-flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
             {actionError}
           </span>
-          <button
-            type="button"
-            onClick={() => onActionError(null)}
-            className="text-rose-300 hover:text-white underline cursor-pointer"
-          >
-            Скрыть
-          </button>
+          <div className="flex items-center gap-2">
+            {micRecoveryPrompt && connectionState === ConnectionState.Connected && (
+              <button
+                type="button"
+                data-testid="retry-mic-btn"
+                disabled={micBusy}
+                onClick={() => void handleRestartMic()}
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50 transition cursor-pointer"
+              >
+                <Mic className="h-3 w-3" />
+                {micBusy ? "Включаем..." : "Повторить"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMicRecoveryPrompt(false);
+                onActionError(null);
+              }}
+              className="text-rose-300 hover:text-white underline cursor-pointer"
+            >
+              Скрыть
+            </button>
+          </div>
         </div>
       )}
 
@@ -1341,23 +2250,64 @@ function MeetingWorkspace({
           {activeScreenTrack ? (
             <div className="flex flex-1 min-h-0 flex-col gap-3">
               <div
-                className="relative flex flex-1 min-h-0 items-center justify-center overflow-hidden rounded-2xl bg-[#111214] ring-1 ring-white/10"
+                ref={screenStageRef}
+                onDoubleClick={() => void toggleScreenFullscreen()}
                 data-testid="screen-share-stage"
+                data-fullscreen={isScreenFullscreen ? "true" : "false"}
+                className={`lsm-screen-stage flex items-center justify-center overflow-hidden ${
+                  isScreenViewportFallback
+                    ? "fixed inset-0 z-50 rounded-none bg-black ring-0"
+                    : isScreenFullscreen
+                      ? "relative flex-1 min-h-0 rounded-none bg-black ring-0"
+                      : "relative flex-1 min-h-0 rounded-2xl bg-[#111214] ring-1 ring-white/10"
+                }`}
               >
                 <TrackRefContext.Provider value={activeScreenTrack}>
                   <VideoTrack
                     trackRef={activeScreenTrack}
-                    className="h-full w-full object-contain"
+                    className="lsm-video-contain h-full w-full object-contain"
                   />
                 </TrackRefContext.Provider>
-                <div className="absolute left-3.5 top-3.5 inline-flex items-center gap-1.5 rounded-lg bg-[#18191B]/80 px-3 py-1.5 text-xs font-medium text-sky-200 backdrop-blur-md">
+                <div className="pointer-events-none absolute left-3.5 top-3.5 z-20 inline-flex items-center gap-1.5 rounded-lg bg-[#18191B]/80 px-3 py-1.5 text-xs font-medium text-sky-200 backdrop-blur-md">
                   <Monitor className="h-3.5 w-3.5 text-sky-400" />
                   Экран:{" "}
                   {activeScreenTrack.participant.name || activeScreenTrack.participant.identity}
                 </div>
+                <button
+                  type="button"
+                  data-testid="screen-share-fullscreen-btn"
+                  data-fullscreen={isScreenFullscreen ? "true" : "false"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void toggleScreenFullscreen();
+                  }}
+                  title={
+                    isScreenFullscreen
+                      ? "Выйти из полноэкранного режима"
+                      : "Развернуть показ экрана на весь экран"
+                  }
+                  aria-label={
+                    isScreenFullscreen
+                      ? "Выйти из полноэкранного режима"
+                      : "Развернуть показ экрана на весь экран"
+                  }
+                  className="absolute bottom-3.5 right-3.5 z-20 inline-flex items-center gap-1.5 rounded-lg bg-[#18191B]/80 px-2.5 py-1.5 text-xs font-medium text-zinc-100 ring-1 ring-white/15 backdrop-blur-md transition hover:bg-[#25272A] cursor-pointer"
+                >
+                  {isScreenFullscreen ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">Свернуть</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">На весь экран</span>
+                    </>
+                  )}
+                </button>
               </div>
 
-              <div className="lsm-scroll flex h-32 shrink-0 gap-2.5 overflow-x-auto pb-1">
+              <div className="lsm-scroll flex h-28 shrink-0 gap-2.5 overflow-x-auto pb-1">
                 {cameraTracks.map((trackRef) => (
                   <CallParticipantTile
                     key={`${trackRef.participant.identity}-${trackRef.source}`}
@@ -1366,7 +2316,7 @@ function MeetingWorkspace({
                     recentReaction={recentReactions[trackRef.participant.identity]}
                     isClownTarget={clownTarget?.identity === trackRef.participant.identity}
                     compact
-                    className="h-full w-48 shrink-0"
+                    className="h-full aspect-video shrink-0"
                   />
                 ))}
               </div>
@@ -1378,11 +2328,12 @@ function MeetingWorkspace({
                 isHandRaised={raisedHands.has(speakerTrack.participant.identity)}
                 recentReaction={recentReactions[speakerTrack.participant.identity]}
                 isClownTarget={clownTarget?.identity === speakerTrack.participant.identity}
+                fit="contain"
                 className="flex-1 min-h-0"
               />
 
               {otherCameraTracks.length > 0 && (
-                <div className="lsm-scroll flex h-32 shrink-0 gap-2.5 overflow-x-auto pb-1">
+                <div className="lsm-scroll flex h-28 shrink-0 gap-2.5 overflow-x-auto pb-1">
                   {otherCameraTracks.map((trackRef) => (
                     <CallParticipantTile
                       key={`${trackRef.participant.identity}-${trackRef.source}`}
@@ -1391,14 +2342,18 @@ function MeetingWorkspace({
                       recentReaction={recentReactions[trackRef.participant.identity]}
                       isClownTarget={clownTarget?.identity === trackRef.participant.identity}
                       compact
-                      className="h-full w-48 shrink-0"
+                      className="h-full aspect-video shrink-0"
                     />
                   ))}
                 </div>
               )}
             </div>
           ) : (
-            <div className={`grid flex-1 min-h-0 w-full gap-3 ${gridColsClass}`}>
+            <div
+              ref={videoGridContainerRef}
+              data-testid="video-grid"
+              className="flex flex-1 min-h-0 w-full flex-wrap content-center items-center justify-center gap-3 overflow-hidden"
+            >
               {visibleCameraTracks.map((trackRef) => (
                 <CallParticipantTile
                   key={`${trackRef.participant.identity}-${trackRef.source}`}
@@ -1406,8 +2361,16 @@ function MeetingWorkspace({
                   isHandRaised={raisedHands.has(trackRef.participant.identity)}
                   recentReaction={recentReactions[trackRef.participant.identity]}
                   isClownTarget={clownTarget?.identity === trackRef.participant.identity}
-                  compact={visibleCameraTracks.length > 4}
-                  className="min-h-[180px]"
+                  compact={isCompactGridTile}
+                  style={
+                    gridLayout
+                      ? {
+                          width: `${gridLayout.tileWidth}px`,
+                          height: `${gridLayout.tileHeight}px`,
+                        }
+                      : undefined
+                  }
+                  className={gridLayout ? "shrink-0" : "aspect-video w-full max-w-2xl"}
                 />
               ))}
             </div>
@@ -1491,6 +2454,45 @@ function MeetingWorkspace({
             </div>
 
             <div className="lsm-scroll flex-1 overflow-y-auto p-3 space-y-1.5">
+              {isEmployee && userToken && (
+                <button
+                  type="button"
+                  data-testid="participants-invite-call-btn"
+                  onClick={() => setInviteModalOpen(true)}
+                  className="mb-2 flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600/90 hover:bg-sky-500 px-3 py-2 text-xs font-semibold text-white transition cursor-pointer"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  Позвонить и добавить коллегу
+                </button>
+              )}
+
+              {ringingInvites.length > 0 && (
+                <div className="mb-2 space-y-1 rounded-xl border border-sky-500/25 bg-sky-500/[0.07] p-2">
+                  <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-sky-400">
+                    Дозвон ({ringingInvites.length})
+                  </div>
+                  {ringingInvites.map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.04] px-2.5 py-1.5"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <PhoneCall className="h-3.5 w-3.5 shrink-0 text-sky-400 animate-pulse" />
+                        <span className="truncate text-xs text-zinc-100">{inv.inviteeName}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelCallInvite(inv.id)}
+                        title="Отменить дозвон"
+                        className="rounded-md p-1 text-rose-300 hover:bg-rose-500/20 transition cursor-pointer"
+                      >
+                        <PhoneOff className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {participants.map((p) => {
                 const name = p.name || p.identity;
                 const raised = raisedHands.has(p.identity);
@@ -1539,9 +2541,7 @@ function MeetingWorkspace({
                 <button
                   type="button"
                   onClick={() => void handleMuteAll()}
-                  disabled={
-                    busyControl === "mute_all" || connectionState !== ConnectionState.Connected
-                  }
+                  disabled={muteAllBusy || connectionState !== ConnectionState.Connected}
                   className="flex w-full items-center justify-center gap-2 rounded-xl bg-white/[0.08] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.14] disabled:opacity-40 transition cursor-pointer"
                 >
                   <VolumeX className="h-4 w-4" />
@@ -1553,13 +2553,13 @@ function MeetingWorkspace({
         )}
       </div>
 
-      {/* Нижняя панель управления (3 группы с подписями и шевронами как на референсе) */}
+      {/* Нижняя панель управления (адаптивна под 360px+ мобильные и desktop) */}
       <footer
         ref={bottomBarRef}
-        className="relative flex shrink-0 items-end justify-between gap-2 bg-[#18191B] px-4 sm:px-7 pb-4 pt-3"
+        className="relative flex shrink-0 items-end justify-center sm:justify-between gap-2 bg-[#18191B] px-2 sm:px-7 pb-3.5 sm:pb-4 pt-2.5 sm:pt-3"
       >
         {/* Левая группа: Поднять руку, Реакция */}
-        <div className="flex items-center gap-3 sm:gap-6">
+        <div className="flex items-center gap-1.5 sm:gap-6">
           {/* Поднять руку */}
           <div className="flex flex-col items-center gap-1.5">
             <button
@@ -1571,13 +2571,13 @@ function MeetingWorkspace({
               disabled={connectionState !== ConnectionState.Connected}
               title={handRaised ? "Опустить руку" : "Поднять руку"}
               aria-label={handRaised ? "Опустить руку" : "Поднять руку"}
-              className={`flex h-12 w-12 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40 cursor-pointer ${
+              className={`flex h-10 w-10 sm:h-12 sm:w-12 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40 cursor-pointer ${
                 handRaised
                   ? "bg-amber-500 text-zinc-950 hover:bg-amber-400"
                   : "bg-[#36383B] text-white hover:bg-[#44474B]"
               }`}
             >
-              <Hand className="h-5 w-5" />
+              <Hand className="h-4 w-4 sm:h-5 sm:w-5" />
             </button>
             <span className="hidden sm:block text-[11px] font-normal text-zinc-300 whitespace-nowrap">
               Поднять руку
@@ -1618,13 +2618,13 @@ function MeetingWorkspace({
               disabled={connectionState !== ConnectionState.Connected}
               title="Реакция"
               aria-label="Реакция"
-              className={`flex h-12 w-12 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40 cursor-pointer ${
+              className={`flex h-10 w-10 sm:h-12 sm:w-12 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40 cursor-pointer ${
                 openPopover === "reactions"
                   ? "bg-[#4A4D52] text-white ring-1 ring-white/20"
                   : "bg-[#36383B] text-white hover:bg-[#44474B]"
               }`}
             >
-              <SmilePlus className="h-5 w-5" />
+              <SmilePlus className="h-4 w-4 sm:h-5 sm:w-5" />
             </button>
             <span className="hidden sm:block text-[11px] font-normal text-zinc-300 whitespace-nowrap">
               Реакция
@@ -1633,7 +2633,7 @@ function MeetingWorkspace({
         </div>
 
         {/* Центральная группа: Микрофон (пилюля + шеврон), Камера (пилюля + шеврон), Демонстрация, Покинуть */}
-        <div className="flex items-center gap-3 sm:gap-6">
+        <div className="flex items-center gap-1.5 sm:gap-6">
           {/* Микрофон */}
           <div className="relative flex flex-col items-center gap-1.5">
             <DeviceSettingsPopover
@@ -1644,6 +2644,8 @@ function MeetingWorkspace({
               onChangeConfig={handleModalConfigChange}
               micEnabled={isMicrophoneEnabled}
               micLevel={micLevel}
+              micBusy={micBusy}
+              onRestartMic={() => void handleRestartMic()}
               onOpenFullSettings={() => setMediaModalOpen(true)}
             />
 
@@ -1654,9 +2656,9 @@ function MeetingWorkspace({
                 data-active={isMicrophoneEnabled ? "true" : "false"}
                 aria-pressed={isMicrophoneEnabled}
                 onClick={toggleMic}
-                disabled={busyControl === "mic" || connectionState !== ConnectionState.Connected}
+                disabled={micBusy || connectionState !== ConnectionState.Connected}
                 title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
-                className={`inline-flex h-12 items-center gap-2.5 rounded-full px-3.5 transition active:scale-95 disabled:opacity-40 cursor-pointer ${
+                className={`inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full px-2.5 sm:px-3.5 transition active:scale-95 disabled:opacity-40 cursor-pointer ${
                   isMicrophoneEnabled
                     ? `bg-[#36383B] text-white hover:bg-[#44474B] ${
                         isLocalSpeaking ? "ring-1 ring-emerald-400/70" : ""
@@ -1665,9 +2667,9 @@ function MeetingWorkspace({
                 }`}
               >
                 {isMicrophoneEnabled ? (
-                  <Mic className="h-[18px] w-[18px] text-white" />
+                  <Mic className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
                 ) : (
-                  <MicOff className="h-[18px] w-[18px] text-white" />
+                  <MicOff className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
                 )}
                 <span className="sr-only">
                   {isMicrophoneEnabled ? "Микрофон вкл" : "Микрофон выкл"}
@@ -1676,13 +2678,13 @@ function MeetingWorkspace({
                 {/* Визуальный переключатель (toggle switch) как на референсе */}
                 <span
                   aria-hidden="true"
-                  className={`inline-flex h-[18px] w-[34px] items-center rounded-full p-0.5 transition-colors ${
+                  className={`inline-flex h-[16px] w-[28px] sm:h-[18px] sm:w-[34px] items-center rounded-full p-0.5 transition-colors ${
                     isMicrophoneEnabled
                       ? "justify-end border border-emerald-400 bg-emerald-500"
                       : "justify-start border border-white/75 bg-transparent"
                   }`}
                 >
-                  <span className="h-3 w-3 rounded-full bg-white shadow-sm" />
+                  <span className="h-2.5 w-2.5 sm:h-3 sm:w-3 rounded-full bg-white shadow-sm" />
                 </span>
 
                 {/* Компактный скрытый/тонкий индикатор уровня микрофона (для live-фидбека и E2E) */}
@@ -1708,7 +2710,7 @@ function MeetingWorkspace({
                   e.stopPropagation();
                   togglePopover("mic");
                 }}
-                className={`absolute -bottom-0.5 -left-1 flex h-[22px] w-[22px] items-center justify-center rounded-full border-2 border-[#18191B] transition cursor-pointer ${
+                className={`absolute -bottom-0.5 -left-1 flex h-[20px] w-[20px] sm:h-[22px] sm:w-[22px] items-center justify-center rounded-full border-2 border-[#18191B] transition cursor-pointer ${
                   openPopover === "mic"
                     ? "bg-white text-zinc-950"
                     : "bg-[#2B2D30] text-zinc-200 hover:bg-[#44474B]"
@@ -1748,14 +2750,14 @@ function MeetingWorkspace({
                 data-active={isCameraEnabled ? "true" : "false"}
                 aria-pressed={isCameraEnabled}
                 onClick={toggleCamera}
-                disabled={busyControl === "cam" || connectionState !== ConnectionState.Connected}
+                disabled={camBusy || connectionState !== ConnectionState.Connected}
                 title={isCameraEnabled ? "Выключить камеру" : "Включить камеру"}
-                className="inline-flex h-12 items-center gap-2.5 rounded-full bg-[#36383B] px-3.5 text-white hover:bg-[#44474B] transition active:scale-95 disabled:opacity-40 cursor-pointer"
+                className="inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full bg-[#36383B] px-2.5 sm:px-3.5 text-white hover:bg-[#44474B] transition active:scale-95 disabled:opacity-40 cursor-pointer"
               >
                 {isCameraEnabled ? (
-                  <Video className="h-[18px] w-[18px] text-white" />
+                  <Video className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
                 ) : (
-                  <VideoOff className="h-[18px] w-[18px] text-white" />
+                  <VideoOff className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
                 )}
                 <span className="sr-only">
                   {isCameraEnabled ? "Камера вкл" : "Включить камеру"}
@@ -1764,13 +2766,13 @@ function MeetingWorkspace({
                 {/* Визуальный переключатель (toggle switch) */}
                 <span
                   aria-hidden="true"
-                  className={`inline-flex h-[18px] w-[34px] items-center rounded-full p-0.5 transition-colors ${
+                  className={`inline-flex h-[16px] w-[28px] sm:h-[18px] sm:w-[34px] items-center rounded-full p-0.5 transition-colors ${
                     isCameraEnabled
                       ? "justify-end border border-emerald-400 bg-emerald-500"
                       : "justify-start border border-white/75 bg-transparent"
                   }`}
                 >
-                  <span className="h-3 w-3 rounded-full bg-white shadow-sm" />
+                  <span className="h-2.5 w-2.5 sm:h-3 sm:w-3 rounded-full bg-white shadow-sm" />
                 </span>
               </button>
 
@@ -1785,7 +2787,7 @@ function MeetingWorkspace({
                   e.stopPropagation();
                   togglePopover("camera");
                 }}
-                className={`absolute -bottom-0.5 -left-1 flex h-[22px] w-[22px] items-center justify-center rounded-full border-2 border-[#18191B] transition cursor-pointer ${
+                className={`absolute -bottom-0.5 -left-1 flex h-[20px] w-[20px] sm:h-[22px] sm:w-[22px] items-center justify-center rounded-full border-2 border-[#18191B] transition cursor-pointer ${
                   openPopover === "camera"
                     ? "bg-white text-zinc-950"
                     : "bg-[#2B2D30] text-zinc-200 hover:bg-[#44474B]"
@@ -1804,15 +2806,15 @@ function MeetingWorkspace({
             </span>
           </div>
 
-          {/* Демонстрация экрана */}
-          <div className="flex flex-col items-center gap-1.5">
+          {/* Демонстрация экрана (скрыта на узких телефонах, где браузер не поддерживает захват экрана) */}
+          <div className="hidden sm:flex flex-col items-center gap-1.5">
             <button
               type="button"
               data-testid="toggle-screen"
               data-active={isScreenShareEnabled ? "true" : "false"}
               aria-pressed={isScreenShareEnabled}
               onClick={toggleScreenShare}
-              disabled={busyControl === "screen" || connectionState !== ConnectionState.Connected}
+              disabled={screenBusy || connectionState !== ConnectionState.Connected}
               title={isScreenShareEnabled ? "Остановить демонстрацию" : "Демонстрация экрана"}
               className={`flex h-12 w-12 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40 cursor-pointer ${
                 isScreenShareEnabled
@@ -1839,7 +2841,7 @@ function MeetingWorkspace({
               data-testid="leave-meeting"
               onClick={handleLeaveClick}
               title="Покинуть"
-              className="flex h-12 w-12 items-center justify-center rounded-full bg-[#E55850] text-white hover:bg-[#EB6B64] transition active:scale-95 cursor-pointer"
+              className="flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-full bg-[#E55850] text-white hover:bg-[#EB6B64] transition active:scale-95 cursor-pointer"
             >
               <Phone className="h-5 w-5 rotate-[135deg]" />
               <span className="sr-only">Покинуть</span>
@@ -1851,9 +2853,9 @@ function MeetingWorkspace({
         </div>
 
         {/* Правая группа: Раскладка (с шевроном), Ещё */}
-        <div className="flex items-center gap-3 sm:gap-6">
+        <div className="flex items-center gap-1.5 sm:gap-6">
           {/* Раскладка */}
-          <div className="relative flex flex-col items-center gap-1.5">
+          <div className="relative hidden sm:flex flex-col items-center gap-1.5">
             {openPopover === "layout" && (
               <div
                 data-testid="layout-popover"
@@ -1994,8 +2996,7 @@ function MeetingWorkspace({
                           void handleMuteAll();
                         }}
                         disabled={
-                          busyControl === "mute_all" ||
-                          connectionState !== ConnectionState.Connected
+                          muteAllBusy || connectionState !== ConnectionState.Connected
                         }
                         className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs text-zinc-200 hover:bg-white/[0.08] disabled:opacity-40 transition cursor-pointer"
                       >
@@ -2015,13 +3016,13 @@ function MeetingWorkspace({
               onClick={() => togglePopover("more")}
               title="Ещё"
               aria-label="Ещё"
-              className={`flex h-12 w-12 items-center justify-center rounded-full transition active:scale-95 cursor-pointer ${
+              className={`flex h-10 w-10 sm:h-12 sm:w-12 items-center justify-center rounded-full transition active:scale-95 cursor-pointer ${
                 openPopover === "more"
                   ? "bg-[#4A4D52] text-white ring-1 ring-white/20"
                   : "bg-[#36383B] text-white hover:bg-[#44474B]"
               }`}
             >
-              <MoreVertical className="h-5 w-5" />
+              <MoreVertical className="h-4 w-4 sm:h-5 sm:w-5" />
             </button>
             <span className="hidden sm:block text-[11px] font-normal text-zinc-300 whitespace-nowrap">
               Ещё
@@ -2029,6 +3030,22 @@ function MeetingWorkspace({
           </div>
         </div>
       </footer>
+
+      {/* Модалка звонка коллеге из активного созвона */}
+      {isEmployee && userToken && (
+        <CallInviteModal
+          open={inviteModalOpen}
+          onClose={() => setInviteModalOpen(false)}
+          userToken={userToken}
+          callSessionId={session.meeting.id}
+          callTitle={session.meeting.title}
+          currentUserId={currentUserId ?? null}
+          activeParticipantIdentities={activeParticipantIdentities}
+          invites={callInvites}
+          onInviteCreated={handleInvitesCreated}
+          onCancelInvite={handleCancelCallInvite}
+        />
+      )}
 
       {/* Полная модалка настроек встречи, устройств и виртуальных фонов */}
       <MediaEffectsModal
@@ -2045,8 +3062,14 @@ function MeetingWorkspace({
         lobbyBusy={lobbyBusy}
         onToggleLobby={onToggleLobby}
       />
-    </div>
+      </div>
+    </>
   );
+}
+
+interface NetworkInformationLike {
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
 }
 
 export function MeetingRoom({
@@ -2056,9 +3079,31 @@ export function MeetingRoom({
   initialMediaConfig,
   directCallId,
   directCallRinging,
+  canMinimize = false,
+  isMinimized = false,
+  onMinimize,
+  onExpand,
+  desktopHeaderSlot = null,
+  mobileHeaderSlot = null,
+  onSessionRefreshed,
+  onCallEndedRemotely,
   onLeave,
 }: MeetingRoomProps) {
+  const [callStartedAt] = useState(() => Date.now());
   const leaveHandlerRef = useRef<(() => Promise<void>) | null>(null);
+  const leavingRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const suppressMediaDeviceErrorRef = useRef(false);
+  const forcingManualReconnectRef = useRef(false);
+
+  // Стабильный экземпляр LiveKit Room с мобильными настройками (disconnectOnPageLeave: false,
+  // устойчивый ReconnectPolicy, speech audio preset). Управляется напрямую через RoomContext.Provider,
+  // чтобы избежать паразитных room.connect() на ререндерах и авто-отключения микрофона на SignalConnected.
+  const [room] = useState<Room>(() => new Room(createMobileRoomOptions()));
+
+  // Удержание экрана активным на мобильных устройствах (Screen Wake Lock API + fallback для iOS PWA)
+  const wakeLock = useScreenWakeLock(true);
+
   const [copied, setCopied] = useState(false);
   const [recordingActive, setRecordingActive] = useState(
     Boolean(session.meeting.activeRecordingId),
@@ -2077,10 +3122,35 @@ export function MeetingRoom({
   const [lobbyRequests, setLobbyRequests] = useState<LobbyRequestDTO[]>([]);
   const [resolvingLobbyId, setResolvingLobbyId] = useState<string | null>(null);
 
-  // Live call duration timer & animated toast stack
-  const [callDurationSec, setCallDurationSec] = useState(0);
+  // Состояние подключения и внешнего авто-реконнекта с обновлением LiveKit-токена
+  const [reconnectPhase, setReconnectPhase] = useState<ReconnectPhase>("connecting");
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [reconnectMessage, setReconnectMessage] = useState<string | null>(null);
+  const [reconnectBusy, setReconnectBusy] = useState(false);
+
+  // Animated toast stack (таймер звонка вынесен в CallDurationBadge, чтобы не ререндерить MeetingRoom каждую секунду)
   const [toasts, setToasts] = useState<CallToastItem[]>([]);
   const toastTimersRef = useRef<Set<number>>(new Set());
+
+  const liveSessionRef = useRef(session);
+  const userTokenRef = useRef(userToken);
+  const directCallIdRef = useRef(directCallId);
+  const onSessionRefreshedRef = useRef(onSessionRefreshed);
+  const onCallEndedRemotelyRef = useRef(onCallEndedRemotely);
+  const onLeaveRef = useRef(onLeave);
+
+  userTokenRef.current = userToken;
+  directCallIdRef.current = directCallId;
+  onSessionRefreshedRef.current = onSessionRefreshed;
+  onCallEndedRemotelyRef.current = onCallEndedRemotely;
+  onLeaveRef.current = onLeave;
+
+  const hasConnectedOnceRef = useRef(false);
+  const outerAttemptRef = useRef(0);
+  const outerReconnectTimerRef = useRef<number | null>(null);
+  const connectInFlightRef = useRef(false);
+  const fatalDisconnectRef = useRef(false);
+  const duplicateIdentityRef = useRef(false);
 
   const pushToast = useCallback((toast: Omit<CallToastItem, "id">, durationMs = 4200) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -2093,11 +3163,7 @@ export function MeetingRoom({
   }, []);
 
   useEffect(() => {
-    const intervalId = window.setInterval(() => {
-      setCallDurationSec((s) => s + 1);
-    }, 1000);
     return () => {
-      window.clearInterval(intervalId);
       for (const timerId of toastTimersRef.current) {
         window.clearTimeout(timerId);
       }
@@ -2128,19 +3194,446 @@ export function MeetingRoom({
     ? session.participant.identity.slice(5)
     : undefined;
 
-  const roomOptions = useMemo<RoomOptions>(
-    () => ({
-      singlePeerConnection: false,
-      adaptiveStream: true,
-      dynacast: true,
-      publishDefaults: {
-        videoCodec: "vp8",
-        simulcast: true,
-        screenShareSimulcastLayers: [],
-      },
-    }),
-    [],
+  const clearOuterReconnectTimer = useCallback(() => {
+    if (outerReconnectTimerRef.current !== null) {
+      window.clearTimeout(outerReconnectTimerRef.current);
+      outerReconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshLiveKitCredentials = useCallback(async (): Promise<
+    | { status: "ok"; url: string; token: string }
+    | { status: "ended"; message: string }
+    | { status: "fallback"; url: string; token: string }
+  > => {
+    const curSession = liveSessionRef.current;
+    const authToken = userTokenRef.current;
+    const callId = directCallIdRef.current;
+
+    try {
+      if (callId && authToken) {
+        const res = await api.rejoinDirectCall(authToken, callId, { timeoutMs: 10_000 });
+        liveSessionRef.current = res.session;
+        onSessionRefreshedRef.current?.(res.session, res.status);
+        return {
+          status: "ok",
+          url: res.session.livekit.url,
+          token: res.session.livekit.token,
+        };
+      }
+
+      if (!curSession.participant.isExternal && authToken) {
+        const fresh = await api.joinMeeting(authToken, curSession.meeting.id, {
+          timeoutMs: 10_000,
+        });
+        liveSessionRef.current = fresh;
+        onSessionRefreshedRef.current?.(fresh);
+        return {
+          status: "ok",
+          url: fresh.livekit.url,
+          token: fresh.livekit.token,
+        };
+      }
+
+      if (curSession.participant.isExternal && curSession.chatToken) {
+        const fresh = await api.rejoinMeetingAsGuest(curSession.chatToken, curSession.meeting.id, {
+          timeoutMs: 10_000,
+        });
+        liveSessionRef.current = fresh;
+        onSessionRefreshedRef.current?.(fresh);
+        return {
+          status: "ok",
+          url: fresh.livekit.url,
+          token: fresh.livekit.token,
+        };
+      }
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.status === 404 || err.status === 403)) {
+        return {
+          status: "ended",
+          message: err.message || "Звонок уже завершён",
+        };
+      }
+      // Временная сетевая ошибка при запросе токена — пробуем переподключиться с текущим JWT
+    }
+
+    return {
+      status: "fallback",
+      url: curSession.livekit.url,
+      token: curSession.livekit.token,
+    };
+  }, []);
+
+  const runReconnectAttemptRef = useRef<
+    ((opts: { refreshToken: boolean; manual?: boolean }) => Promise<void>) | null
+  >(null);
+
+  const scheduleOuterReconnect = useCallback(
+    (delayOverrideMs?: number) => {
+      if (
+        unmountedRef.current ||
+        leavingRef.current ||
+        fatalDisconnectRef.current ||
+        duplicateIdentityRef.current
+      ) {
+        return;
+      }
+
+      clearOuterReconnectTimer();
+
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        setReconnectPhase("offline");
+        setReconnectMessage(
+          "Нет подключения к интернету — переподключимся автоматически при появлении сети.",
+        );
+        return;
+      }
+
+      const attempt = outerAttemptRef.current;
+      const delay = delayOverrideMs ?? getOuterReconnectDelayMs(attempt);
+      setReconnectPhase("reconnecting");
+      setReconnectAttempt(attempt + 1);
+      setReconnectMessage(null);
+
+      outerReconnectTimerRef.current = window.setTimeout(() => {
+        outerReconnectTimerRef.current = null;
+        void runReconnectAttemptRef.current?.({ refreshToken: true });
+      }, delay);
+    },
+    [clearOuterReconnectTimer],
   );
+
+  const runReconnectAttempt = useCallback(
+    async ({ refreshToken, manual = false }: { refreshToken: boolean; manual?: boolean }) => {
+      if (unmountedRef.current || leavingRef.current) return;
+      if (connectInFlightRef.current) return;
+      if (room.state === ConnectionState.Connected) {
+        clearOuterReconnectTimer();
+        outerAttemptRef.current = 0;
+        setReconnectAttempt(0);
+        setReconnectPhase("connected");
+        setReconnectMessage(null);
+        return;
+      }
+
+      if (manual) {
+        fatalDisconnectRef.current = false;
+        duplicateIdentityRef.current = false;
+        outerAttemptRef.current = 0;
+        clearOuterReconnectTimer();
+      } else if (fatalDisconnectRef.current || duplicateIdentityRef.current) {
+        return;
+      }
+
+      if (typeof navigator !== "undefined" && navigator.onLine === false && !manual) {
+        setReconnectPhase("offline");
+        setReconnectMessage(
+          "Нет подключения к интернету — переподключимся автоматически при появлении сети.",
+        );
+        return;
+      }
+
+      connectInFlightRef.current = true;
+      if (manual) {
+        setReconnectBusy(true);
+        setActionError(null);
+      }
+
+      try {
+        if (hasConnectedOnceRef.current || manual) {
+          setReconnectPhase("reconnecting");
+          setReconnectAttempt(outerAttemptRef.current + 1);
+        } else {
+          setReconnectPhase("connecting");
+        }
+
+        let targetUrl = liveSessionRef.current.livekit.url;
+        let targetToken = liveSessionRef.current.livekit.token;
+
+        if (refreshToken) {
+          const creds = await refreshLiveKitCredentials();
+          if (unmountedRef.current || leavingRef.current) return;
+          if (creds.status === "ended") {
+            fatalDisconnectRef.current = true;
+            clearOuterReconnectTimer();
+            setReconnectPhase("ended");
+            setReconnectMessage(creds.message);
+            if (onCallEndedRemotelyRef.current) {
+              onCallEndedRemotelyRef.current(creds.message);
+            } else {
+              onLeaveRef.current();
+            }
+            return;
+          }
+          targetUrl = creds.url;
+          targetToken = creds.token;
+        }
+
+        if (unmountedRef.current || leavingRef.current) return;
+
+        // При ручном «Переподключиться» сбрасываем зависший внутренний Reconnecting,
+        // чтобы немедленно переподключиться со свежим токеном
+        if (room.state !== ConnectionState.Disconnected) {
+          if (manual) {
+            forcingManualReconnectRef.current = true;
+            try {
+              await withTimeout(room.disconnect(false), 5_000, "manual-reset");
+            } catch {
+              // ignore reset error and try connect anyway
+            } finally {
+              forcingManualReconnectRef.current = false;
+            }
+          } else if (room.state === ConnectionState.Reconnecting) {
+            return;
+          }
+        }
+
+        if (unmountedRef.current || leavingRef.current) return;
+        await room.connect(targetUrl, targetToken, MOBILE_CONNECT_OPTIONS);
+
+        if (unmountedRef.current || leavingRef.current) return;
+        outerAttemptRef.current = 0;
+        setReconnectAttempt(0);
+        setReconnectPhase("connected");
+        setReconnectMessage(null);
+        setActionError(null);
+      } catch (err) {
+        if (unmountedRef.current || leavingRef.current) return;
+        outerAttemptRef.current += 1;
+        if (manual) {
+          setActionError(
+            `Не удалось переподключиться к ВКС: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        scheduleOuterReconnect();
+      } finally {
+        connectInFlightRef.current = false;
+        if (manual && !unmountedRef.current) {
+          setReconnectBusy(false);
+        }
+      }
+    },
+    [clearOuterReconnectTimer, refreshLiveKitCredentials, room, scheduleOuterReconnect],
+  );
+
+  runReconnectAttemptRef.current = runReconnectAttempt;
+
+  const handleManualReconnect = useCallback(() => {
+    void wakeLock.reacquire();
+    void room.startAudio().catch(() => {});
+    void runReconnectAttempt({ refreshToken: true, manual: true });
+  }, [room, runReconnectAttempt, wakeLock]);
+
+  // Основной жизненный цикл подключения Room + реакция на сеть/видимость/сон
+  useEffect(() => {
+    unmountedRef.current = false;
+    leavingRef.current = false;
+    fatalDisconnectRef.current = false;
+    duplicateIdentityRef.current = false;
+
+    let offlineSettleTimer: number | null = null;
+    let wasOffline = false;
+
+    const verifySessionStillAlive = async () => {
+      if (unmountedRef.current || leavingRef.current || fatalDisconnectRef.current) return;
+      const creds = await refreshLiveKitCredentials();
+      if (unmountedRef.current || leavingRef.current) return;
+      if (creds.status === "ended") {
+        fatalDisconnectRef.current = true;
+        clearOuterReconnectTimer();
+        setReconnectPhase("ended");
+        setReconnectMessage(creds.message);
+        void room.disconnect().catch(() => {});
+        if (onCallEndedRemotelyRef.current) {
+          onCallEndedRemotelyRef.current(creds.message);
+        } else {
+          onLeaveRef.current();
+        }
+      }
+    };
+
+    const handleConnected = () => {
+      if (unmountedRef.current) return;
+      if (offlineSettleTimer !== null) {
+        window.clearTimeout(offlineSettleTimer);
+        offlineSettleTimer = null;
+      }
+      wasOffline = false;
+      clearOuterReconnectTimer();
+      outerAttemptRef.current = 0;
+      setReconnectAttempt(0);
+      setReconnectPhase("connected");
+      setReconnectMessage(null);
+      setActionError(null);
+      if (hasConnectedOnceRef.current) {
+        pushToast({ message: "Связь восстановлена", tone: "success" }, 3000);
+      }
+      hasConnectedOnceRef.current = true;
+    };
+
+    const handleReconnecting = () => {
+      if (unmountedRef.current || leavingRef.current) return;
+      if (offlineSettleTimer !== null) {
+        window.clearTimeout(offlineSettleTimer);
+        offlineSettleTimer = null;
+      }
+      setReconnectPhase(
+        typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "reconnecting",
+      );
+      setReconnectMessage(null);
+    };
+
+    const handleReconnected = () => {
+      if (unmountedRef.current) return;
+      if (offlineSettleTimer !== null) {
+        window.clearTimeout(offlineSettleTimer);
+        offlineSettleTimer = null;
+      }
+      wasOffline = false;
+      clearOuterReconnectTimer();
+      outerAttemptRef.current = 0;
+      setReconnectAttempt(0);
+      setReconnectPhase("connected");
+      setReconnectMessage(null);
+      setActionError(null);
+      pushToast({ message: "Связь восстановлена", tone: "success" }, 3000);
+      // Проверяем, не завершился ли звонок/встреча на сервере, пока клиент был без связи
+      void verifySessionStillAlive();
+    };
+
+    const handleDisconnected = (reason?: DisconnectReason) => {
+      if (unmountedRef.current || leavingRef.current || forcingManualReconnectRef.current) return;
+      if (offlineSettleTimer !== null) {
+        window.clearTimeout(offlineSettleTimer);
+        offlineSettleTimer = null;
+      }
+      const classification = classifyDisconnectReason(reason, leavingRef.current);
+
+      if (classification.duplicateIdentity) {
+        duplicateIdentityRef.current = true;
+        clearOuterReconnectTimer();
+        setReconnectPhase("duplicate");
+        setReconnectMessage(classification.message);
+        return;
+      }
+
+      if (classification.fatal) {
+        fatalDisconnectRef.current = true;
+        clearOuterReconnectTimer();
+        setReconnectPhase("ended");
+        setReconnectMessage(classification.message);
+        if (onCallEndedRemotelyRef.current) {
+          onCallEndedRemotelyRef.current(classification.message ?? undefined);
+        } else {
+          onLeaveRef.current();
+        }
+        return;
+      }
+
+      // Любой непреднамеренный обрыв (потеря сети, сон экрана, перезапуск SFU, истёкший сигнал)
+      // запускает автоматический реконнект с обновлением токена
+      scheduleOuterReconnect(600);
+    };
+
+    const handleMediaDevicesError = (err: Error) => {
+      if (unmountedRef.current || suppressMediaDeviceErrorRef.current) return;
+      const failure = MediaDeviceFailure.getFailure(err);
+      setActionError(
+        `Не удалось получить доступ к медиаустройству (${failure ?? err.name ?? "unknown"})`,
+      );
+    };
+
+    const handleOffline = () => {
+      if (unmountedRef.current || leavingRef.current) return;
+      wasOffline = true;
+      clearOuterReconnectTimer();
+      setReconnectPhase("offline");
+      setReconnectMessage(
+        "Нет подключения к интернету — переподключимся автоматически при появлении сети.",
+      );
+    };
+
+    const triggerImmediateRecovery = () => {
+      if (
+        unmountedRef.current ||
+        leavingRef.current ||
+        fatalDisconnectRef.current ||
+        duplicateIdentityRef.current
+      ) {
+        return;
+      }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (room.state === ConnectionState.Disconnected && !connectInFlightRef.current) {
+        outerAttemptRef.current = 0;
+        clearOuterReconnectTimer();
+        void runReconnectAttemptRef.current?.({ refreshToken: true });
+      } else if (wasOffline) {
+        wasOffline = false;
+        // Проверяем актуальность звонка/встречи после выхода из офлайна (на случай если собеседник завершил звонок)
+        void verifySessionStillAlive();
+        if (room.state === ConnectionState.Connected) {
+          setReconnectPhase("reconnecting");
+          setReconnectMessage("Проверяем соединение после восстановления сети…");
+          if (offlineSettleTimer !== null) {
+            window.clearTimeout(offlineSettleTimer);
+          }
+          offlineSettleTimer = window.setTimeout(() => {
+            offlineSettleTimer = null;
+            if (!unmountedRef.current && room.state === ConnectionState.Connected) {
+              setReconnectPhase("connected");
+              setReconnectMessage(null);
+            }
+          }, 1800);
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerImmediateRecovery();
+      }
+    };
+
+    const netConn =
+      typeof navigator !== "undefined"
+        ? ((navigator as Navigator & { connection?: NetworkInformationLike }).connection ?? null)
+        : null;
+
+    room.on(RoomEvent.Connected, handleConnected);
+    room.on(RoomEvent.Reconnecting, handleReconnecting);
+    room.on(RoomEvent.SignalReconnecting, handleReconnecting);
+    room.on(RoomEvent.Reconnected, handleReconnected);
+    room.on(RoomEvent.Disconnected, handleDisconnected);
+    room.on(RoomEvent.MediaDevicesError, handleMediaDevicesError);
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", triggerImmediateRecovery);
+    window.addEventListener("pageshow", triggerImmediateRecovery);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    netConn?.addEventListener?.("change", triggerImmediateRecovery);
+
+    // Первичное подключение (выполняется один раз на монтирование комнаты)
+    void runReconnectAttemptRef.current?.({ refreshToken: false });
+
+    return () => {
+      unmountedRef.current = true;
+      if (offlineSettleTimer !== null) {
+        window.clearTimeout(offlineSettleTimer);
+      }
+      clearOuterReconnectTimer();
+      room.off(RoomEvent.Connected, handleConnected);
+      room.off(RoomEvent.Reconnecting, handleReconnecting);
+      room.off(RoomEvent.SignalReconnecting, handleReconnecting);
+      room.off(RoomEvent.Reconnected, handleReconnected);
+      room.off(RoomEvent.Disconnected, handleDisconnected);
+      room.off(RoomEvent.MediaDevicesError, handleMediaDevicesError);
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", triggerImmediateRecovery);
+      window.removeEventListener("pageshow", triggerImmediateRecovery);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      netConn?.removeEventListener?.("change", triggerImmediateRecovery);
+      void room.disconnect().catch(() => {});
+    };
+  }, [clearOuterReconnectTimer, pushToast, refreshLiveKitCredentials, room, scheduleOuterReconnect]);
 
   useEffect(() => {
     if (!isHost || !userToken) return;
@@ -2150,24 +3643,26 @@ export function MeetingRoom({
       .catch(() => {});
   }, [isHost, userToken]);
 
-  // Socket.IO подписка организатора на запросы в комнату ожидания (лобби)
+  // Socket.IO подписка организатора на запросы в комнату ожидания (лобби) с мобильным авто-реконнектом
   useEffect(() => {
     if (!isHost || !userToken || directCallId) return;
     let active = true;
 
-    api
-      .listLobbyRequests(userToken, session.meeting.id)
-      .then((res) => {
-        if (active) setLobbyRequests(res.requests);
-      })
-      .catch(() => {});
+    const refreshLobby = () => {
+      api
+        .listLobbyRequests(userToken, session.meeting.id)
+        .then((res) => {
+          if (active) setLobbyRequests(res.requests);
+        })
+        .catch(() => {});
+    };
+    refreshLobby();
 
-    const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io("/", {
-      auth: { token: userToken },
-    });
+    const socket = createResilientSocket({ token: userToken });
 
     socket.on("connect", () => {
       socket.emit("meeting:join_host", session.meeting.id);
+      refreshLobby();
     });
 
     socket.on("meeting:lobby_request", (req) => {
@@ -2187,8 +3682,11 @@ export function MeetingRoom({
       setLobbyRequests((prev) => prev.filter((item) => item.id !== ev.requestId));
     });
 
+    const detachLifecycle = attachSocketLifecycleRecovery(socket, refreshLobby);
+
     return () => {
       active = false;
+      detachLifecycle();
       socket.emit("meeting:leave_host", session.meeting.id);
       socket.disconnect();
     };
@@ -2345,60 +3843,72 @@ export function MeetingRoom({
   }, [activeAgent, agentBusy, agents, pushToast, session.meeting.id, userToken]);
 
   return (
-    <LiveKitRoom
-      video={false}
-      audio={false}
-      connect={true}
-      token={session.livekit.token}
-      serverUrl={session.livekit.url}
-      options={roomOptions}
-      data-lk-theme="default"
-      onError={(err) => setActionError(`Ошибка ВКС: ${err.message}`)}
-      onMediaDeviceFailure={(failure) =>
-        setActionError(`Не удалось получить доступ к медиаустройству (${failure ?? "unknown"})`)
-      }
-      style={{ height: "100vh", width: "100%" }}
-    >
-      <MeetingWorkspace
-        session={session}
-        userToken={userToken}
-        isEmployee={isEmployee}
-        isHost={isHost}
-        currentUserId={currentUserId}
-        directCallId={directCallId}
-        directCallRinging={directCallRinging}
-        mediaConfig={mediaConfig}
-        onChangeMediaConfig={setMediaConfig}
-        onLeave={onLeave}
-        leaveHandlerRef={leaveHandlerRef}
-        callDurationSec={callDurationSec}
-        toasts={toasts}
-        pushToast={pushToast}
-        actionError={actionError}
-        onActionError={setActionError}
-        copied={copied}
-        onCopyInviteLink={() => void copyInviteLink()}
-        recordingActive={recordingActive}
-        recordingMode={recordingMode}
-        recordingBusy={recordingBusy}
-        onStartRecording={(mode) => void startRecording(mode)}
-        onStopRecording={() => void stopRecording()}
-        onRecordingStateChange={(active, mode) => {
-          setRecordingActive(active);
-          setRecordingMode(active ? (mode ?? "audio_video") : null);
-        }}
-        activeAgent={activeAgent}
-        agentBusy={agentBusy}
-        onToggleAiAgent={() => void toggleAiAgent()}
-        onActiveAgentChange={setActiveAgent}
-        lobbyEnabled={lobbyEnabled}
-        lobbyBusy={lobbyBusy}
-        lobbyRequests={lobbyRequests}
-        resolvingLobbyId={resolvingLobbyId}
-        onToggleLobby={() => void toggleLobby()}
-        onAdmitGuest={(id) => void handleAdmitGuest(id)}
-        onRejectGuest={(id) => void handleRejectGuest(id)}
-      />
-    </LiveKitRoom>
+    <RoomContext.Provider value={room}>
+      <div
+        data-lk-theme="default"
+        className={
+          isMinimized
+            ? "contents"
+            : canMinimize
+              ? "fixed inset-0 z-50 h-[100dvh] w-full overflow-hidden"
+              : "h-[100dvh] w-full overflow-hidden"
+        }
+      >
+        <MeetingWorkspace
+          session={session}
+          userToken={userToken}
+          isEmployee={isEmployee}
+          isHost={isHost}
+          currentUserId={currentUserId}
+          directCallId={directCallId}
+          directCallRinging={directCallRinging}
+          mediaConfig={mediaConfig}
+          onChangeMediaConfig={setMediaConfig}
+          onLeave={onLeave}
+          leavingRef={leavingRef}
+          leaveHandlerRef={leaveHandlerRef}
+          suppressMediaDeviceErrorRef={suppressMediaDeviceErrorRef}
+          wakeLock={wakeLock}
+          reconnectPhase={reconnectPhase}
+          reconnectAttempt={reconnectAttempt}
+          reconnectMessage={reconnectMessage}
+          reconnectBusy={reconnectBusy}
+          onManualReconnect={handleManualReconnect}
+          toasts={toasts}
+          pushToast={pushToast}
+          actionError={actionError}
+          onActionError={setActionError}
+          copied={copied}
+          onCopyInviteLink={() => void copyInviteLink()}
+          recordingActive={recordingActive}
+          recordingMode={recordingMode}
+          recordingBusy={recordingBusy}
+          onStartRecording={(mode) => void startRecording(mode)}
+          onStopRecording={() => void stopRecording()}
+          onRecordingStateChange={(active, mode) => {
+            setRecordingActive(active);
+            setRecordingMode(active ? (mode ?? "audio_video") : null);
+          }}
+          activeAgent={activeAgent}
+          agentBusy={agentBusy}
+          onToggleAiAgent={() => void toggleAiAgent()}
+          onActiveAgentChange={setActiveAgent}
+          lobbyEnabled={lobbyEnabled}
+          lobbyBusy={lobbyBusy}
+          lobbyRequests={lobbyRequests}
+          resolvingLobbyId={resolvingLobbyId}
+          onToggleLobby={() => void toggleLobby()}
+          onAdmitGuest={(id) => void handleAdmitGuest(id)}
+          onRejectGuest={(id) => void handleRejectGuest(id)}
+          callStartedAt={callStartedAt}
+          canMinimize={canMinimize}
+          isMinimized={isMinimized}
+          onMinimize={onMinimize}
+          onExpand={onExpand}
+          desktopHeaderSlot={desktopHeaderSlot}
+          mobileHeaderSlot={mobileHeaderSlot}
+        />
+      </div>
+    </RoomContext.Provider>
   );
 }

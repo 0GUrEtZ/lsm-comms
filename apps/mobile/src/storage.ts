@@ -4,6 +4,17 @@ export const DEFAULT_SERVER_URL = "https://comms.countryclub.dev";
 
 const KEY_SERVER_URL = "lsm_comms_server_url";
 const KEY_AUTH_TOKEN = "lsm_comms_auth_token";
+const KEY_ACTIVE_CALL_RECOVERY = "lsm_comms_active_call_recovery_v1";
+const ACTIVE_CALL_RECOVERY_TTL_MS = 4 * 60 * 60 * 1000;
+
+export interface ActiveCallRecoveryState {
+  kind: "direct_call" | "meeting";
+  callId?: string;
+  meetingId: string;
+  initialAudio: boolean;
+  initialVideo: boolean;
+  savedAt: number;
+}
 
 const memoryFallback = new Map<string, string>();
 
@@ -68,4 +79,47 @@ export async function getStoredToken(): Promise<string | null> {
 
 export async function saveToken(token: string | null): Promise<void> {
   await writeKey(KEY_AUTH_TOKEN, token);
+}
+
+export async function saveActiveCallRecovery(
+  state: Omit<ActiveCallRecoveryState, "savedAt">,
+): Promise<void> {
+  const payload: ActiveCallRecoveryState = {
+    ...state,
+    savedAt: Date.now(),
+  };
+  await writeKey(KEY_ACTIVE_CALL_RECOVERY, JSON.stringify(payload));
+}
+
+export async function loadActiveCallRecovery(): Promise<ActiveCallRecoveryState | null> {
+  const raw = await readKey(KEY_ACTIVE_CALL_RECOVERY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ActiveCallRecoveryState>;
+    if (
+      !parsed ||
+      typeof parsed.savedAt !== "number" ||
+      Date.now() - parsed.savedAt > ACTIVE_CALL_RECOVERY_TTL_MS ||
+      !parsed.meetingId ||
+      (parsed.kind !== "direct_call" && parsed.kind !== "meeting")
+    ) {
+      await clearActiveCallRecovery();
+      return null;
+    }
+    return {
+      kind: parsed.kind,
+      callId: typeof parsed.callId === "string" ? parsed.callId : undefined,
+      meetingId: parsed.meetingId,
+      initialAudio: parsed.initialAudio !== false,
+      initialVideo: Boolean(parsed.initialVideo),
+      savedAt: parsed.savedAt,
+    };
+  } catch {
+    await clearActiveCallRecovery();
+    return null;
+  }
+}
+
+export async function clearActiveCallRecovery(): Promise<void> {
+  await writeKey(KEY_ACTIVE_CALL_RECOVERY, null);
 }

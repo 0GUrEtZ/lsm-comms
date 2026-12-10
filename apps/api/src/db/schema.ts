@@ -1,6 +1,7 @@
 import {
   bigint,
   boolean,
+  index,
   jsonb,
   pgEnum,
   pgTable,
@@ -54,6 +55,13 @@ export const scheduledMessageStatusEnum = pgEnum("scheduled_message_status", [
 ]);
 export const callKindEnum = pgEnum("call_kind", ["direct_call", "meeting"]);
 export const callStatusEnum = pgEnum("call_status", ["ringing", "active", "ended"]);
+export const callInviteStatusEnum = pgEnum("call_invite_status", [
+  "ringing",
+  "accepted",
+  "declined",
+  "missed",
+  "cancelled",
+]);
 export const recordingStatusEnum = pgEnum("recording_status", [
   "starting",
   "active",
@@ -93,6 +101,15 @@ export const devicePlatformEnum = pgEnum("device_platform", [
   "ios_voip",
   "desktop_electron",
 ]);
+export const clientReleasePlatformEnum = pgEnum("client_release_platform", [
+  "desktop_mac_arm64",
+  "desktop_mac_x64",
+  "desktop_win_x64",
+  "desktop_win_portable",
+  "android_arm64",
+  "android_universal",
+]);
+export const clientReleaseChannelEnum = pgEnum("client_release_channel", ["stable", "beta"]);
 
 export const users = pgTable(
   "users",
@@ -291,6 +308,30 @@ export const meetingParticipants = pgTable(
   },
   (table) => [
     uniqueIndex("meeting_participant_unique").on(table.callSessionId, table.userId),
+  ],
+);
+
+export const callInvites = pgTable(
+  "call_invites",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    callSessionId: uuid("call_session_id")
+      .notNull()
+      .references(() => callSessions.id, { onDelete: "cascade" }),
+    inviterId: uuid("inviter_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    inviteeId: uuid("invitee_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    withVideo: boolean("with_video").notNull().default(true),
+    status: callInviteStatusEnum("status").notNull().default("ringing"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    respondedAt: timestamp("responded_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("call_invites_session_idx").on(table.callSessionId),
+    index("call_invites_invitee_status_idx").on(table.inviteeId, table.status),
   ],
 );
 
@@ -691,4 +732,34 @@ export const deviceTokens = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [uniqueIndex("device_tokens_user_token_unique").on(table.userId, table.token)],
+);
+
+export const clientReleases = pgTable(
+  "client_releases",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    platform: clientReleasePlatformEnum("platform").notNull(),
+    channel: clientReleaseChannelEnum("channel").notNull().default("stable"),
+    version: text("version").notNull(),
+    versionCode: integer("version_code").notNull().default(1),
+    minSupportedVersion: text("min_supported_version"),
+    mandatory: boolean("mandatory").notNull().default(false),
+    releaseNotes: text("release_notes").notNull().default(""),
+    fileName: text("file_name").notNull(),
+    s3Key: text("s3_key").notNull(),
+    sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+    sha256: text("sha256").notNull(),
+    sha512Base64: text("sha512_base64").notNull(),
+    contentType: text("content_type").notNull().default("application/octet-stream"),
+    isActive: boolean("is_active").notNull().default(true),
+    publishedById: uuid("published_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("client_releases_platform_channel_version_unique").on(
+      table.platform,
+      table.channel,
+      table.version,
+    ),
+  ],
 );

@@ -39,8 +39,12 @@ export function IncomingCallOverlay({
           </View>
           <Text style={styles.caller}>{call.callerName}</Text>
           <Text style={styles.kind}>
-            {call.withVideo ? "Входящий видеозвонок" : "Входящий аудиозвонок"} ·{" "}
-            {call.conversationTitle}
+            {call.callKind === "meeting"
+              ? "Приглашение в созвон"
+              : call.withVideo
+                ? "Входящий видеозвонок"
+                : "Входящий аудиозвонок"}{" "}
+            · {call.conversationTitle}
           </Text>
         </View>
 

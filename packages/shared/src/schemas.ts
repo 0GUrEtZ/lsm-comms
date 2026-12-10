@@ -561,7 +561,7 @@ export interface ServerToClientEvents {
   }) => void;
   "lobby:admitted": (payload: JoinMeetingResponse) => void;
   "lobby:rejected": (payload: { requestId: string; reason: string }) => void;
-  // Задел для Phase 2 (прямые звонки с дозвоном)
+  // Задел для Phase 2 (прямые звонки с дозвоном и звонок из созвона)
   "call:incoming": (payload: {
     callId: string;
     conversationId: string;
@@ -569,6 +569,8 @@ export interface ServerToClientEvents {
     callerName: string;
     callerId: string;
     withVideo: boolean;
+    callKind?: "direct_call" | "meeting";
+    inviteId?: string | null;
   }) => void;
   "call:accepted": (payload: {
     callId: string;
@@ -577,6 +579,10 @@ export interface ServerToClientEvents {
   }) => void;
   "call:answered_elsewhere": (payload: { callId: string }) => void;
   "call:ended": (payload: { callId: string; reason: string }) => void;
+  "call:invite_updated": (payload: {
+    callSessionId: string;
+    invite: CallInviteDTO;
+  }) => void;
   "conversation:updated": (payload: { conversationId: string }) => void;
   "conversation:message_notify": (payload: {
     conversationId: string;
@@ -597,6 +603,8 @@ export interface ServerToClientEvents {
 export interface ClientToServerEvents {
   "conversation:join": (conversationId: string) => void;
   "conversation:leave": (conversationId: string) => void;
+  "call:join": (callSessionId: string) => void;
+  "call:leave": (callSessionId: string) => void;
   "meeting:join_host": (meetingId: string) => void;
   "meeting:leave_host": (meetingId: string) => void;
   "lobby:watch": (payload: { requestId: string; waitingToken: string }) => void;
@@ -668,6 +676,22 @@ export interface MediaLibraryItemDTO {
   isBuiltIn: boolean;
 }
 
+export type CallInviteStatus = "ringing" | "accepted" | "declined" | "missed" | "cancelled";
+
+export interface CallInviteDTO {
+  id: string;
+  callSessionId: string;
+  inviterId: string;
+  inviterName: string;
+  inviteeId: string;
+  inviteeName: string;
+  inviteeEmail: string | null;
+  withVideo: boolean;
+  status: CallInviteStatus;
+  createdAt: string;
+  respondedAt: string | null;
+}
+
 export interface DirectCallDTO {
   callId: string;
   conversationId: string;
@@ -677,6 +701,8 @@ export interface DirectCallDTO {
   withVideo: boolean;
   status: "ringing" | "active" | "ended";
   createdAt: string;
+  callKind?: "direct_call" | "meeting";
+  inviteId?: string | null;
 }
 
 export const createDmSchema = z.object({
@@ -727,6 +753,12 @@ export const startDirectCallSchema = z.object({
   withVideo: z.boolean().default(true),
 });
 export type StartDirectCallInput = z.infer<typeof startDirectCallSchema>;
+
+export const inviteToCallSchema = z.object({
+  userIds: z.array(z.string().uuid()).min(1).max(20),
+  withVideo: z.boolean().default(true),
+});
+export type InviteToCallInput = z.infer<typeof inviteToCallSchema>;
 
 // --- Chat Folders (Unified Chats & Channels) ---
 
@@ -1389,4 +1421,66 @@ export interface DeviceTokenDTO {
   appVersion: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+// --- Self-Hosted Client Auto-Updates (Phase 3B) ---
+
+export const clientReleasePlatformSchema = z.enum([
+  "desktop_mac_arm64",
+  "desktop_mac_x64",
+  "desktop_win_x64",
+  "desktop_win_portable",
+  "android_arm64",
+  "android_universal",
+]);
+export type ClientReleasePlatform = z.infer<typeof clientReleasePlatformSchema>;
+
+export const clientReleaseChannelSchema = z.enum(["stable", "beta"]);
+export type ClientReleaseChannel = z.infer<typeof clientReleaseChannelSchema>;
+
+export const semverStringSchema = z
+  .string()
+  .trim()
+  .regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "Expected SemVer format (e.g. 0.2.0)");
+
+export const updateClientReleaseSchema = z.object({
+  isActive: z.boolean().optional(),
+  mandatory: z.boolean().optional(),
+  minSupportedVersion: semverStringSchema.nullable().optional(),
+  releaseNotes: z.string().max(10000).optional(),
+});
+export type UpdateClientReleaseInput = z.infer<typeof updateClientReleaseSchema>;
+
+export interface ClientReleaseDTO {
+  id: string;
+  platform: ClientReleasePlatform;
+  channel: ClientReleaseChannel;
+  version: string;
+  versionCode: number;
+  minSupportedVersion: string | null;
+  mandatory: boolean;
+  releaseNotes: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  sha512Base64: string;
+  contentType: string;
+  isActive: boolean;
+  downloadUrl: string;
+  publishedById: string | null;
+  publishedByName: string | null;
+  createdAt: string;
+}
+
+export interface UpdateCheckResponseDTO {
+  updateAvailable: boolean;
+  mandatory: boolean;
+  currentVersion: string;
+  currentBuild?: number;
+  latest: ClientReleaseDTO | null;
+}
+
+export interface LatestClientReleasesDTO {
+  channel: ClientReleaseChannel;
+  releases: ClientReleaseDTO[];
 }

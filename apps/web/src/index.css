@@ -32,6 +32,19 @@ body,
   object-fit: cover;
 }
 
+.lsm-video-contain {
+  object-fit: contain !important;
+  background-color: #111214;
+}
+
+.lsm-screen-stage:fullscreen,
+.lsm-screen-stage:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  background-color: #000;
+}
+
 /* Telegram Dark Night canvas with subtle inline geometric SVG pattern */
 .tg-chat-bg {
   background-color: #0e1621;

@@ -309,7 +309,23 @@ async function main() {
     const ivanRow = afterRsvp.json.meeting.participants.find((p) => p.userId === inv.user.id);
     assert(ivanRow?.rsvpStatus === "accepted", `Expected Ivan RSVP=accepted, got ${ivanRow?.rsvpStatus}`);
 
-    // Uninvited Sergey should NOT see it in scope=mine
+    // Uninvited Sergey should NOT see it in /api/v1/meetings, /api/v1/calendar/events (any scope),
+    // GET /api/v1/meetings/:id (403), or GET /api/v1/meetings/:id/ics (403)
+    const sergeyMeetings = await apiJson(`${API_BASE}/api/v1/meetings`, {
+      headers: { authorization: `Bearer ${other.token}` },
+    });
+    assert(
+      !sergeyMeetings.json.meetings.some((m) => m.id === created.id),
+      "Uninvited employee must not see meeting in /api/v1/meetings",
+    );
+    const sergeyAll = await apiJson(
+      `${API_BASE}/api/v1/calendar/events?from=${encodeURIComponent(rangeFrom)}&to=${encodeURIComponent(rangeTo)}&scope=all`,
+      { headers: { authorization: `Bearer ${other.token}` } },
+    );
+    assert(
+      !sergeyAll.json.events.some((e) => e.meetingId === created.id),
+      "Uninvited employee must not see meeting in /api/v1/calendar/events even with scope=all",
+    );
     const sergeyMine = await apiJson(
       `${API_BASE}/api/v1/calendar/events?from=${encodeURIComponent(rangeFrom)}&to=${encodeURIComponent(rangeTo)}&scope=mine`,
       { headers: { authorization: `Bearer ${other.token}` } },
@@ -318,11 +334,28 @@ async function main() {
       !sergeyMine.json.events.some((e) => e.meetingId === created.id),
       "Uninvited employee must not see meeting in scope=mine",
     );
+    const sergeyDetail = await apiJson(`${API_BASE}/api/v1/meetings/${created.id}`, {
+      headers: { authorization: `Bearer ${other.token}` },
+    });
+    assert(
+      sergeyDetail.status === 403,
+      `Uninvited employee GET /meetings/:id expected 403, got ${sergeyDetail.status}`,
+    );
+    const sergeyIcs = await fetch(`${API_BASE}/api/v1/meetings/${created.id}/ics`, {
+      headers: { authorization: `Bearer ${other.token}` },
+    });
+    assert(
+      sergeyIcs.status === 403,
+      `Uninvited employee GET /meetings/:id/ics expected 403, got ${sergeyIcs.status}`,
+    );
 
     results.checks.rsvpAndScopeFiltering = {
       pass: true,
       ivanRsvpStatus: ivanRow.rsvpStatus,
-      excludedFromUninvitedMineScope: true,
+      excludedFromUninvitedMeetingsList: true,
+      excludedFromUninvitedCalendarAllAndMine: true,
+      uninvitedMeetingDetail403: sergeyDetail.status === 403,
+      uninvitedMeetingIcs403: sergeyIcs.status === 403,
     };
 
     // -----------------------------------------------------------------------
@@ -405,19 +438,55 @@ async function main() {
       `Unauthorized employee must not receive ai_summary messages via conversation chat API (got ${otherMsgs.status})`,
     );
 
-    // Verify UI locked panels for Sergey
+    // Verify Calendar UI hides foreign meetings from uninvited Sergey (and no "All" scope button exists)
     await pageOther.getByTestId("nav-tab-calendar").click();
     await pageOther.waitForSelector('[data-testid="calendar-panel"]', { timeout: 8_000 });
-    const otherChip = pageOther.locator(`[data-testid="calendar-event-${created.id}"]`).first();
-    await otherChip.waitFor({ state: "visible", timeout: 8_000 });
-    await otherChip.click();
-    await pageOther.getByTestId("calendar-detail-open-transcripts-btn").click();
-    await pageOther.waitForSelector('[data-testid="transcripts-access-denied"]', {
-      timeout: 8_000,
+    await pageOther.waitForTimeout(500);
+    assert(
+      (await pageOther.locator('[data-testid="calendar-scope-all"]').count()) === 0,
+      'Calendar UI must not show "All" scope button',
+    );
+    assert(
+      (await pageOther.locator(`[data-testid="calendar-event-${created.id}"]`).count()) === 0,
+      "Uninvited Sergey must not see foreign meeting in Calendar UI",
+    );
+    const hiddenShot = path.join(OUT_DIR, "06-uninvited-calendar-isolated.png");
+    await pageOther.screenshot({ path: hiddenShot });
+    results.screenshots.push(hiddenShot);
+
+    // Verify that once an employee participates in a meeting (joins via invite link),
+    // the meeting becomes visible in their /api/v1/meetings and /api/v1/calendar/events,
+    // while recordingAccess=selected_users (Ivan only) still blocks Sergey from recordings.
+    const sergeyJoin = await apiJson(`${API_BASE}/api/v1/meetings/${created.id}/join`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${other.token}` },
     });
-    const lockedShot = path.join(OUT_DIR, "06-transcript-access-denied.png");
-    await pageOther.screenshot({ path: lockedShot });
-    results.screenshots.push(lockedShot);
+    assert(
+      sergeyJoin.status === 200,
+      `Expected 200 when Sergey joins meeting by ID/link, got ${sergeyJoin.status}`,
+    );
+    const sergeyMeetingsAfterJoin = await apiJson(`${API_BASE}/api/v1/meetings`, {
+      headers: { authorization: `Bearer ${other.token}` },
+    });
+    assert(
+      sergeyMeetingsAfterJoin.json.meetings.some((m) => m.id === created.id),
+      "Meeting must appear in /api/v1/meetings after Sergey participated in it",
+    );
+    const sergeyCalAfterJoin = await apiJson(
+      `${API_BASE}/api/v1/calendar/events?from=${encodeURIComponent(rangeFrom)}&to=${encodeURIComponent(rangeTo)}&scope=mine`,
+      { headers: { authorization: `Bearer ${other.token}` } },
+    );
+    assert(
+      sergeyCalAfterJoin.json.events.some((e) => e.meetingId === created.id),
+      "Meeting must appear in /api/v1/calendar/events after Sergey participated in it",
+    );
+    const sergeyRecAfterJoin = await apiJson(`${API_BASE}/api/v1/meetings/${created.id}/recordings`, {
+      headers: { authorization: `Bearer ${other.token}` },
+    });
+    assert(
+      sergeyRecAfterJoin.status === 403,
+      `Sergey still must get 403 on recordings (selected_users=Ivan only), got ${sergeyRecAfterJoin.status}`,
+    );
 
     // Non-organizer cannot edit or delete meeting (403)
     const invPatch = await apiJson(`${API_BASE}/api/v1/meetings/${created.id}`, {

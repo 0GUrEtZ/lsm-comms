@@ -1,13 +1,17 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   FlatList,
   Modal,
   PermissionsAndroid,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
+  useWindowDimensions,
 } from "react-native";
 import {
   AndroidAudioTypePresets,
@@ -17,14 +21,16 @@ import {
   isTrackReference,
   useLocalParticipant,
   useParticipants,
+  useRoomContext,
   useTracks,
 } from "@livekit/react-native";
-import { Track } from "livekit-client";
+import { RoomEvent, Track } from "livekit-client";
 import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
-import { resolveLivekitUrlForDevice } from "../api";
+import { mobileApi, resolveLivekitUrlForDevice } from "../api";
+import { attachMobileAppStateRecovery, setMobileKeepScreenOn } from "../callResilience";
 import { COLORS, getAvatarColor, getInitials } from "../theme";
-import type { ActiveCallState } from "../types";
+import type { ActiveCallState, CallInviteDTO, PublicUser } from "../types";
 import { ChatDetailScreen } from "./ChatDetailScreen";
 
 interface MeetingRoomScreenProps {
@@ -33,33 +39,166 @@ interface MeetingRoomScreenProps {
   currentUserId: string;
   callState: ActiveCallState;
   socket: Socket | null;
+  minimized: boolean;
+  onMinimize: () => void;
+  onExpand: () => void;
   onLeave: () => void;
 }
 
-function RoomGrid({
+function formatDuration(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+/** Isolated 1s timer so ticks never re-render the video grid or LiveKitRoom tree */
+function CallDurationText({ startedAt, style }: { startedAt: number; style?: object }) {
+  const [elapsedSec, setElapsedSec] = useState(() =>
+    Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+  );
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [startedAt]);
+
+  return <Text style={style}>{formatDuration(elapsedSec)}</Text>;
+}
+
+const INVITE_STATUS_LABELS: Record<CallInviteDTO["status"], string> = {
+  ringing: "Дозвон...",
+  accepted: "Принял",
+  declined: "Отклонил",
+  missed: "Нет ответа",
+  cancelled: "Отменено",
+};
+
+function RoomContent({
   title,
   directCallRinging,
+  startedAt,
+  initialAudio,
+  initialVideo,
+  minimized,
+  ringingInvites,
+  socket,
+  onSyncInvites,
+  onCancelInvite,
+  onOpenInvite,
   onOpenChat,
+  onMinimize,
+  onExpand,
   onLeave,
+  onParticipantsChange,
 }: {
   title: string;
   directCallRinging: boolean;
+  startedAt: number;
+  initialAudio: boolean;
+  initialVideo: boolean;
+  minimized: boolean;
+  ringingInvites: CallInviteDTO[];
+  socket: Socket | null;
+  onSyncInvites: () => void;
+  onCancelInvite: (inviteId: string) => void;
+  onOpenInvite: () => void;
   onOpenChat: () => void;
+  onMinimize: () => void;
+  onExpand: () => void;
   onLeave: () => void;
+  onParticipantsChange: (identities: string[]) => void;
 }) {
+  const room = useRoomContext();
   const participants = useParticipants();
   const tracks = useTracks([Track.Source.Camera, Track.Source.ScreenShare], {
     onlySubscribed: false,
   });
   const { localParticipant, isMicrophoneEnabled, isCameraEnabled } = useLocalParticipant();
   const [speakerEnabled, setSpeakerEnabled] = useState(true);
+  const [reconnecting, setReconnecting] = useState(false);
+  const { height: windowHeight, width: windowWidth } = useWindowDimensions();
+
+  const desiredMicRef = useRef(initialAudio);
+  const desiredCamRef = useRef(initialVideo);
+  const syncInFlightRef = useRef(false);
+
+  useEffect(() => {
+    onParticipantsChange(participants.map((p) => p.identity));
+  }, [participants, onParticipantsChange]);
+
+  const resyncLocalMedia = useCallback(async () => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      try {
+        await AudioSession.startAudioSession();
+      } catch {
+        // Ignore if already started
+      }
+      if (desiredMicRef.current) {
+        const micPub = localParticipant.getTrackPublication(Track.Source.Microphone);
+        const mst = micPub?.track?.mediaStreamTrack;
+        if (!micPub || micPub.isMuted || !mst || mst.readyState !== "live") {
+          await localParticipant.setMicrophoneEnabled(true).catch(() => {});
+        }
+      }
+      if (desiredCamRef.current) {
+        const camPub = localParticipant.getTrackPublication(Track.Source.Camera);
+        const mst = camPub?.track?.mediaStreamTrack;
+        if (!camPub || camPub.isMuted || !mst || mst.readyState !== "live") {
+          await localParticipant.setCameraEnabled(true).catch(() => {});
+        }
+      }
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  }, [localParticipant]);
+
+  useEffect(() => {
+    const handleReconnecting = () => setReconnecting(true);
+    const handleReconnected = () => {
+      setReconnecting(false);
+      onSyncInvites();
+      setTimeout(() => {
+        void resyncLocalMedia();
+      }, 300);
+    };
+    const handleConnected = () => setReconnecting(false);
+
+    room.on(RoomEvent.Reconnecting, handleReconnecting);
+    room.on(RoomEvent.Reconnected, handleReconnected);
+    room.on(RoomEvent.Connected, handleConnected);
+    return () => {
+      room.off(RoomEvent.Reconnecting, handleReconnecting);
+      room.off(RoomEvent.Reconnected, handleReconnected);
+      room.off(RoomEvent.Connected, handleConnected);
+    };
+  }, [room, resyncLocalMedia, onSyncInvites]);
+
+  useEffect(() => {
+    return attachMobileAppStateRecovery(socket, () => {
+      onSyncInvites();
+      setTimeout(() => {
+        void resyncLocalMedia();
+      }, 350);
+    });
+  }, [socket, resyncLocalMedia, onSyncInvites]);
 
   const toggleMic = async () => {
-    await localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled);
+    const next = !isMicrophoneEnabled;
+    desiredMicRef.current = next;
+    await localParticipant.setMicrophoneEnabled(next);
   };
 
   const toggleCam = async () => {
-    await localParticipant.setCameraEnabled(!isCameraEnabled);
+    const next = !isCameraEnabled;
+    desiredCamRef.current = next;
+    await localParticipant.setCameraEnabled(next);
   };
 
   const flipCamera = () => {
@@ -88,45 +227,236 @@ function RoomGrid({
     }
   };
 
+  // Pick a featured video track for minimized PiP preview (ScreenShare > active speaker > remote camera > local camera)
+  const featuredTrack = useMemo(() => {
+    const screen = tracks.find(
+      (t) => isTrackReference(t) && t.source === Track.Source.ScreenShare && !t.publication.isMuted,
+    );
+    if (screen && isTrackReference(screen)) return screen;
+
+    const speakingRemote = tracks.find(
+      (t) =>
+        isTrackReference(t) &&
+        t.source === Track.Source.Camera &&
+        !t.publication.isMuted &&
+        !t.participant.isLocal &&
+        t.participant.isSpeaking,
+    );
+    if (speakingRemote && isTrackReference(speakingRemote)) return speakingRemote;
+
+    const anyRemote = tracks.find(
+      (t) =>
+        isTrackReference(t) &&
+        t.source === Track.Source.Camera &&
+        !t.publication.isMuted &&
+        !t.participant.isLocal,
+    );
+    if (anyRemote && isTrackReference(anyRemote)) return anyRemote;
+
+    const localCam = tracks.find(
+      (t) => isTrackReference(t) && t.source === Track.Source.Camera && !t.publication.isMuted,
+    );
+    return localCam && isTrackReference(localCam) ? localCam : null;
+  }, [tracks]);
+
+  if (minimized) {
+    const speakingParticipant =
+      participants.find((p) => p.isSpeaking && !p.isLocal) ??
+      participants.find((p) => !p.isLocal) ??
+      participants[0];
+
+    return (
+      <View testID="minimized-call-overlay" style={styles.minimizedBar}>
+        <Pressable
+          testID="minimized-call-expand-btn"
+          style={styles.minimizedMain}
+          onPress={onExpand}
+        >
+          <View style={styles.minimizedThumb}>
+            {featuredTrack ? (
+              <VideoTrack
+                trackRef={featuredTrack}
+                style={styles.minimizedThumbVideo}
+                objectFit={featuredTrack.source === Track.Source.ScreenShare ? "contain" : "cover"}
+              />
+            ) : (
+              <View
+                style={[
+                  styles.minimizedThumbAvatar,
+                  {
+                    backgroundColor: getAvatarColor(
+                      speakingParticipant?.name || speakingParticipant?.identity || title,
+                    ),
+                  },
+                ]}
+              >
+                <Ionicons name="videocam" size={18} color="#fff" />
+              </View>
+            )}
+          </View>
+
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={styles.minimizedTitle} numberOfLines={1}>
+              {title}
+            </Text>
+            <View style={styles.minimizedMetaRow}>
+              <View
+                style={[
+                  styles.minimizedDot,
+                  { backgroundColor: reconnecting ? COLORS.warning : COLORS.success },
+                ]}
+              />
+              <CallDurationText startedAt={startedAt} style={styles.minimizedMeta} />
+              <Text style={styles.minimizedMeta}>• {participants.length} уч.</Text>
+            </View>
+          </View>
+        </Pressable>
+
+        <Pressable
+          testID="minimized-call-mic-btn"
+          style={[styles.miniBtn, !isMicrophoneEnabled && styles.ctrlBtnMuted]}
+          onPress={() => void toggleMic()}
+        >
+          <Ionicons name={isMicrophoneEnabled ? "mic" : "mic-off"} size={18} color="#fff" />
+        </Pressable>
+
+        <Pressable
+          testID="minimized-call-restore-btn"
+          style={styles.miniBtn}
+          onPress={onExpand}
+        >
+          <Ionicons name="expand-outline" size={18} color="#fff" />
+        </Pressable>
+
+        <Pressable
+          testID="minimized-call-hangup-btn"
+          style={[styles.miniBtn, styles.hangupBtn]}
+          onPress={onLeave}
+        >
+          <Ionicons
+            name="call"
+            size={18}
+            color="#fff"
+            style={{ transform: [{ rotate: "135deg" }] }}
+          />
+        </Pressable>
+      </View>
+    );
+  }
+
+  // Adaptive tile height based on available viewport & participant count
+  const availableGridHeight = Math.max(320, windowHeight - 190);
+  const numColumns = participants.length <= 2 ? 1 : 2;
+  const rows = Math.max(1, Math.ceil(participants.length / numColumns));
+  const computedTileHeight =
+    participants.length === 1
+      ? Math.min(availableGridHeight - 24, 520)
+      : participants.length === 2
+        ? Math.max(210, Math.floor((availableGridHeight - 36) / 2))
+        : Math.max(160, Math.floor((availableGridHeight - 40) / Math.min(rows, 3)));
+  const isLandscape = windowWidth > windowHeight;
+
   return (
     <View style={styles.roomContainer}>
       <View style={styles.roomHeader}>
-        <View style={{ flex: 1 }}>
+        <Pressable
+          testID="call-minimize-btn"
+          style={styles.headerIconBtn}
+          onPress={onMinimize}
+        >
+          <Ionicons name="chevron-down" size={20} color="#fff" />
+        </Pressable>
+        <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={styles.roomTitle} numberOfLines={1}>
             {title}
           </Text>
-          <Text style={styles.roomSubtitle}>
-            {directCallRinging && participants.length < 2
-              ? "Вызов... (ожидание ответа)"
-              : `Участников: ${participants.length}`}
-          </Text>
+          <View style={styles.roomSubtitleRow}>
+            {reconnecting ? (
+              <Text style={[styles.roomSubtitle, { color: COLORS.warning }]}>
+                Переподключение...
+              </Text>
+            ) : directCallRinging && participants.length < 2 ? (
+              <Text style={styles.roomSubtitle}>Вызов... (ожидание ответа)</Text>
+            ) : (
+              <>
+                <CallDurationText startedAt={startedAt} style={styles.roomSubtitle} />
+                <Text style={styles.roomSubtitle}>• Участников: {participants.length}</Text>
+              </>
+            )}
+          </View>
         </View>
+        <Pressable testID="call-invite-open-btn" style={styles.headerChatBtn} onPress={onOpenInvite}>
+          <Ionicons name="person-add-outline" size={18} color="#fff" />
+          {ringingInvites.length > 0 && (
+            <View style={styles.ringingCountBadge}>
+              <Text style={styles.ringingCountText}>{ringingInvites.length}</Text>
+            </View>
+          )}
+        </Pressable>
         <Pressable style={styles.headerChatBtn} onPress={onOpenChat}>
           <Ionicons name="chatbubble-ellipses-outline" size={18} color="#fff" />
           <Text style={styles.headerChatText}>Чат</Text>
         </Pressable>
       </View>
 
+      {ringingInvites.length > 0 && (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.ringingStrip}
+          contentContainerStyle={styles.ringingStripContent}
+        >
+          {ringingInvites.map((inv) => (
+            <View key={inv.id} style={styles.ringingChip}>
+              <Ionicons name="call-outline" size={13} color="#6ee7b7" />
+              <Text style={styles.ringingChipText} numberOfLines={1}>
+                Дозвон: {inv.inviteeName}
+              </Text>
+              <Pressable
+                hitSlop={6}
+                onPress={() => onCancelInvite(inv.id)}
+                style={styles.ringingChipCancel}
+              >
+                <Ionicons name="close" size={13} color="#fecdd3" />
+              </Pressable>
+            </View>
+          ))}
+        </ScrollView>
+      )}
+
       <FlatList
         data={participants}
         keyExtractor={(p) => p.identity}
-        numColumns={participants.length <= 2 ? 1 : 2}
-        key={participants.length <= 2 ? "cols-1" : "cols-2"}
+        numColumns={numColumns}
+        key={`cols-${numColumns}`}
         contentContainerStyle={styles.gridContent}
         renderItem={({ item: participant }) => {
-          const videoTrackRef = tracks.find(
+          const screenTrackRef = tracks.find(
             (t) =>
               isTrackReference(t) &&
               t.participant.identity === participant.identity &&
-              t.source === Track.Source.ScreenShare,
-          ) ??
-            tracks.find(
-              (t) =>
-                isTrackReference(t) &&
-                t.participant.identity === participant.identity &&
-                t.source === Track.Source.Camera &&
-                !t.publication.isMuted,
-            );
+              t.source === Track.Source.ScreenShare &&
+              !t.publication.isMuted,
+          );
+          const camTrackRef = tracks.find(
+            (t) =>
+              isTrackReference(t) &&
+              t.participant.identity === participant.identity &&
+              t.source === Track.Source.Camera &&
+              !t.publication.isMuted,
+          );
+          const videoTrackRef = screenTrackRef ?? camTrackRef;
+
+          const isScreenShare =
+            Boolean(videoTrackRef) &&
+            isTrackReference(videoTrackRef) &&
+            videoTrackRef.source === Track.Source.ScreenShare;
+          const dims =
+            videoTrackRef && isTrackReference(videoTrackRef)
+              ? videoTrackRef.publication.dimensions
+              : undefined;
+          const isPortraitTrack = Boolean(dims && dims.height > dims.width);
+          const useContainFit = isScreenShare || (isPortraitTrack && isLandscape);
 
           const displayName = participant.name || participant.identity;
           let isAiAgent = false;
@@ -141,7 +471,7 @@ function RoomGrid({
             <View
               style={[
                 styles.tile,
-                participants.length <= 2 ? styles.tileTall : styles.tileCompact,
+                { height: computedTileHeight },
                 participant.isSpeaking && styles.tileSpeaking,
               ]}
             >
@@ -149,7 +479,7 @@ function RoomGrid({
                 <VideoTrack
                   trackRef={videoTrackRef}
                   style={styles.videoView}
-                  objectFit="cover"
+                  objectFit={useContainFit ? "contain" : "cover"}
                 />
               ) : (
                 <View style={styles.tilePlaceholder}>
@@ -168,6 +498,7 @@ function RoomGrid({
                 <Text style={styles.tileName} numberOfLines={1}>
                   {displayName}
                   {participant.isLocal ? " (Вы)" : ""}
+                  {isScreenShare ? " • Экран" : ""}
                 </Text>
                 {isAiAgent && (
                   <View style={styles.aiPill}>
@@ -230,7 +561,12 @@ function RoomGrid({
           style={[styles.ctrlBtn, styles.hangupBtn]}
           onPress={onLeave}
         >
-          <Ionicons name="call" size={22} color="#fff" style={{ transform: [{ rotate: "135deg" }] }} />
+          <Ionicons
+            name="call"
+            size={22}
+            color="#fff"
+            style={{ transform: [{ rotate: "135deg" }] }}
+          />
         </Pressable>
       </View>
     </View>
@@ -243,10 +579,153 @@ export function MeetingRoomScreen({
   currentUserId,
   callState,
   socket,
+  minimized,
+  onMinimize,
+  onExpand,
   onLeave,
 }: MeetingRoomScreenProps) {
   const [permissionsReady, setPermissionsReady] = useState(Platform.OS !== "android");
   const [chatOpen, setChatOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteQuery, setInviteQuery] = useState("");
+  const [inviteUsers, setInviteUsers] = useState<PublicUser[]>([]);
+  const [inviteLoading, setInviteLoading] = useState(false);
+  const [callInvites, setCallInvites] = useState<CallInviteDTO[]>([]);
+  const [participantIdentities, setParticipantIdentities] = useState<string[]>([]);
+  const startedAtRef = useRef(Date.now());
+
+  const callSessionId = callState.session.meeting.id;
+
+  const refreshInvites = useCallback(() => {
+    void mobileApi
+      .listCallInvites(serverUrl, token, callSessionId)
+      .then((res) => setCallInvites(res.invites))
+      .catch(() => {});
+  }, [serverUrl, token, callSessionId]);
+
+  // Keep screen awake during active call/meeting
+  useEffect(() => {
+    setMobileKeepScreenOn(true);
+    return () => {
+      setMobileKeepScreenOn(false);
+    };
+  }, []);
+
+  // Subscribe to live call:invite_updated events via socket
+  useEffect(() => {
+    refreshInvites();
+    if (!socket) return;
+
+    const joinCallRoom = () => {
+      socket.emit("call:join", callSessionId);
+      refreshInvites();
+    };
+
+    const handleInviteUpdated = (payload: { callSessionId: string; invite: CallInviteDTO }) => {
+      if (payload.callSessionId !== callSessionId) return;
+      const updated = payload.invite;
+      setCallInvites((prev) => {
+        const exists = prev.some((i) => i.id === updated.id);
+        return exists ? prev.map((i) => (i.id === updated.id ? updated : i)) : [updated, ...prev];
+      });
+    };
+
+    if (socket.connected) {
+      socket.emit("call:join", callSessionId);
+    }
+    socket.on("connect", joinCallRoom);
+    socket.on("call:invite_updated", handleInviteUpdated);
+
+    return () => {
+      socket.off("connect", joinCallRoom);
+      socket.off("call:invite_updated", handleInviteUpdated);
+      socket.emit("call:leave", callSessionId);
+    };
+  }, [socket, callSessionId, refreshInvites]);
+
+  useEffect(() => {
+    if (!inviteOpen) return;
+    let active = true;
+    setInviteLoading(true);
+    refreshInvites();
+    mobileApi
+      .listUsers(serverUrl, token, inviteQuery.trim() || undefined)
+      .then((res) => {
+        if (active) {
+          setInviteUsers(res.users.filter((u) => u.id !== currentUserId && u.role !== "guest"));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setInviteLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [inviteOpen, inviteQuery, serverUrl, token, currentUserId, refreshInvites]);
+
+  const ringingInvites = useMemo(
+    () => callInvites.filter((i) => i.status === "ringing"),
+    [callInvites],
+  );
+
+  const latestInviteByUser = useMemo(() => {
+    const map = new Map<string, CallInviteDTO>();
+    for (const inv of callInvites) {
+      const existing = map.get(inv.inviteeId);
+      if (!existing || inv.createdAt > existing.createdAt) {
+        map.set(inv.inviteeId, inv);
+      }
+    }
+    return map;
+  }, [callInvites]);
+
+  const activeParticipantSet = useMemo(
+    () => new Set(participantIdentities),
+    [participantIdentities],
+  );
+
+  const handleCallColleague = async (targetUserId: string) => {
+    try {
+      const res = await mobileApi.inviteToCall(
+        serverUrl,
+        token,
+        callSessionId,
+        [targetUserId],
+        true,
+      );
+      if (res.invites.length > 0) {
+        setCallInvites((prev) => {
+          const byId = new Map(prev.map((i) => [i.id, i]));
+          for (const inv of res.invites) {
+            byId.set(inv.id, inv);
+          }
+          return Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        });
+      }
+    } catch {
+      // Ignore transient invite error
+    }
+  };
+
+  const handleCancelInvite = useCallback(
+    async (inviteId: string) => {
+      try {
+        const res = await mobileApi.cancelCallInvite(serverUrl, token, callSessionId, inviteId);
+        if (res.invite) {
+          const cancelled = res.invite;
+          setCallInvites((prev) => prev.map((i) => (i.id === cancelled.id ? cancelled : i)));
+        } else {
+          setCallInvites((prev) =>
+            prev.map((i) => (i.id === inviteId ? { ...i, status: "cancelled" } : i)),
+          );
+        }
+      } catch {
+        // Ignore
+      }
+    },
+    [serverUrl, token, callSessionId],
+  );
 
   useEffect(() => {
     let active = true;
@@ -288,8 +767,9 @@ export function MeetingRoomScreen({
   const lkUrl = resolveLivekitUrlForDevice(serverUrl, callState.session.livekit.url);
 
   if (!permissionsReady) {
+    if (minimized) return null;
     return (
-      <View style={styles.loadingBox}>
+      <View style={[styles.fullscreenWrap, styles.loadingBox]}>
         <Text style={styles.loadingText}>Подготовка камеры и микрофона...</Text>
       </View>
     );
@@ -315,7 +795,10 @@ export function MeetingRoomScreen({
   };
 
   return (
-    <View style={styles.roomContainer}>
+    <View
+      pointerEvents="box-none"
+      style={minimized ? styles.minimizedAnchor : styles.fullscreenWrap}
+    >
       <LiveKitRoom
         serverUrl={lkUrl}
         token={callState.session.livekit.token}
@@ -327,15 +810,119 @@ export function MeetingRoomScreen({
           // Leave handled explicitly by button or call:ended socket event
         }}
       >
-        <RoomGrid
+        <RoomContent
           title={callState.session.meeting.title}
           directCallRinging={callState.directCallRinging}
+          startedAt={startedAtRef.current}
+          initialAudio={callState.initialAudio}
+          initialVideo={callState.initialVideo}
+          minimized={minimized}
+          ringingInvites={ringingInvites}
+          socket={socket}
+          onSyncInvites={refreshInvites}
+          onCancelInvite={(id) => void handleCancelInvite(id)}
+          onOpenInvite={() => setInviteOpen(true)}
           onOpenChat={() => setChatOpen(true)}
+          onMinimize={onMinimize}
+          onExpand={onExpand}
           onLeave={onLeave}
+          onParticipantsChange={setParticipantIdentities}
         />
       </LiveKitRoom>
 
-      <Modal visible={chatOpen} animationType="slide">
+      <Modal visible={!minimized && inviteOpen} animationType="slide">
+        <View style={styles.inviteModal}>
+          <View style={styles.roomHeader}>
+            <Text style={[styles.roomTitle, { flex: 1 }]}>Позвонить коллеге в созвон</Text>
+            <Pressable style={styles.headerChatBtn} onPress={() => setInviteOpen(false)}>
+              <Ionicons name="close" size={18} color="#fff" />
+              <Text style={styles.headerChatText}>Закрыть</Text>
+            </Pressable>
+          </View>
+          <View style={styles.inviteSearchWrap}>
+            <TextInput
+              value={inviteQuery}
+              onChangeText={setInviteQuery}
+              placeholder="Поиск коллеги..."
+              placeholderTextColor={COLORS.textMuted}
+              style={styles.inviteSearchInput}
+            />
+          </View>
+          {inviteLoading ? (
+            <View style={styles.loadingBox}>
+              <ActivityIndicator color={COLORS.primary} />
+            </View>
+          ) : (
+            <FlatList
+              data={inviteUsers}
+              keyExtractor={(u) => u.id}
+              contentContainerStyle={{ padding: 14, gap: 8 }}
+              renderItem={({ item }) => {
+                const isInCall = activeParticipantSet.has(`user:${item.id}`);
+                const latestInvite = latestInviteByUser.get(item.id);
+                const isRinging = latestInvite?.status === "ringing";
+
+                return (
+                  <View style={styles.inviteRow}>
+                    <View
+                      style={[
+                        styles.inviteAvatar,
+                        { backgroundColor: getAvatarColor(item.displayName) },
+                      ]}
+                    >
+                      <Text style={styles.inviteAvatarText}>{getInitials(item.displayName)}</Text>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.inviteName} numberOfLines={1}>
+                        {item.displayName}
+                      </Text>
+                      {item.email ? (
+                        <Text style={styles.inviteEmail} numberOfLines={1}>
+                          {item.email}
+                        </Text>
+                      ) : null}
+                      {!isInCall && latestInvite && latestInvite.status !== "cancelled" && (
+                        <Text
+                          style={[
+                            styles.inviteStatusText,
+                            latestInvite.status === "ringing" && { color: "#6ee7b7" },
+                            latestInvite.status === "declined" && { color: "#fda4af" },
+                            latestInvite.status === "missed" && { color: "#fcd34d" },
+                          ]}
+                        >
+                          {INVITE_STATUS_LABELS[latestInvite.status]}
+                        </Text>
+                      )}
+                    </View>
+                    {isInCall ? (
+                      <View style={[styles.inviteActionBtn, { backgroundColor: COLORS.surfaceAlt }]}>
+                        <Text style={styles.inviteActionText}>В созвоне</Text>
+                      </View>
+                    ) : isRinging && latestInvite ? (
+                      <Pressable
+                        style={[styles.inviteActionBtn, { backgroundColor: COLORS.danger }]}
+                        onPress={() => void handleCancelInvite(latestInvite.id)}
+                      >
+                        <Text style={styles.inviteActionText}>Отменить</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        style={[styles.inviteActionBtn, { backgroundColor: COLORS.success }]}
+                        onPress={() => void handleCallColleague(item.id)}
+                      >
+                        <Ionicons name="call" size={14} color="#fff" />
+                        <Text style={styles.inviteActionText}>Позвонить</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                );
+              }}
+            />
+          )}
+        </View>
+      </Modal>
+
+      <Modal visible={!minimized && chatOpen} animationType="slide">
         <View style={{ flex: 1, backgroundColor: COLORS.bg }}>
           <ChatDetailScreen
             serverUrl={serverUrl}
@@ -352,6 +939,89 @@ export function MeetingRoomScreen({
 }
 
 const styles = StyleSheet.create({
+  fullscreenWrap: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 40,
+    backgroundColor: "#080d14",
+  },
+  minimizedAnchor: {
+    position: "absolute",
+    left: 10,
+    right: 10,
+    bottom: 66,
+    zIndex: 45,
+  },
+  minimizedBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "rgba(17, 25, 39, 0.96)",
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: "rgba(56, 189, 248, 0.35)",
+    padding: 8,
+    shadowColor: "#000",
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 10,
+  },
+  minimizedMain: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    minWidth: 0,
+  },
+  minimizedThumb: {
+    width: 44,
+    height: 44,
+    borderRadius: 10,
+    overflow: "hidden",
+    backgroundColor: COLORS.surface,
+  },
+  minimizedThumbVideo: {
+    width: "100%",
+    height: "100%",
+  },
+  minimizedThumbAvatar: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  minimizedTitle: {
+    color: "#fff",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  minimizedMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginTop: 2,
+  },
+  minimizedDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  minimizedMeta: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  miniBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: COLORS.surfaceAlt,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   roomContainer: { flex: 1, backgroundColor: "#080d14" },
   loadingBox: {
     flex: 1,
@@ -363,25 +1033,81 @@ const styles = StyleSheet.create({
   roomHeader: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     backgroundColor: COLORS.surface,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.surfaceBorder,
-    gap: 10,
+    gap: 8,
+  },
+  headerIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: COLORS.surfaceAlt,
+    alignItems: "center",
+    justifyContent: "center",
   },
   roomTitle: { color: COLORS.text, fontSize: 15, fontWeight: "700" },
-  roomSubtitle: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
+  roomSubtitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 2,
+  },
+  roomSubtitle: { color: COLORS.textMuted, fontSize: 11 },
   headerChatBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
     backgroundColor: COLORS.surfaceAlt,
     borderRadius: 999,
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     paddingVertical: 6,
   },
   headerChatText: { color: "#fff", fontSize: 12, fontWeight: "600" },
+  ringingCountBadge: {
+    backgroundColor: COLORS.success,
+    borderRadius: 999,
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 4,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  ringingCountText: { color: "#052e16", fontSize: 10, fontWeight: "800" },
+  ringingStrip: {
+    maxHeight: 42,
+    backgroundColor: "rgba(16, 185, 129, 0.1)",
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(16, 185, 129, 0.25)",
+  },
+  ringingStripContent: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    gap: 8,
+    alignItems: "center",
+  },
+  ringingChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: "rgba(110, 231, 183, 0.35)",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  ringingChipText: { color: "#d1fae5", fontSize: 12, fontWeight: "600", maxWidth: 160 },
+  ringingChipCancel: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: "rgba(244, 63, 94, 0.35)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
   gridContent: { padding: 10, gap: 10 },
   tile: {
     flex: 1,
@@ -392,10 +1118,8 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: COLORS.surfaceBorder,
   },
-  tileTall: { height: 260 },
-  tileCompact: { height: 185 },
   tileSpeaking: { borderColor: COLORS.success },
-  videoView: { flex: 1, width: "100%", height: "100%" },
+  videoView: { flex: 1, width: "100%", height: "100%", backgroundColor: "#050910" },
   tilePlaceholder: { flex: 1, alignItems: "center", justifyContent: "center" },
   tileAvatar: {
     width: 64,
@@ -447,4 +1171,46 @@ const styles = StyleSheet.create({
   ctrlBtnActive: { backgroundColor: COLORS.primary },
   ctrlBtnMuted: { backgroundColor: "#475569" },
   hangupBtn: { backgroundColor: COLORS.danger },
+  inviteModal: { flex: 1, backgroundColor: COLORS.bg },
+  inviteSearchWrap: { padding: 14, paddingBottom: 6 },
+  inviteSearchInput: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.surfaceBorder,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    color: COLORS.text,
+    fontSize: 14,
+  },
+  inviteRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: COLORS.surface,
+    borderRadius: 12,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: COLORS.surfaceBorder,
+  },
+  inviteAvatar: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inviteAvatarText: { color: "#fff", fontSize: 14, fontWeight: "700" },
+  inviteName: { color: COLORS.text, fontSize: 14, fontWeight: "600" },
+  inviteEmail: { color: COLORS.textMuted, fontSize: 11, marginTop: 1 },
+  inviteStatusText: { color: COLORS.textMuted, fontSize: 11, fontWeight: "600", marginTop: 2 },
+  inviteActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+  inviteActionText: { color: "#fff", fontSize: 12, fontWeight: "700" },
 });

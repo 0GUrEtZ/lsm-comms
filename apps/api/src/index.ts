@@ -19,6 +19,7 @@ import { registerMediaLibraryRoutes } from "./routes/media-library.js";
 import { registerMeetingRoutes } from "./routes/meetings.js";
 import { registerMessengerRoutes } from "./routes/messenger.js";
 import { registerPushRoutes } from "./routes/push.js";
+import { registerUpdateRoutes } from "./routes/updates.js";
 import { startWebhookRetryDispatcher } from "./services/ai-connector.js";
 import { startScheduledMessagesDispatcher } from "./services/scheduler.js";
 import { startExchangeBackgroundSync } from "./services/exchange-sync.js";
@@ -109,6 +110,7 @@ async function main(): Promise<void> {
   await registerConnectorRoutes(app);
   await registerExchangeRoutes(app);
   await registerPushRoutes(app);
+  await registerUpdateRoutes(app);
 
   attachSocketServer(app.server);
   startScheduledMessagesDispatcher();

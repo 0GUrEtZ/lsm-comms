@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Обновление LSM.Comms</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0e1621;
+        color: #f1f5f9;
+        display: flex;
+        min-height: 100vh;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+      }
+      .card {
+        width: 100%;
+        max-width: 480px;
+        background: #17212b;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 16px;
+        padding: 22px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+      .logo {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #0ea5e9, #6366f1);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        font-size: 16px;
+        color: #fff;
+        flex-shrink: 0;
+      }
+      h1 {
+        font-size: 17px;
+        margin: 0;
+      }
+      .sub {
+        font-size: 12px;
+        color: #94a3b8;
+        margin-top: 2px;
+      }
+      .badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 12px;
+      }
+      .badge {
+        border-radius: 999px;
+        padding: 3px 10px;
+        font-size: 11px;
+        font-weight: 600;
+        background: rgba(56, 189, 248, 0.14);
+        color: #7dd3fc;
+      }
+      .badge.mandatory {
+        background: rgba(245, 158, 11, 0.18);
+        color: #fcd34d;
+      }
+      .badge.verified {
+        background: rgba(16, 185, 129, 0.16);
+        color: #6ee7b7;
+      }
+      .notes {
+        background: #101924;
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        border-radius: 10px;
+        padding: 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #cbd5e1;
+        max-height: 140px;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        margin-bottom: 14px;
+      }
+      .progressWrap {
+        display: none;
+        margin-bottom: 14px;
+      }
+      .progressRow {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #94a3b8;
+        margin-bottom: 6px;
+      }
+      .bar {
+        width: 100%;
+        height: 8px;
+        border-radius: 999px;
+        background: #242f3d;
+        overflow: hidden;
+      }
+      .barFill {
+        height: 100%;
+        width: 0%;
+        background: linear-gradient(90deg, #3390ec, #6366f1);
+        transition: width 150ms ease;
+      }
+      .alert {
+        display: none;
+        background: rgba(244, 63, 94, 0.14);
+        border: 1px solid rgba(244, 63, 94, 0.35);
+        color: #fecdd3;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 12px;
+        margin-bottom: 14px;
+      }
+      .alert.ok {
+        background: rgba(16, 185, 129, 0.14);
+        border-color: rgba(16, 185, 129, 0.35);
+        color: #a7f3d0;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        justify-content: flex-end;
+      }
+      button {
+        border-radius: 10px;
+        padding: 9px 15px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      button.primary {
+        background: #3390ec;
+        color: #fff;
+        border: none;
+      }
+      button.primary:hover:not(:disabled) {
+        background: #2b82da;
+      }
+      button.success {
+        background: #10b981;
+        color: #fff;
+        border: none;
+      }
+      button.success:hover:not(:disabled) {
+        background: #059669;
+      }
+      button.secondary {
+        background: #242f3d;
+        color: #e2e8f0;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+      }
+      button.secondary:hover:not(:disabled) {
+        background: #2e3b4c;
+      }
+      .meta {
+        margin-top: 12px;
+        padding-top: 10px;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+        font-size: 11px;
+        color: #64748b;
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="header">
+        <div class="logo">LC</div>
+        <div>
+          <h1 id="titleText">Обновление LSM.Comms</h1>
+          <div id="subtitleText" class="sub">Проверка доступной версии...</div>
+        </div>
+      </div>
+
+      <div id="badgesRow" class="badges"></div>
+      <div id="statusBox" class="alert"></div>
+      <div id="notesBox" class="notes" style="display: none"></div>
+
+      <div id="progressWrap" class="progressWrap">
+        <div class="progressRow">
+          <span id="progressLabel">Скачивание...</span>
+          <span id="progressValue">0%</span>
+        </div>
+        <div class="bar">
+          <div id="progressFill" class="barFill"></div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" id="laterBtn" class="secondary">Позже</button>
+        <button type="button" id="checkBtn" class="secondary">Проверить</button>
+        <button type="button" id="downloadBtn" class="primary" style="display: none">
+          Скачать обновление
+        </button>
+        <button type="button" id="installBtn" class="success" style="display: none">
+          Установить и перезапустить
+        </button>
+      </div>
+
+      <div class="meta">
+        <span id="serverLabel"></span>
+        <span id="shaLabel"></span>
+      </div>
+    </div>
+
+    <script>
+      const titleText = document.getElementById("titleText");
+      const subtitleText = document.getElementById("subtitleText");
+      const badgesRow = document.getElementById("badgesRow");
+      const statusBox = document.getElementById("statusBox");
+      const notesBox = document.getElementById("notesBox");
+      const progressWrap = document.getElementById("progressWrap");
+      const progressLabel = document.getElementById("progressLabel");
+      const progressValue = document.getElementById("progressValue");
+      const progressFill = document.getElementById("progressFill");
+      const laterBtn = document.getElementById("laterBtn");
+      const checkBtn = document.getElementById("checkBtn");
+      const downloadBtn = document.getElementById("downloadBtn");
+      const installBtn = document.getElementById("installBtn");
+      const serverLabel = document.getElementById("serverLabel");
+      const shaLabel = document.getElementById("shaLabel");
+
+      function formatMb(bytes) {
+        if (!bytes) return "0 МБ";
+        return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+      }
+
+      function render(state) {
+        serverLabel.textContent = state.serverUrl || "";
+        shaLabel.textContent = state.release ? `SHA-256: ${state.release.sha256.slice(0, 12)}…` : "";
+
+        badgesRow.innerHTML = "";
+        const verBadge = document.createElement("span");
+        verBadge.className = "badge";
+        verBadge.textContent = state.release
+          ? `v${state.currentVersion} → v${state.release.version} (${formatMb(state.release.sizeBytes)})`
+          : `Установлена v${state.currentVersion}`;
+        badgesRow.appendChild(verBadge);
+
+        if (state.mandatory) {
+          const m = document.createElement("span");
+          m.className = "badge mandatory";
+          m.textContent = "Обязательное обновление";
+          badgesRow.appendChild(m);
+        }
+
+        if (state.sha256Verified) {
+          const v = document.createElement("span");
+          v.className = "badge verified";
+          v.textContent = "SHA-256 подтверждён";
+          badgesRow.appendChild(v);
+        }
+
+        if (state.release && state.release.releaseNotes) {
+          notesBox.style.display = "block";
+          notesBox.textContent = state.release.releaseNotes;
+        } else {
+          notesBox.style.display = "none";
+        }
+
+        statusBox.style.display = "none";
+        progressWrap.style.display = "none";
+        downloadBtn.style.display = "none";
+        installBtn.style.display = "none";
+        checkBtn.style.display = "inline-block";
+        checkBtn.disabled = state.status === "checking" || state.status === "downloading";
+        laterBtn.style.display = state.mandatory ? "none" : "inline-block";
+        laterBtn.textContent = state.status === "up-to-date" ? "Закрыть" : "Позже";
+
+        switch (state.status) {
+          case "checking":
+            titleText.textContent = "Проверка обновлений...";
+            subtitleText.textContent = "Запрос последнего релиза с сервера";
+            break;
+          case "up-to-date":
+          case "idle":
+            titleText.textContent = "Установлена актуальная версия";
+            subtitleText.textContent = `LSM.Comms v${state.currentVersion}`;
+            statusBox.className = "alert ok";
+            statusBox.textContent = "Новых обновлений пока нет.";
+            statusBox.style.display = "block";
+            break;
+          case "available":
+            titleText.textContent = `Доступно обновление v${state.release?.version || ""}`;
+            subtitleText.textContent = "Готово к загрузке и проверке целостности";
+            downloadBtn.style.display = "inline-block";
+            downloadBtn.disabled = false;
+            checkBtn.style.display = "none";
+            break;
+          case "downloading":
+          case "verifying":
+            titleText.textContent =
+              state.status === "verifying" ? "Проверка SHA-256..." : "Скачивание обновления...";
+            subtitleText.textContent = state.release?.fileName || "";
+            progressWrap.style.display = "block";
+            progressLabel.textContent =
+              state.status === "verifying"
+                ? "Проверка криптографической контрольной суммы..."
+                : `${formatMb(state.downloadedBytes)} / ${formatMb(state.totalBytes)}`;
+            progressValue.textContent = `${state.percent}%`;
+            progressFill.style.width = `${state.percent}%`;
+            checkBtn.style.display = "none";
+            break;
+          case "downloaded":
+            titleText.textContent = "Обновление готово к установке";
+            subtitleText.textContent = "Файл скачан и проверен по SHA-256";
+            installBtn.style.display = "inline-block";
+            installBtn.disabled = false;
+            checkBtn.style.display = "none";
+            break;
+          case "installing":
+            titleText.textContent = "Запуск установки...";
+            subtitleText.textContent = "Приложение сейчас перезапустится";
+            installBtn.style.display = "inline-block";
+            installBtn.disabled = true;
+            checkBtn.style.display = "none";
+            break;
+          case "error":
+            titleText.textContent = "Ошибка обновления";
+            subtitleText.textContent = "Проверьте подключение или права доступа";
+            statusBox.className = "alert";
+            statusBox.textContent = state.errorMessage || "Неизвестная ошибка";
+            statusBox.style.display = "block";
+            if (state.release) {
+              downloadBtn.style.display = "inline-block";
+              downloadBtn.disabled = false;
+            }
+            break;
+        }
+      }
+
+      checkBtn.addEventListener("click", () => void window.lsmUpdater.checkNow());
+      downloadBtn.addEventListener("click", () => void window.lsmUpdater.download());
+      installBtn.addEventListener("click", () => void window.lsmUpdater.install());
+      laterBtn.addEventListener("click", () => void window.lsmUpdater.close());
+
+      window.lsmUpdater.onState(render);
+      void window.lsmUpdater.getState().then(render);
+    </script>
+  </body>
+</html>

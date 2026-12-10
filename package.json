@@ -20,10 +20,14 @@
     "build:desktop:mac": "npm --prefix apps/desktop run pack:mac",
     "build:desktop:win": "npm --prefix apps/desktop run pack:win",
     "build:mobile:android": "npm --prefix apps/mobile run build:android",
+    "release:bump": "node scripts/bump-version.mjs",
+    "release:publish": "node scripts/publish-release.mjs",
     "test:e2e:desktop": "node scripts/e2e-desktop-verify.mjs",
+    "test:e2e:updates": "node scripts/e2e-updates.mjs",
     "test:audit": "node scripts/api-security-audit.mjs",
     "test:e2e": "node scripts/e2e-verify.mjs",
     "test:e2e:messenger": "node scripts/e2e-messenger-calls.mjs",
+    "test:e2e:in-call-invite": "node scripts/e2e-in-call-invite.mjs",
     "test:e2e:ux": "node scripts/e2e-ux-contacts-clown.mjs",
     "test:e2e:calendar": "node scripts/e2e-calendar-meetings.mjs",
     "test:e2e:exchange": "node scripts/e2e-exchange-outlook.mjs",
@@ -32,6 +36,8 @@
     "test:e2e:chat": "node scripts/e2e-chat-ux-pins-attachments.mjs",
     "test:e2e:folders": "node scripts/e2e-chat-folders.mjs",
     "test:e2e:pwa": "node scripts/e2e-mobile-pwa-push.mjs",
+    "test:e2e:mobile-call": "node scripts/e2e-mobile-call-resilience.mjs",
+    "test:e2e:minimized-call": "node scripts/e2e-minimized-call-pip.mjs",
     "test:e2e:admin": "node scripts/e2e-admin-webhooks.mjs"
   },
   "devDependencies": {

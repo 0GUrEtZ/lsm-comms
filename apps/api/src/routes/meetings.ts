@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { and, asc, desc, eq, gt, inArray, lt, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   calendarAvailabilityQuerySchema,
@@ -52,6 +52,7 @@ import {
 } from "../db/schema.js";
 import { env } from "../env.js";
 import { getSocketServer } from "../realtime/socket.js";
+import { cancelAllRingingInvitesForCall } from "./calls.js";
 import {
   dispatchCallEndedWebhooks,
   dispatchRecordingReadyWebhooks,
@@ -332,7 +333,7 @@ async function issueGuestJoinSession(
   };
 }
 
-async function buildMeetingSummary(
+export async function buildMeetingSummary(
   row: typeof callSessions.$inferSelect,
   viewer?: UserTokenPayload | null,
 ): Promise<MeetingSummary> {
@@ -469,7 +470,8 @@ async function buildMeetingSummary(
   const isParticipant = Boolean(
     viewer &&
       ((row.createdById && row.createdById === viewer.sub) ||
-        participantUserIds.has(viewer.sub)),
+        participantUserIds.has(viewer.sub) ||
+        conversationMemberIds.has(viewer.sub)),
   );
 
   const canAccessRecordings = evaluateArtifactAccess({
@@ -589,6 +591,81 @@ function isMeetingHostOrAdmin(
   return auth.role === "admin" || (Boolean(meeting.createdById) && meeting.createdById === auth.sub);
 }
 
+export async function listVisibleMeetingsForUser(
+  userId: string,
+  limit = 200,
+): Promise<Array<typeof callSessions.$inferSelect>> {
+  const [participantRows, memberRows] = await Promise.all([
+    db
+      .select({ callSessionId: meetingParticipants.callSessionId })
+      .from(meetingParticipants)
+      .where(eq(meetingParticipants.userId, userId)),
+    db
+      .select({ conversationId: conversationMembers.conversationId })
+      .from(conversationMembers)
+      .innerJoin(conversations, eq(conversationMembers.conversationId, conversations.id))
+      .where(and(eq(conversationMembers.userId, userId), eq(conversations.type, "meeting"))),
+  ]);
+
+  const participantMeetingIds = participantRows.map((r) => r.callSessionId);
+  const memberConversationIds = memberRows.map((r) => r.conversationId);
+
+  const visibilityConditions = [eq(callSessions.createdById, userId)];
+  if (participantMeetingIds.length > 0) {
+    visibilityConditions.push(inArray(callSessions.id, participantMeetingIds));
+  }
+  if (memberConversationIds.length > 0) {
+    visibilityConditions.push(inArray(callSessions.conversationId, memberConversationIds));
+  }
+
+  return db
+    .select()
+    .from(callSessions)
+    .where(and(eq(callSessions.kind, "meeting"), or(...visibilityConditions)))
+    .orderBy(desc(callSessions.createdAt))
+    .limit(limit);
+}
+
+export async function canUserViewMeeting(
+  viewer: UserTokenPayload,
+  meeting: { id: string; conversationId: string; createdById: string | null },
+  options?: { allowAdminOverride?: boolean },
+): Promise<boolean> {
+  if (viewer.role === "guest") return false;
+  if (options?.allowAdminOverride && viewer.role === "admin") return true;
+  if (meeting.createdById && meeting.createdById === viewer.sub) return true;
+
+  const [participantRow, memberRow] = await Promise.all([
+    db
+      .select({ id: meetingParticipants.id })
+      .from(meetingParticipants)
+      .where(
+        and(
+          eq(meetingParticipants.callSessionId, meeting.id),
+          eq(meetingParticipants.userId, viewer.sub),
+        ),
+      )
+      .limit(1),
+    db
+      .select({ id: conversationMembers.id })
+      .from(conversationMembers)
+      .where(
+        and(
+          eq(conversationMembers.conversationId, meeting.conversationId),
+          eq(conversationMembers.userId, viewer.sub),
+        ),
+      )
+      .limit(1),
+  ]);
+
+  return Boolean(participantRow[0] || memberRow[0]);
+}
+
+function isMeetingOrganizedByUser(summary: MeetingSummary, userId: string): boolean {
+  if (summary.createdById === userId) return true;
+  return summary.participants.some((p) => p.userId === userId && p.role === "organizer");
+}
+
 export async function registerMeetingRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Querystring: { scope?: string; scheduledOnly?: string } }>(
     "/api/v1/meetings",
@@ -596,20 +673,12 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       const auth = await requireEmployee(request, reply);
       if (!auth) return;
 
-      const rows = await db
-        .select()
-        .from(callSessions)
-        .where(eq(callSessions.kind, "meeting"))
-        .orderBy(desc(callSessions.createdAt))
-        .limit(200);
-
+      const rows = await listVisibleMeetingsForUser(auth.sub, 200);
       let summaries = await Promise.all(rows.map((r) => buildMeetingSummary(r, auth)));
 
       const scope = request.query.scope;
-      if (scope === "mine") {
-        summaries = summaries.filter((m) => m.isOrganizer || m.isParticipant);
-      } else if (scope === "organized") {
-        summaries = summaries.filter((m) => m.isOrganizer);
+      if (scope === "organized") {
+        summaries = summaries.filter((m) => isMeetingOrganizedByUser(m, auth.sub));
       }
       if (request.query.scheduledOnly === "true") {
         summaries = summaries.filter((m) => m.scheduledAt !== null);
@@ -651,20 +720,12 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         ? new Date(parsedFrom.getTime() + maxSpanMs)
         : parsedTo;
 
-    const rows = await db
-      .select()
-      .from(callSessions)
-      .where(eq(callSessions.kind, "meeting"))
-      .orderBy(desc(callSessions.createdAt))
-      .limit(300);
-
+    const rows = await listVisibleMeetingsForUser(auth.sub, 300);
     let summaries = await Promise.all(rows.map((r) => buildMeetingSummary(r, auth)));
 
-    const scope = request.query.scope ?? "all";
-    if (scope === "mine") {
-      summaries = summaries.filter((m) => m.isOrganizer || m.isParticipant);
-    } else if (scope === "organized") {
-      summaries = summaries.filter((m) => m.isOrganizer);
+    const scope = request.query.scope ?? "mine";
+    if (scope === "organized") {
+      summaries = summaries.filter((m) => isMeetingOrganizedByUser(m, auth.sub));
     }
 
     const includeInstant = request.query.includeInstant !== "false";
@@ -808,6 +869,11 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
 
     if (!meeting) {
       return reply.code(404).send({ error: "Встреча не найдена" });
+    }
+
+    const canView = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
+    if (!canView) {
+      return reply.code(403).send({ error: "Нет доступа к этой встрече" });
     }
 
     const summary = await buildMeetingSummary(meeting, auth);
@@ -1802,14 +1868,26 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       return reply.code(409).send({ error: "Встреча уже завершена" });
     }
 
-    await db
-      .insert(conversationMembers)
-      .values({
-        conversationId: meeting.conversationId,
-        userId: auth.sub,
-        role: "member",
-      })
-      .onConflictDoNothing();
+    await Promise.all([
+      db
+        .insert(conversationMembers)
+        .values({
+          conversationId: meeting.conversationId,
+          userId: auth.sub,
+          role: "member",
+        })
+        .onConflictDoNothing(),
+      db
+        .insert(meetingParticipants)
+        .values({
+          callSessionId: meeting.id,
+          userId: auth.sub,
+          role: meeting.createdById === auth.sub ? "organizer" : "participant",
+          rsvpStatus: "accepted",
+        })
+        .onConflictDoNothing(),
+    ]);
+    emitMeetingEventToUsers([auth.sub], "meeting:updated", meeting.id);
 
     const identity = `user:${auth.sub}`;
     const lkToken = await createLivekitParticipantToken({
@@ -1839,6 +1917,48 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
 
     return reply.send(response);
   });
+
+  // Бесшовное переподключение уже допущенного внешнего гостя (обновление LiveKit-токена без повторного лобби)
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/rejoin-guest",
+    async (request, reply) => {
+      if (!isValidUuid(request.params.id)) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+
+      const rawToken = extractBearerToken(request.headers.authorization);
+      if (!rawToken) {
+        return reply.code(401).send({ error: "Требуется токен гостя" });
+      }
+
+      const auth = await verifyAuthToken(rawToken);
+      if (!auth || auth.kind !== "guest") {
+        return reply.code(401).send({ error: "Недействительный токен гостя" });
+      }
+      if (auth.meetingId !== request.params.id) {
+        return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+      }
+
+      const [meeting] = await db
+        .select()
+        .from(callSessions)
+        .where(and(eq(callSessions.id, request.params.id), eq(callSessions.kind, "meeting")))
+        .limit(1);
+
+      if (!meeting) {
+        return reply.code(404).send({ error: "Встреча не найдена" });
+      }
+      if (meeting.conversationId !== auth.conversationId) {
+        return reply.code(403).send({ error: "Нет доступа к этой встрече" });
+      }
+      if (meeting.status === "ended") {
+        return reply.code(409).send({ error: "Встреча уже завершена" });
+      }
+
+      const response = await issueGuestJoinSession(meeting, auth.displayName, auth.sub);
+      return reply.send(response);
+    },
+  );
 
   // Вход внешнего гостя по ссылке без регистрации
   app.post<{ Params: { slug: string } }>(
@@ -2822,6 +2942,8 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       .set({ status: "ended", endedAt })
       .where(eq(callSessions.id, meeting.id))
       .returning();
+
+    await cancelAllRingingInvitesForCall(meeting);
 
     // Закрываем активные агентские сессии
     const activeSessions = await db

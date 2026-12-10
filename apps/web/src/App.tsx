@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { io, type Socket } from "socket.io-client";
 import {
   AlertTriangle,
   ArrowDown,
@@ -106,6 +105,13 @@ import { MeetingModal, type MeetingModalSubmitPayload } from "./components/Meeti
 import { MeetingRoom } from "./components/MeetingRoom";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal";
 import { PreJoinScreen } from "./components/PreJoinScreen";
+import {
+  attachSocketLifecycleRecovery,
+  clearActiveCallRecovery,
+  createResilientSocket,
+  loadActiveCallRecovery,
+  saveActiveCallRecovery,
+} from "./lib/callResilience";
 import { getDesktopBridge } from "./lib/desktopBridge";
 import {
   registerAppServiceWorker,
@@ -351,6 +357,9 @@ export function App() {
     directCallId?: string;
     directCallRinging?: boolean;
   } | null>(null);
+  const [isCallMinimized, setIsCallMinimized] = useState(false);
+  const [desktopCallHeaderSlot, setDesktopCallHeaderSlot] = useState<HTMLDivElement | null>(null);
+  const [mobileCallHeaderSlot, setMobileCallHeaderSlot] = useState<HTMLDivElement | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Dashboard recordings & transcripts
@@ -364,7 +373,7 @@ export function App() {
   // Calendar & Meeting scheduling modal state
   const [calendarAnchorDate, setCalendarAnchorDate] = useState<Date>(() => new Date());
   const [calendarViewMode, setCalendarViewMode] = useState<CalendarViewMode>("month");
-  const [calendarScope, setCalendarScope] = useState<CalendarScope>("all");
+  const [calendarScope, setCalendarScope] = useState<CalendarScope>("mine");
   const [calendarIncludeInstant, setCalendarIncludeInstant] = useState(false);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEventDTO[]>([]);
   const [externalCalendarEvents, setExternalCalendarEvents] = useState<ExchangeExternalEventDTO[]>([]);
@@ -418,13 +427,109 @@ export function App() {
   const [reschedulingMeetingId, setReschedulingMeetingId] = useState<string | null>(null);
 
   const activeCallRef = useRef(activeCall);
+  const isCallMinimizedRef = useRef(isCallMinimized);
   const selectedConversationIdRef = useRef(selectedConversationId);
   const effectiveNavRef = useRef<NavSection>("chats");
   const soundEnabledRef = useRef(soundEnabled);
 
   useEffect(() => {
+    isCallMinimizedRef.current = isCallMinimized;
+  }, [isCallMinimized]);
+
+  useEffect(() => {
     activeCallRef.current = activeCall;
+    if (!activeCall) {
+      setIsCallMinimized(false);
+    }
+    if (activeCall) {
+      if (activeCall.directCallId) {
+        saveActiveCallRecovery({
+          kind: "direct_call",
+          callId: activeCall.directCallId,
+          meetingId: activeCall.session.meeting.id,
+          mediaConfig: activeCall.mediaConfig,
+        });
+      } else if (activeCall.session.participant.isExternal) {
+        saveActiveCallRecovery({
+          kind: "guest_meeting",
+          meetingId: activeCall.session.meeting.id,
+          guestChatToken: activeCall.session.chatToken,
+          mediaConfig: activeCall.mediaConfig,
+        });
+      } else {
+        saveActiveCallRecovery({
+          kind: "meeting",
+          meetingId: activeCall.session.meeting.id,
+          mediaConfig: activeCall.mediaConfig,
+        });
+      }
+    }
   }, [activeCall]);
+
+  // Авто-восстановление активного звонка/встречи после перезагрузки мобильной вкладки (iOS Safari / Android Chrome)
+  const callRecoveryAttemptedRef = useRef(false);
+  useEffect(() => {
+    if (callRecoveryAttemptedRef.current || activeCallRef.current) return;
+    const saved = loadActiveCallRecovery();
+    if (!saved) {
+      callRecoveryAttemptedRef.current = true;
+      return;
+    }
+
+    if (saved.kind === "guest_meeting") {
+      if (!saved.guestChatToken) {
+        clearActiveCallRecovery();
+        callRecoveryAttemptedRef.current = true;
+        return;
+      }
+      callRecoveryAttemptedRef.current = true;
+      void api
+        .rejoinMeetingAsGuest(saved.guestChatToken, saved.meetingId, { timeoutMs: 10_000 })
+        .then((session) => {
+          if (!activeCallRef.current) {
+            setActiveCall({ session, mediaConfig: saved.mediaConfig });
+          }
+        })
+        .catch(() => {
+          clearActiveCallRecovery();
+        });
+      return;
+    }
+
+    // Для авторизованного пользователя ждём загрузки user + token
+    if (!token || !user) return;
+    callRecoveryAttemptedRef.current = true;
+
+    if (saved.kind === "direct_call" && saved.callId) {
+      const callId = saved.callId;
+      void api
+        .rejoinDirectCall(token, callId, { timeoutMs: 10_000 })
+        .then((res) => {
+          if (!activeCallRef.current) {
+            setActiveCall({
+              session: res.session,
+              mediaConfig: saved.mediaConfig,
+              directCallId: callId,
+              directCallRinging: res.status === "ringing",
+            });
+          }
+        })
+        .catch(() => {
+          clearActiveCallRecovery();
+        });
+    } else if (saved.kind === "meeting") {
+      void api
+        .joinMeeting(token, saved.meetingId, { timeoutMs: 10_000 })
+        .then((session) => {
+          if (!activeCallRef.current) {
+            setActiveCall({ session, mediaConfig: saved.mediaConfig });
+          }
+        })
+        .catch(() => {
+          clearActiveCallRecovery();
+        });
+    }
+  }, [token, user]);
 
   useEffect(() => {
     selectedConversationIdRef.current = selectedConversationId;
@@ -916,7 +1021,14 @@ export function App() {
 
   // Mark active conversation as read when opened or when window regains focus
   useEffect(() => {
-    if (!token || !user || effectiveNav !== "chats" || !selectedConversationId || activeCall) return;
+    if (
+      !token ||
+      !user ||
+      effectiveNav !== "chats" ||
+      !selectedConversationId ||
+      (activeCall && !isCallMinimized)
+    )
+      return;
     const isMobileViewport =
       typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
     if (isMobileViewport && !mobileDetailOpen) return;
@@ -924,7 +1036,7 @@ export function App() {
     if (!conv || !conv.unreadCount) return;
 
     const markNow = () => {
-      if (document.hidden || activeCallRef.current) return;
+      if (document.hidden || (activeCallRef.current && !isCallMinimizedRef.current)) return;
       setConversations((prev) =>
         prev.map((c) => (c.id === selectedConversationId ? { ...c, unreadCount: 0 } : c)),
       );
@@ -937,7 +1049,16 @@ export function App() {
     };
     document.addEventListener("visibilitychange", onVisChange);
     return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [token, user, effectiveNav, selectedConversationId, conversations, activeCall, mobileDetailOpen]);
+  }, [
+    token,
+    user,
+    effectiveNav,
+    selectedConversationId,
+    conversations,
+    activeCall,
+    isCallMinimized,
+    mobileDetailOpen,
+  ]);
 
   // PWA Service Worker registration & install prompt
   useEffect(() => {
@@ -989,11 +1110,12 @@ export function App() {
           try {
             const res = await api.acceptCall(token, openCall);
             const mediaConfig = { ...loadSavedMediaConfig() };
+            const isDirectCall = res.callKind !== "meeting";
             setIncomingCall(null);
             setActiveCall({
               session: res.session,
               mediaConfig,
-              directCallId: openCall,
+              directCallId: isDirectCall ? openCall : undefined,
               directCallRinging: false,
             });
           } catch (err) {
@@ -1012,6 +1134,8 @@ export function App() {
               conversationTitle: matched.conversationTitle,
               callerName: matched.callerName,
               withVideo: matched.withVideo,
+              callKind: matched.callKind,
+              inviteId: matched.inviteId ?? null,
             });
           } else {
             const convId = params.get("conv");
@@ -1056,30 +1180,42 @@ export function App() {
     };
   }, [token, user]);
 
-  // Global user Socket.IO client + active ringing poll
+  // Global user Socket.IO client + active ringing poll + mobile reconnect recovery
   useEffect(() => {
     if (!token || !user) return;
     let active = true;
 
-    api
-      .listActiveCalls(token)
-      .then((res) => {
-        if (!active || activeCallRef.current) return;
-        const first = res.incomingCalls[0];
-        if (first) {
-          setIncomingCall({
-            callId: first.callId,
-            conversationId: first.conversationId,
-            conversationTitle: first.conversationTitle,
-            callerName: first.callerName,
-            withVideo: first.withVideo,
-          });
-        }
-      })
-      .catch(() => {});
+    const syncIncomingCalls = () => {
+      api
+        .listActiveCalls(token)
+        .then((res) => {
+          if (!active || activeCallRef.current) return;
+          const first = res.incomingCalls[0];
+          if (first) {
+            setIncomingCall({
+              callId: first.callId,
+              conversationId: first.conversationId,
+              conversationTitle: first.conversationTitle,
+              callerName: first.callerName,
+              withVideo: first.withVideo,
+              callKind: first.callKind,
+              inviteId: first.inviteId ?? null,
+            });
+          } else {
+            setIncomingCall(null);
+          }
+        })
+        .catch(() => {});
+    };
 
-    const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io("/", {
-      auth: { token },
+    syncIncomingCalls();
+
+    const socket = createResilientSocket({ token });
+
+    socket.on("connect", () => {
+      if (!active) return;
+      syncIncomingCalls();
+      void refreshConversations(token);
     });
 
     socket.on("conversation:updated", (payload) => {
@@ -1099,6 +1235,8 @@ export function App() {
         callId: payload.callId,
         callerName: payload.callerName,
         withVideo: payload.withVideo,
+        callKind: payload.callKind,
+        conversationTitle: payload.conversationTitle,
       });
       setIncomingCall({
         callId: payload.callId,
@@ -1106,6 +1244,8 @@ export function App() {
         conversationTitle: payload.conversationTitle,
         callerName: payload.callerName,
         withVideo: payload.withVideo,
+        callKind: payload.callKind,
+        inviteId: payload.inviteId ?? null,
       });
     });
 
@@ -1126,6 +1266,7 @@ export function App() {
       setIncomingCall((prev) => (prev?.callId === payload.callId ? null : prev));
       setActiveCall((prev) => {
         if (prev?.directCallId === payload.callId) {
+          clearActiveCallRecovery();
           if (payload.reason === "declined") {
             setWorkspaceError("Вызов отклонён собеседником");
           } else if (payload.reason === "missed") {
@@ -1151,7 +1292,7 @@ export function App() {
         effectiveNavRef.current === "chats" &&
         selectedConversationIdRef.current === payload.conversationId &&
         !document.hidden &&
-        !activeCallRef.current &&
+        (!activeCallRef.current || isCallMinimizedRef.current) &&
         (!isMobileViewport || mobileDetailOpenRef.current);
 
       if (isViewingThisConv) {
@@ -1252,8 +1393,15 @@ export function App() {
       }
     });
 
+    const detachLifecycle = attachSocketLifecycleRecovery(socket, () => {
+      if (!active) return;
+      syncIncomingCalls();
+      void refreshConversations(token);
+    });
+
     return () => {
       active = false;
+      detachLifecycle();
       socket.disconnect();
     };
   }, [
@@ -1341,11 +1489,9 @@ export function App() {
     if (!lobbyWaiting) return;
     let active = true;
 
-    const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io("/", {
-      auth: {
-        lobbyRequestId: lobbyWaiting.requestId,
-        waitingToken: lobbyWaiting.waitingToken,
-      },
+    const socket = createResilientSocket({
+      lobbyRequestId: lobbyWaiting.requestId,
+      waitingToken: lobbyWaiting.waitingToken,
     });
 
     socket.on("lobby:admitted", (session) => {
@@ -1386,8 +1532,13 @@ export function App() {
       void pollStatus();
     }, 2500);
 
+    const detachLifecycle = attachSocketLifecycleRecovery(socket, () => {
+      void pollStatus();
+    });
+
     return () => {
       active = false;
+      detachLifecycle();
       window.clearInterval(intervalId);
       socket.disconnect();
     };
@@ -2100,6 +2251,14 @@ export function App() {
   }
 
   function handleOpenPreJoin(meeting: MeetingSummary) {
+    if (activeCall) {
+      if (activeCall.session.meeting.id === meeting.id) {
+        setIsCallMinimized(false);
+        return;
+      }
+      setWorkspaceError("Сначала завершите текущий созвон, чтобы войти в другую встречу.");
+      return;
+    }
     setJoinError(null);
     setPreJoinMeeting({
       id: meeting.id,
@@ -2483,6 +2642,10 @@ export function App() {
   // Direct calls handlers
   async function handleStartDirectCall(conversationId: string) {
     if (!token || startingCall) return;
+    if (activeCall) {
+      setWorkspaceError("Сначала завершите текущий созвон, чтобы начать новый звонок.");
+      return;
+    }
     setStartingCall(true);
     setWorkspaceError(null);
     try {
@@ -2512,11 +2675,13 @@ export function App() {
         videoEnabled: incomingCall.withVideo,
       };
       const acceptedCallId = incomingCall.callId;
+      const isDirectCall =
+        res.callKind !== "meeting" && incomingCall.callKind !== "meeting";
       setIncomingCall(null);
       setActiveCall({
         session: res.session,
         mediaConfig,
-        directCallId: acceptedCallId,
+        directCallId: isDirectCall ? acceptedCallId : undefined,
         directCallRinging: false,
       });
     } catch (err) {
@@ -2606,6 +2771,7 @@ export function App() {
       void unsubscribeCurrentDeviceFromPush(currentToken).catch(() => {});
     }
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+    clearActiveCallRecovery();
     setToken(null);
     setUser(null);
     setActiveCall(null);
@@ -2658,8 +2824,8 @@ export function App() {
     setWorkspaceError(null);
   }
 
-  // 1. Активный звонок ВКС или прямой звонок (для сотрудника или гостя)
-  if (activeCall) {
+  const renderActiveMeetingRoom = (canMinimize: boolean) => {
+    if (!activeCall) return null;
     return (
       <MeetingRoom
         session={activeCall.session}
@@ -2668,7 +2834,40 @@ export function App() {
         initialMediaConfig={activeCall.mediaConfig}
         directCallId={activeCall.directCallId ?? null}
         directCallRinging={activeCall.directCallRinging ?? false}
+        canMinimize={canMinimize}
+        isMinimized={canMinimize ? isCallMinimized : false}
+        onMinimize={canMinimize ? () => setIsCallMinimized(true) : undefined}
+        onExpand={canMinimize ? () => setIsCallMinimized(false) : undefined}
+        desktopHeaderSlot={canMinimize ? desktopCallHeaderSlot : null}
+        mobileHeaderSlot={canMinimize ? mobileCallHeaderSlot : null}
+        onSessionRefreshed={(freshSession, directCallStatus) => {
+          setActiveCall((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  session: freshSession,
+                  ...(directCallStatus !== undefined
+                    ? { directCallRinging: directCallStatus === "ringing" }
+                    : {}),
+                }
+              : prev,
+          );
+        }}
+        onCallEndedRemotely={(reasonMessage) => {
+          clearActiveCallRecovery();
+          setIsCallMinimized(false);
+          if (reasonMessage) {
+            setWorkspaceError(reasonMessage);
+          }
+          setActiveCall(null);
+          setRecordingsRefreshNonce((n) => n + 1);
+          if (token) {
+            void refreshConversations(token);
+          }
+        }}
         onLeave={() => {
+          clearActiveCallRecovery();
+          setIsCallMinimized(false);
           setActiveCall(null);
           setRecordingsRefreshNonce((n) => n + 1);
           if (token) {
@@ -2688,6 +2887,11 @@ export function App() {
         }}
       />
     );
+  };
+
+  // 1. Активный звонок ВКС для анонимного гостя (без авторизованного workspace)
+  if (activeCall && (!user || !token)) {
+    return renderActiveMeetingRoom(false);
   }
 
   // 2. Комната ожидания (лобби) для гостя
@@ -2722,7 +2926,7 @@ export function App() {
   }
 
   // 3. Pre-Join экран для сотрудника (из дашборда)
-  if (preJoinMeeting && user && token) {
+  if (preJoinMeeting && user && token && !activeCall) {
     return (
       <PreJoinScreen
         isGuest={false}
@@ -2742,7 +2946,7 @@ export function App() {
   }
 
   // 4. Прямая ссылка /m/:slug для уже авторизованного сотрудника
-  if (guestSlug && user && token) {
+  if (guestSlug && user && token && !activeCall) {
     if (guestLoading) {
       return (
         <div className="flex min-h-screen items-center justify-center bg-zinc-950 p-4 text-zinc-300">
@@ -3269,15 +3473,21 @@ export function App() {
 
   return (
     <div className="flex h-[100dvh] flex-col bg-[#0e1621] text-slate-100">
-      <header className="flex items-center justify-between border-b border-white/[0.06] bg-[#17212b] px-3 sm:px-4 pt-[calc(env(safe-area-inset-top,0px)+0.75rem)] pb-3 shrink-0">
-        <div className="flex items-center gap-2.5">
+      <header className="flex items-center justify-between gap-2 border-b border-white/[0.06] bg-[#17212b] px-3 sm:px-4 pt-[calc(env(safe-area-inset-top,0px)+0.75rem)] pb-3 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-sm shadow-sky-500/25">
             <Video className="h-4 w-4" />
           </div>
           <span className="font-bold tracking-tight text-white">LSM.Comms</span>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3">
+        {/* Слот свёрнутого созвона в шапке (Desktop) */}
+        <div
+          ref={setDesktopCallHeaderSlot}
+          className="hidden md:flex min-w-0 flex-1 items-center justify-center px-2"
+        />
+
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {user.role === "admin" && (
             <button
               type="button"
@@ -3358,6 +3568,9 @@ export function App() {
         </div>
       </header>
 
+      {/* Слот свёрнутого созвона под шапкой (Mobile) */}
+      <div ref={setMobileCallHeaderSlot} className="shrink-0" />
+
       {workspaceError && (
         <div
           role="alert"
@@ -3383,7 +3596,7 @@ export function App() {
         <aside
           className={`${
             showMobileMain ? "hidden md:flex" : "flex"
-          } w-full md:w-[340px] lg:w-[368px] shrink-0 flex-col border-r border-white/[0.06] bg-[#17212b]`}
+          } w-full md:w-[340px] lg:w-[368px] shrink-0 min-h-0 flex-col border-r border-white/[0.06] bg-[#17212b]`}
         >
           {/* Глобальный быстрый поиск по сайдбару */}
           {effectiveNav !== "calendar" && effectiveNav !== "mail" && effectiveNav !== "admin" && (
@@ -4312,7 +4525,7 @@ export function App() {
         <main
           className={`${
             showMobileMain ? "flex" : "hidden md:flex"
-          } flex-1 min-w-0 flex-col bg-[#0e1621]`}
+          } flex-1 min-w-0 min-h-0 flex-col bg-[#0e1621]`}
         >
           {effectiveNav === "calendar" && !isExternalUser ? (
             <CalendarPanel
@@ -4379,7 +4592,7 @@ export function App() {
             />
           ) : effectiveNav === "mail" && !isExternalUser ? (
             <div className="flex flex-1 min-h-0 flex-col">
-              <div className="md:hidden flex items-center gap-2 border-b border-white/[0.06] bg-[#17212b] px-3 py-2">
+              <div className="md:hidden shrink-0 flex items-center gap-2 border-b border-white/[0.06] bg-[#17212b] px-3 py-2">
                 <button
                   type="button"
                   data-testid="mobile-mail-back-btn"
@@ -4390,7 +4603,7 @@ export function App() {
                   К списку писем
                 </button>
               </div>
-              <div className="flex-1 min-h-0">
+              <div className="flex flex-1 min-h-0 flex-col">
                 <MailPanel
               account={exchangeAccount}
               selectedMessage={selectedMailMessage}
@@ -5153,6 +5366,9 @@ export function App() {
           ))}
         </div>
       )}
+
+      {/* Активный созвон (развёрнутый поверх workspace или свёрнутый в шапку / плавающее окно / PiP) */}
+      {activeCall && renderActiveMeetingRoom(true)}
     </div>
   );
 }

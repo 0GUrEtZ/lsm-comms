@@ -21,6 +21,7 @@ import {
   saveConfig,
   type DesktopConfig,
 } from "./config";
+import { createDesktopUpdater, type UpdaterReleaseInfo, type UpdaterState } from "./updater";
 
 declare const __APP_VERSION__: string;
 
@@ -41,11 +42,13 @@ if (!process.env.LSM_TEST_USER_DATA_DIR) {
 let config: DesktopConfig;
 let mainWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
+let updaterWindow: BrowserWindow | null = null;
 let pickerWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let lastLoadError: string | null = null;
 let currentUnreadCount = 0;
+let updater: ReturnType<typeof createDesktopUpdater> | null = null;
 
 interface PendingScreenPick {
   sources: DesktopCapturerSource[];
@@ -144,6 +147,67 @@ function openServerSettingsWindow(): void {
   settingsWindow.on("closed", () => {
     settingsWindow = null;
   });
+}
+
+function openUpdaterWindow(): void {
+  if (updaterWindow && !updaterWindow.isDestroyed()) {
+    updaterWindow.show();
+    updaterWindow.focus();
+    return;
+  }
+
+  updaterWindow = new BrowserWindow({
+    width: 520,
+    height: 480,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+    modal: Boolean(mainWindow && !mainWindow.isDestroyed()),
+    backgroundColor: "#0e1621",
+    title: "Обновление LSM.Comms",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "updater-preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  const htmlPath = path.join(__dirname, "ui", "updater.html");
+  void updaterWindow.loadFile(htmlPath);
+  updaterWindow.on("close", (event) => {
+    if (!isQuitting && updater?.getState().mandatory) {
+      event.preventDefault();
+    }
+  });
+  updaterWindow.on("closed", () => {
+    updaterWindow = null;
+  });
+}
+
+function broadcastUpdaterState(state: UpdaterState): void {
+  if (updaterWindow && !updaterWindow.isDestroyed()) {
+    updaterWindow.webContents.send("desktop:updater-state", state);
+  }
+}
+
+function notifyUpdateAvailable(release: UpdaterReleaseInfo, mandatory: boolean): void {
+  if (!Notification.isSupported()) return;
+  const notif = new Notification({
+    title: mandatory
+      ? `Обязательное обновление LSM.Comms v${release.version}`
+      : `Доступно обновление LSM.Comms v${release.version}`,
+    body: release.releaseNotes
+      ? release.releaseNotes.slice(0, 140)
+      : "Нажмите, чтобы скачать и установить обновление.",
+  });
+  notif.on("click", () => {
+    focusMainWindow();
+    openUpdaterWindow();
+  });
+  notif.show();
 }
 
 function resolvePendingPick(result: { video?: DesktopCapturerSource; audio?: "loopback" }): void {
@@ -275,6 +339,14 @@ function setupTray(): void {
       },
     },
     {
+      label: "Проверить обновления…",
+      click: () => {
+        focusMainWindow();
+        openUpdaterWindow();
+        void updater?.checkForUpdates({ silent: false });
+      },
+    },
+    {
       label: "Перезагрузить страницу",
       click: () => {
         focusMainWindow();
@@ -311,6 +383,13 @@ function setupApplicationMenu(): void {
                 accelerator: "CmdOrCtrl+,",
                 click: () => openServerSettingsWindow(),
               },
+              {
+                label: "Проверить обновления…",
+                click: () => {
+                  openUpdaterWindow();
+                  void updater?.checkForUpdates({ silent: false });
+                },
+              },
               { type: "separator" as const },
               { role: "hide" as const, label: "Скрыть" },
               { role: "hideOthers" as const, label: "Скрыть остальные" },
@@ -335,6 +414,13 @@ function setupApplicationMenu(): void {
           label: "Настройки сервера…",
           accelerator: "CmdOrCtrl+,",
           click: () => openServerSettingsWindow(),
+        },
+        {
+          label: "Проверить обновления…",
+          click: () => {
+            openUpdaterWindow();
+            void updater?.checkForUpdates({ silent: false });
+          },
         },
         { type: "separator" },
         isMac
@@ -528,9 +614,17 @@ function registerIpcHandlers(): void {
 
   ipcMain.on("desktop:notify-incoming-call", (_event, payload: unknown) => {
     if (!payload || typeof payload !== "object") return;
-    const p = payload as { callerName?: unknown; withVideo?: unknown };
+    const p = payload as {
+      callerName?: unknown;
+      withVideo?: unknown;
+      callKind?: unknown;
+      conversationTitle?: unknown;
+    };
     const callerName = typeof p.callerName === "string" ? p.callerName : "Коллега";
     const withVideo = Boolean(p.withVideo);
+    const isMeeting = p.callKind === "meeting";
+    const conversationTitle =
+      typeof p.conversationTitle === "string" ? p.conversationTitle.trim() : "";
 
     focusMainWindow();
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -541,8 +635,12 @@ function registerIpcHandlers(): void {
     }
     if (Notification.isSupported()) {
       const notif = new Notification({
-        title: `Входящий ${withVideo ? "видеозвонок" : "аудиозвонок"}`,
-        body: `${callerName} приглашает вас в звонок LSM.Comms`,
+        title: isMeeting
+          ? "Приглашение в созвон"
+          : `Входящий ${withVideo ? "видеозвонок" : "аудиозвонок"}`,
+        body: isMeeting && conversationTitle
+          ? `${callerName} приглашает вас в созвон «${conversationTitle}»`
+          : `${callerName} приглашает вас в звонок LSM.Comms`,
         urgency: "critical",
       });
       notif.on("click", () => focusMainWindow());
@@ -577,6 +675,38 @@ function registerIpcHandlers(): void {
 
   ipcMain.on("desktop:open-server-settings", () => {
     openServerSettingsWindow();
+  });
+
+  ipcMain.on("desktop:open-updater", () => {
+    openUpdaterWindow();
+  });
+
+  ipcMain.handle("desktop:check-updates", async () => {
+    if (!updater) return null;
+    return updater.checkForUpdates({ silent: false });
+  });
+
+  ipcMain.handle("desktop:updater-get-state", () => {
+    return updater?.getState() ?? null;
+  });
+
+  ipcMain.handle("desktop:updater-download", async () => {
+    if (!updater) return null;
+    return updater.downloadUpdate();
+  });
+
+  ipcMain.handle("desktop:updater-install", async () => {
+    if (!updater) return { ok: false, error: "Updater is not ready" };
+    return updater.installDownloadedUpdate();
+  });
+
+  ipcMain.handle("desktop:updater-close", () => {
+    if (updater?.getState().mandatory) {
+      return;
+    }
+    if (updaterWindow && !updaterWindow.isDestroyed()) {
+      updaterWindow.close();
+    }
   });
 
   ipcMain.handle("desktop:get-connect-state", (event) => {
@@ -738,6 +868,19 @@ if (!hasSingleLock) {
 
   void app.whenReady().then(() => {
     config = loadConfig();
+    updater = createDesktopUpdater({
+      appVersion: APP_VERSION,
+      getServerUrl: () => config.serverUrl,
+      onStateChange: broadcastUpdaterState,
+      onOpenUpdaterWindow: () => {
+        focusMainWindow();
+        openUpdaterWindow();
+      },
+      onNotifyAvailable: notifyUpdateAvailable,
+      onBeforeQuitForInstall: () => {
+        isQuitting = true;
+      },
+    });
     setupApplicationMenu();
     setupPermissionsAndMedia();
     registerIpcHandlers();
@@ -745,5 +888,14 @@ if (!hasSingleLock) {
       setupTray();
     }
     createMainWindow();
+
+    if (process.env.LSM_DISABLE_AUTO_UPDATE_CHECK !== "1") {
+      setTimeout(() => {
+        void updater?.checkForUpdates({ silent: true });
+      }, 8000);
+      setInterval(() => {
+        void updater?.checkForUpdates({ silent: true });
+      }, 4 * 60 * 60 * 1000).unref();
+    }
   });
 }

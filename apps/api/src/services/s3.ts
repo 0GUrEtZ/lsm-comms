@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
@@ -31,6 +32,41 @@ export async function uploadObjectToS3(input: {
       ContentType: input.contentType,
     }),
   );
+}
+
+export async function uploadStreamToS3(input: {
+  key: string;
+  body: Readable;
+  contentLength: number;
+  contentType: string;
+}): Promise<void> {
+  await s3Client.send(
+    new PutObjectCommand({
+      Bucket: env.S3_BUCKET,
+      Key: input.key,
+      Body: input.body,
+      ContentLength: input.contentLength,
+      ContentType: input.contentType,
+    }),
+  );
+}
+
+export async function deleteObjectFromS3(key: string): Promise<void> {
+  try {
+    await s3Client.send(
+      new DeleteObjectCommand({
+        Bucket: env.S3_BUCKET,
+        Key: key,
+      }),
+    );
+  } catch (err) {
+    const status = getS3StatusCode(err);
+    const name = getS3ErrorName(err);
+    if (status === 404 || name === "NoSuchKey" || name === "NotFound") {
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function headObjectSizeFromS3(key: string): Promise<number | null> {
@@ -109,6 +145,8 @@ export async function streamS3ToFastifyReply(input: {
   fallbackContentType?: string;
   fileName: string;
   download?: boolean;
+  cacheControl?: string;
+  extraHeaders?: Record<string, string>;
 }) {
   const rangeHeader =
     typeof input.request.headers.range === "string" ? input.request.headers.range : undefined;
@@ -132,7 +170,12 @@ export async function streamS3ToFastifyReply(input: {
     );
     input.reply.header("X-Content-Type-Options", "nosniff");
     input.reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
-    input.reply.header("Cache-Control", "private, no-store");
+    input.reply.header("Cache-Control", input.cacheControl ?? "private, no-store");
+    if (input.extraHeaders) {
+      for (const [hdr, val] of Object.entries(input.extraHeaders)) {
+        input.reply.header(hdr, val);
+      }
+    }
 
     if (typeof obj.contentLength === "number") {
       input.reply.header("Content-Length", String(obj.contentLength));

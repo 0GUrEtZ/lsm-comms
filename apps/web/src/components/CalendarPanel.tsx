@@ -56,7 +56,7 @@ import {
 } from "./SchedulingAssistant";
 
 export type CalendarViewMode = "month" | "week" | "agenda" | "assistant";
-export type CalendarScope = "all" | "mine" | "organized";
+export type CalendarScope = "mine" | "organized";
 
 const WEEKDAY_HEADERS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
@@ -248,11 +248,10 @@ export function CalendarSidebar({
 
       {/* Scope filter */}
       <div className="border-b border-white/[0.06] px-3 py-2.5 space-y-2">
-        <div className="grid grid-cols-3 rounded-xl bg-[#0e1621] p-1 text-[11px] font-medium">
+        <div className="grid grid-cols-2 rounded-xl bg-[#0e1621] p-1 text-[11px] font-medium">
           {(
             [
-              { id: "all", label: "Все" },
-              { id: "mine", label: "Мои" },
+              { id: "mine", label: "Мои встречи" },
               { id: "organized", label: "Организатор" },
             ] as const
           ).map((item) => (

@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { Server } from "socket.io";
 import type { ClientToServerEvents, ServerToClientEvents } from "@lsm/shared";
 import { db } from "../db/index.js";
-import { callSessions, lobbyRequests, meetingParticipants } from "../db/schema.js";
+import { callInvites, callSessions, conversationMembers, lobbyRequests, meetingParticipants } from "../db/schema.js";
 import { env } from "../env.js";
 import { assertConversationAccess } from "../routes/messenger.js";
 import { verifyAuthToken, type AnyAuthToken } from "../services/auth.js";
@@ -131,6 +131,72 @@ export function attachSocketServer(httpServer: HttpServer): AppSocketServer {
       socket.on("meeting:leave_host", (meetingId) => {
         if (typeof meetingId !== "string") return;
         void socket.leave(`meeting-host:${meetingId}`);
+      });
+
+      socket.on("call:join", async (callSessionId) => {
+        if (typeof callSessionId !== "string" || !UUID_RE.test(callSessionId)) return;
+        try {
+          const [session] = await db
+            .select({
+              id: callSessions.id,
+              conversationId: callSessions.conversationId,
+              createdById: callSessions.createdById,
+            })
+            .from(callSessions)
+            .where(eq(callSessions.id, callSessionId))
+            .limit(1);
+          if (!session) return;
+
+          let allowed = auth.role === "admin" || session.createdById === auth.sub;
+          if (!allowed) {
+            const [member] = await db
+              .select({ id: conversationMembers.id })
+              .from(conversationMembers)
+              .where(
+                and(
+                  eq(conversationMembers.conversationId, session.conversationId),
+                  eq(conversationMembers.userId, auth.sub),
+                ),
+              )
+              .limit(1);
+            allowed = Boolean(member);
+          }
+          if (!allowed) {
+            const [participant] = await db
+              .select({ id: meetingParticipants.id })
+              .from(meetingParticipants)
+              .where(
+                and(
+                  eq(meetingParticipants.callSessionId, session.id),
+                  eq(meetingParticipants.userId, auth.sub),
+                ),
+              )
+              .limit(1);
+            allowed = Boolean(participant);
+          }
+          if (!allowed) {
+            const [invite] = await db
+              .select({ id: callInvites.id })
+              .from(callInvites)
+              .where(
+                and(
+                  eq(callInvites.callSessionId, session.id),
+                  eq(callInvites.inviteeId, auth.sub),
+                ),
+              )
+              .limit(1);
+            allowed = Boolean(invite);
+          }
+          if (!allowed) return;
+          void socket.join(`call:${callSessionId}`);
+        } catch {
+          // ignore invalid/transient db errors
+        }
+      });
+
+      socket.on("call:leave", (callSessionId) => {
+        if (typeof callSessionId !== "string") return;
+        void socket.leave(`call:${callSessionId}`);
       });
     } else if (auth.kind === "guest") {
       void socket.join(`conversation:${auth.conversationId}`);

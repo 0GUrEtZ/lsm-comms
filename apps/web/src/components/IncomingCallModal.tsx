@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Loader2, Phone, PhoneOff, Video } from "lucide-react";
+import { useScreenWakeLock } from "../lib/screenWakeLock";
 
 export interface IncomingCallPayload {
   callId: string;
@@ -7,6 +8,8 @@ export interface IncomingCallPayload {
   conversationTitle: string;
   callerName: string;
   withVideo: boolean;
+  callKind?: "direct_call" | "meeting";
+  inviteId?: string | null;
 }
 
 export interface IncomingCallModalProps {
@@ -84,6 +87,7 @@ export function IncomingCallModal({
   onDecline,
 }: IncomingCallModalProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  useScreenWakeLock(Boolean(call));
 
   useEffect(() => {
     if (!call) return;
@@ -114,13 +118,16 @@ export function IncomingCallModal({
       Notification.permission === "granted"
     ) {
       try {
-        notification = new Notification(
-          call.withVideo ? "Входящий видеозвонок" : "Входящий аудиозвонок",
-          {
-            body: `${call.callerName} — ${call.conversationTitle}`,
-            tag: `call-${call.callId}`,
-          },
-        );
+        const notifTitle =
+          call.callKind === "meeting"
+            ? "Приглашение в созвон"
+            : call.withVideo
+              ? "Входящий видеозвонок"
+              : "Входящий аудиозвонок";
+        notification = new Notification(notifTitle, {
+          body: `${call.callerName} — ${call.conversationTitle}`,
+          tag: `call-${call.callId}`,
+        });
         notification.onclick = () => {
           window.focus();
           notification?.close();
@@ -147,7 +154,12 @@ export function IncomingCallModal({
 
   if (!call) return null;
 
-  const callLabel = call.withVideo ? "Входящий видеозвонок" : "Входящий аудиозвонок";
+  const callLabel =
+    call.callKind === "meeting"
+      ? "Приглашение в созвон"
+      : call.withVideo
+        ? "Входящий видеозвонок"
+        : "Входящий аудиозвонок";
 
   return (
     <div

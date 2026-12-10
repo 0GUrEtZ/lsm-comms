@@ -1,5 +1,6 @@
 import type {
   CalendarEventDTO,
+  CallInviteDTO,
   ChatFolderDTO,
   ChatMessageDTO,
   ConversationSummaryDTO,
@@ -268,9 +269,51 @@ export const mobileApi = {
     ),
 
   acceptDirectCall: (baseUrl: string, token: string, callId: string) =>
-    request<{ session: JoinMeetingResponse }>(
+    request<{
+      session: JoinMeetingResponse;
+      callKind?: "direct_call" | "meeting";
+      isInvitedParticipant?: boolean;
+    }>(
       baseUrl,
       `/api/v1/calls/${callId}/accept`,
+      { method: "POST" },
+      token,
+    ),
+
+  inviteToCall: (
+    baseUrl: string,
+    token: string,
+    callId: string,
+    userIds: string[],
+    withVideo = true,
+  ) =>
+    request<{ invites: CallInviteDTO[] }>(
+      baseUrl,
+      `/api/v1/calls/${callId}/invite`,
+      { method: "POST", body: JSON.stringify({ userIds, withVideo }) },
+      token,
+    ),
+
+  listCallInvites: (baseUrl: string, token: string, callId: string) =>
+    request<{ invites: CallInviteDTO[] }>(
+      baseUrl,
+      `/api/v1/calls/${callId}/invites`,
+      {},
+      token,
+    ),
+
+  rejoinDirectCall: (baseUrl: string, token: string, callId: string) =>
+    request<{ session: JoinMeetingResponse; status: "ringing" | "active" | "ended" }>(
+      baseUrl,
+      `/api/v1/calls/${callId}/rejoin`,
+      { method: "POST" },
+      token,
+    ),
+
+  cancelCallInvite: (baseUrl: string, token: string, callId: string, inviteId: string) =>
+    request<{ ok: boolean; invite?: CallInviteDTO }>(
+      baseUrl,
+      `/api/v1/calls/${callId}/invites/${inviteId}/cancel`,
       { method: "POST" },
       token,
     ),

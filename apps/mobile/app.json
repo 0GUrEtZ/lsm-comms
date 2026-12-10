@@ -24,6 +24,7 @@
     },
     "android": {
       "package": "dev.countryclub.lsmcomms",
+      "versionCode": 1,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0e1621"
@@ -38,6 +39,7 @@
         "android.permission.WAKE_LOCK",
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.VIBRATE",
+        "android.permission.REQUEST_INSTALL_PACKAGES",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_CAMERA",
         "android.permission.FOREGROUND_SERVICE_MICROPHONE"
@@ -46,6 +48,7 @@
     "plugins": [
       "@livekit/react-native-expo-plugin",
       "expo-secure-store",
+      "./plugins/withAndroidUpdater",
       [
         "expo-build-properties",
         {

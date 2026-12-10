@@ -328,17 +328,31 @@ export function useAudioLevel(
       const timeData = new Uint8Array(analyser.fftSize);
       const freqData = new Uint8Array(analyser.frequencyBinCount);
       let lastUpdate = 0;
+      let lastWasZero = true;
 
       const tick = (now: number) => {
         if (cancelled || !analyser) return;
         rafId = window.requestAnimationFrame(tick);
 
-        // Throttle React state updates to ~24fps to stay lightweight
-        if (now - lastUpdate < 42) return;
+        // Skip polling while tab is hidden (saves mobile battery & avoids iOS audio throttling)
+        if (typeof document !== "undefined" && document.hidden) return;
+
+        // Throttle React state updates to ~15fps to stay lightweight on mobile
+        if (now - lastUpdate < 66) return;
         lastUpdate = now;
 
-        if (audioCtx && audioCtx.state === "suspended") {
+        const ctxState = audioCtx ? (audioCtx.state as string) : "closed";
+        if (audioCtx && (ctxState === "suspended" || ctxState === "interrupted")) {
           void audioCtx.resume().catch(() => undefined);
+          return;
+        }
+
+        if (track.readyState === "ended") {
+          if (!lastWasZero) {
+            lastWasZero = true;
+            setState({ level: 0, bars: ZERO_BARS, isSpeaking: false });
+          }
+          return;
         }
 
         analyser.getByteTimeDomainData(timeData);
@@ -356,6 +370,7 @@ export function useAudioLevel(
         // Voice spectrum sits primarily in the lower 48 bins of a 128-bin FFT
         const usableBins = Math.min(48, freqData.length);
         const binsPerBar = Math.max(1, Math.floor(usableBins / 12));
+        let maxBar = 0;
         for (let b = 0; b < 12; b++) {
           let sum = 0;
           const start = b * binsPerBar;
@@ -363,12 +378,20 @@ export function useAudioLevel(
             sum += freqData[start + j] ?? 0;
           }
           const avg = sum / binsPerBar / 255;
-          bars.push(Math.min(1, Math.max(0, avg * 1.45)));
+          const val = Math.min(1, Math.max(0, avg * 1.45));
+          if (val > maxBar) maxBar = val;
+          bars.push(val);
         }
 
+        const isZeroNow = level < 0.005 && maxBar < 0.01;
+        if (isZeroNow && lastWasZero) {
+          return;
+        }
+        lastWasZero = isZeroNow;
+
         setState({
-          level,
-          bars,
+          level: isZeroNow ? 0 : level,
+          bars: isZeroNow ? ZERO_BARS : bars,
           isSpeaking: level > 0.04,
         });
       };

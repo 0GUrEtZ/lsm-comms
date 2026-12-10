@@ -1,6 +1,8 @@
-# Пилотное развертывание LSM.Comms (Docker Compose + Caddy TLS)
+# Пилотное и Production-развертывание LSM.Comms (Docker Compose + Caddy TLS)
 
-Этот документ описывает развертывание **LSM.Comms** на Linux-сервере с Docker и внешним reverse proxy (Caddy).
+**Русский** | [English](DEPLOY_VDS.en.md)
+
+Этот документ описывает развертывание **LSM.Comms** на Linux-сервере с Docker и внешним reverse proxy (Caddy). Сайзинг серверов, матрица фаервола и план горизонтального масштабирования описаны в [docs/PRODUCTION_INFRA_REQUEST.md](PRODUCTION_INFRA_REQUEST.md).
 
 ## 1. Подготовка DNS и портов
 
@@ -59,7 +61,26 @@ docker compose -f docker-compose.prod.yml --profile recording up -d
    - Для пилота на сервере с ограниченным диском/RAM задайте глобальную квоту (например `10–15 ГБ`) и при необходимости отключите видеозапись (`audio_video`), оставив легкую аудиозапись (`audio_only`).
 3. Проверьте `https://comms.<your-domain>/api/v1/push/vapid-public-key` (PWA Web Push заработает автоматически по HTTPS).
 
-## 6. Автодеплой при пуше в `main` (systemd-поллер без GitHub Actions)
+## 6. Сборка и публикация релизов Desktop и Android (Self-Hosted Release Hub)
+
+Платформа включает встроенный Release Hub для распространения обновлений с проверкой `SHA-256` без зависимости от внешних сторов:
+
+```bash
+# 1. Поднять версию в манифестах Desktop и Android
+pnpm version:bump 0.2.0
+
+# 2. Собрать Desktop-дистрибутивы (macOS arm64 DMG / Windows x64 NSIS & Portable)
+npm --prefix apps/desktop run pack:mac
+npm --prefix apps/desktop run pack:win
+
+# 3. Собрать подписанный Android APK (стабильный pilot keystore создаётся в ~/.lsm-comms/)
+npm --prefix apps/mobile run build:android
+
+# 4. Опубликовать релизы на сервер LSM.Comms (или загрузить через Админ-панель → Релизы)
+pnpm release:publish
+```
+
+## 7. Автодеплой при пуше в `main` (systemd-поллер без GitHub Actions)
 
 Для автоматического обновления сборки на сервере при каждом пуше в `main` используется локальный `systemd`-таймер на VDS (`infra/deploy/`), опрашивающий репозиторий каждые 60 секунд через **read-only GitHub Deploy Key** — без GitHub Actions и без открытия входящих вебхуков.
 

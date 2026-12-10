@@ -11,9 +11,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build:main": "node scripts/build-main.mjs",
     "dev": "npm run build:main && electron .",
-    "pack:mac": "npm run build:main && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64 --config electron-builder.yml",
-    "pack:win": "npm run build:main && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win --x64 --config electron-builder.yml",
-    "pack:all": "npm run build:main && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64 --win --x64 --config electron-builder.yml"
+    "pack:mac": "npm run build:main && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64 --config electron-builder.yml && node scripts/copy-releases.mjs",
+    "pack:win": "npm run build:main && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win --x64 --config electron-builder.yml && node scripts/copy-releases.mjs",
+    "pack:all": "npm run pack:mac && npm run pack:win"
   },
   "dependencies": {},
   "devDependencies": {

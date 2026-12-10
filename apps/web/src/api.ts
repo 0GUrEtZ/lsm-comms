@@ -7,6 +7,7 @@ import type {
   AgentMode,
   AttachmentDTO,
   AuditLogDTO,
+  CallInviteDTO,
   CalendarAvailabilityQueryInput,
   CalendarAvailabilityResponseDTO,
   CalendarEventDTO,
@@ -16,6 +17,9 @@ import type {
   ChatFolderDTO,
   ChatFolderIcon,
   ChatMessageDTO,
+  ClientReleaseChannel,
+  ClientReleaseDTO,
+  LatestClientReleasesDTO,
   ScheduledMessageDTO,
   ConnectExchangeInput,
   ConversationMemberDTO,
@@ -54,6 +58,7 @@ import type {
   RegisterAgentInput,
   SendExchangeMailInput,
   SystemSettingsDTO,
+  UpdateClientReleaseInput,
   UpdateMeetingInput,
   UpdateMeetingOccurrenceInput,
   UpdatePushPreferencesInput,
@@ -84,22 +89,46 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}, token?: string | null): Promise<T> {
+async function request<T>(
+  path: string,
+  options: RequestInit & { timeoutMs?: number } = {},
+  token?: string | null,
+): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...fetchOptions } = options;
   const headers: Record<string, string> = {
-    ...(options.body ? { "content-type": "application/json" } : {}),
+    ...(fetchOptions.body ? { "content-type": "application/json" } : {}),
     ...(token ? { authorization: `Bearer ${token}` } : {}),
   };
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-  });
+  let controller: AbortController | null = null;
+  let timerId: number | null = null;
+  let signal = externalSignal;
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiError(data.error || `HTTP ${res.status}`, res.status);
+  if (typeof timeoutMs === "number" && timeoutMs > 0 && !externalSignal) {
+    controller = new AbortController();
+    signal = controller.signal;
+    timerId = window.setTimeout(() => {
+      controller?.abort();
+    }, timeoutMs);
   }
-  return data as T;
+
+  try {
+    const res = await fetch(path, {
+      ...fetchOptions,
+      headers,
+      signal,
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(data.error || `HTTP ${res.status}`, res.status);
+    }
+    return data as T;
+  } finally {
+    if (timerId !== null) {
+      window.clearTimeout(timerId);
+    }
+  }
 }
 
 export const api = {
@@ -329,7 +358,7 @@ export const api = {
       token,
     ),
 
-  listMeetings: (token: string, opts?: { scope?: "all" | "mine" | "organized"; scheduledOnly?: boolean }) => {
+  listMeetings: (token: string, opts?: { scope?: "mine" | "organized"; scheduledOnly?: boolean }) => {
     const params = new URLSearchParams();
     if (opts?.scope) params.set("scope", opts.scope);
     if (opts?.scheduledOnly) params.set("scheduledOnly", "true");
@@ -407,7 +436,7 @@ export const api = {
     opts: {
       from: string;
       to: string;
-      scope?: "all" | "mine" | "organized";
+      scope?: "mine" | "organized";
       includeInstant?: boolean;
     },
   ) => {
@@ -605,8 +634,23 @@ export const api = {
       };
     }>(`/api/v1/meetings/slug/${encodeURIComponent(slug)}`),
 
-  joinMeeting: (token: string, meetingId: string) =>
-    request<JoinMeetingResponse>(`/api/v1/meetings/${meetingId}/join`, { method: "POST" }, token),
+  joinMeeting: (token: string, meetingId: string, opts?: { timeoutMs?: number }) =>
+    request<JoinMeetingResponse>(
+      `/api/v1/meetings/${meetingId}/join`,
+      { method: "POST", timeoutMs: opts?.timeoutMs },
+      token,
+    ),
+
+  rejoinMeetingAsGuest: (
+    guestChatToken: string,
+    meetingId: string,
+    opts?: { timeoutMs?: number },
+  ) =>
+    request<JoinMeetingResponse>(
+      `/api/v1/meetings/${meetingId}/rejoin-guest`,
+      { method: "POST", timeoutMs: opts?.timeoutMs ?? 10_000 },
+      guestChatToken,
+    ),
 
   joinMeetingAsGuest: (slug: string, displayName: string) =>
     request<JoinGuestResponse>(`/api/v1/meetings/slug/${encodeURIComponent(slug)}/join-guest`, {
@@ -658,9 +702,20 @@ export const api = {
     ),
 
   acceptCall: (token: string, callId: string) =>
-    request<{ session: JoinMeetingResponse }>(
+    request<{
+      session: JoinMeetingResponse;
+      callKind?: "direct_call" | "meeting";
+      isInvitedParticipant?: boolean;
+    }>(
       `/api/v1/calls/${callId}/accept`,
       { method: "POST" },
+      token,
+    ),
+
+  rejoinDirectCall: (token: string, callId: string, opts?: { timeoutMs?: number }) =>
+    request<{ session: JoinMeetingResponse; status: string }>(
+      `/api/v1/calls/${callId}/rejoin`,
+      { method: "POST", timeoutMs: opts?.timeoutMs ?? 10_000 },
       token,
     ),
 
@@ -669,6 +724,23 @@ export const api = {
 
   endCall: (token: string, callId: string) =>
     request<{ ok: boolean }>(`/api/v1/calls/${callId}/end`, { method: "POST" }, token),
+
+  inviteToCall: (token: string, callId: string, userIds: string[], withVideo = true) =>
+    request<{ invites: CallInviteDTO[] }>(
+      `/api/v1/calls/${callId}/invite`,
+      { method: "POST", body: JSON.stringify({ userIds, withVideo }) },
+      token,
+    ),
+
+  listCallInvites: (token: string, callId: string) =>
+    request<{ invites: CallInviteDTO[] }>(`/api/v1/calls/${callId}/invites`, {}, token),
+
+  cancelCallInvite: (token: string, callId: string, inviteId: string) =>
+    request<{ ok: boolean; invite: CallInviteDTO | null }>(
+      `/api/v1/calls/${callId}/invites/${inviteId}/cancel`,
+      { method: "POST" },
+      token,
+    ),
 
   listActiveCalls: (token: string) =>
     request<{ incomingCalls: DirectCallDTO[] }>("/api/v1/calls/active", {}, token),
@@ -1023,4 +1095,52 @@ export const api = {
       { method: "POST" },
       token,
     ),
+
+  // --- Client Auto-Updates & Releases ---
+  getLatestClientReleases: (channel: ClientReleaseChannel = "stable") =>
+    request<LatestClientReleasesDTO>(`/api/v1/updates/latest?channel=${encodeURIComponent(channel)}`),
+
+  listAdminReleases: (token: string) =>
+    request<{ releases: ClientReleaseDTO[] }>("/api/v1/admin/releases", {}, token),
+
+  uploadAdminRelease: (
+    token: string,
+    formData: FormData,
+    onProgress?: (percent: number) => void,
+  ) =>
+    new Promise<{ release: ClientReleaseDTO }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/v1/admin/releases");
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      xhr.upload.onprogress = (evt) => {
+        if (onProgress && evt.lengthComputable && evt.total > 0) {
+          onProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let data: { release?: ClientReleaseDTO; error?: string } = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch {
+          // ignore invalid JSON
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data.release) {
+          resolve({ release: data.release });
+        } else {
+          reject(new ApiError(data.error || `HTTP ${xhr.status}`, xhr.status || 500));
+        }
+      };
+      xhr.onerror = () => reject(new Error("Ошибка сети при загрузке файла релиза"));
+      xhr.send(formData);
+    }),
+
+  updateAdminRelease: (token: string, releaseId: string, body: UpdateClientReleaseInput) =>
+    request<{ release: ClientReleaseDTO }>(
+      `/api/v1/admin/releases/${releaseId}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      token,
+    ),
+
+  deleteAdminRelease: (token: string, releaseId: string) =>
+    request<{ ok: boolean }>(`/api/v1/admin/releases/${releaseId}`, { method: "DELETE" }, token),
 };

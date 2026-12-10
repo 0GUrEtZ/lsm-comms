@@ -33,6 +33,7 @@ apps/mobile/.expo/
 # Local runtime data
 data/
 recordings/
+tmp/
 tmp-e2e*/
 *.log
 

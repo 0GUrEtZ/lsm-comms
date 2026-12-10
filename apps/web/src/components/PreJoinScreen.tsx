@@ -181,10 +181,26 @@ export function PreJoinScreen({
       await videoLifecycleRef.current;
       if (cancelled) return;
       try {
-        const track = await createLocalVideoTrack({
-          deviceId: config.videoInputDeviceId || undefined,
-          resolution: VideoPresets.h720.resolution,
-        });
+        let track: LocalVideoTrack;
+        try {
+          track = await createLocalVideoTrack({
+            deviceId: config.videoInputDeviceId || undefined,
+            resolution: VideoPresets.h720.resolution,
+          });
+        } catch (err) {
+          if (
+            config.videoInputDeviceId &&
+            err instanceof Error &&
+            err.name !== "NotAllowedError"
+          ) {
+            setConfig((prev) => ({ ...prev, videoInputDeviceId: "" }));
+            track = await createLocalVideoTrack({
+              resolution: VideoPresets.h720.resolution,
+            });
+          } else {
+            throw err;
+          }
+        }
         if (cancelled || releasedRef.current) {
           try {
             track.stop();
@@ -241,12 +257,30 @@ export function PreJoinScreen({
     const startAudio = async () => {
       setAudioPermissionError(null);
       try {
-        const track = await createLocalAudioTrack({
-          deviceId: config.audioInputDeviceId || undefined,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        });
+        let track: LocalAudioTrack;
+        try {
+          track = await createLocalAudioTrack({
+            deviceId: config.audioInputDeviceId || undefined,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          });
+        } catch (err) {
+          if (
+            config.audioInputDeviceId &&
+            err instanceof Error &&
+            err.name !== "NotAllowedError"
+          ) {
+            setConfig((prev) => ({ ...prev, audioInputDeviceId: "" }));
+            track = await createLocalAudioTrack({
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            });
+          } else {
+            throw err;
+          }
+        }
         if (cancelled) {
           track.stop();
           return;

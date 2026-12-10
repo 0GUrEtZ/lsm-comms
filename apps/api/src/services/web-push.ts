@@ -256,11 +256,11 @@ export async function sendPushToUsers(
   };
 }
 
-export function stopIncomingCallPushPulse(callId: string): void {
-  const entry = callPushPulseTimers.get(callId);
+export function stopIncomingCallPushPulse(pulseKey: string): void {
+  const entry = callPushPulseTimers.get(pulseKey);
   if (entry) {
     clearInterval(entry.timer);
-    callPushPulseTimers.delete(callId);
+    callPushPulseTimers.delete(pulseKey);
   }
 }
 
@@ -271,17 +271,24 @@ export function startIncomingCallPushPulse(params: {
   callerName: string;
   withVideo: boolean;
   recipientUserIds: string[];
+  callKind?: "direct_call" | "meeting";
+  pulseKey?: string;
 }): void {
-  stopIncomingCallPushPulse(params.callId);
+  const key = params.pulseKey ?? params.callId;
+  stopIncomingCallPushPulse(key);
   if (params.recipientUserIds.length === 0) return;
 
+  const isMeeting = params.callKind === "meeting";
   const makePayload = (renotify: boolean): PushNotificationPayloadDTO => ({
     type: "incoming_call",
-    title: params.withVideo
-      ? `Видеозвонок от ${params.callerName}`
-      : `Звонок от ${params.callerName}`,
-    body:
-      params.conversationTitle && params.conversationTitle !== params.callerName
+    title: isMeeting
+      ? `Приглашение в созвон от ${params.callerName}`
+      : params.withVideo
+        ? `Видеозвонок от ${params.callerName}`
+        : `Звонок от ${params.callerName}`,
+    body: isMeeting
+      ? `Созвон «${params.conversationTitle}» — нажмите, чтобы подключиться`
+      : params.conversationTitle && params.conversationTitle !== params.callerName
         ? `Чат «${params.conversationTitle}» — нажмите, чтобы ответить`
         : "Нажмите, чтобы ответить в LSM.Comms",
     tag: `call-${params.callId}`,
@@ -309,7 +316,7 @@ export function startIncomingCallPushPulse(params: {
   const interval = setInterval(() => {
     pulseCount += 1;
     if (pulseCount > maxPulses || recipients.size === 0) {
-      stopIncomingCallPushPulse(params.callId);
+      stopIncomingCallPushPulse(key);
       return;
     }
     void sendPushToUsers(Array.from(recipients), makePayload(true), {
@@ -319,27 +326,28 @@ export function startIncomingCallPushPulse(params: {
     });
   }, 7000);
   interval.unref?.();
-  callPushPulseTimers.set(params.callId, { timer: interval, recipients });
+  callPushPulseTimers.set(key, { timer: interval, recipients });
 }
 
 export async function sendCallEndedPush(
   recipientUserIds: string[],
   callId: string,
   conversationId: string,
-  options?: { stopPulse?: boolean },
+  options?: { stopPulse?: boolean; pulseKey?: string },
 ): Promise<void> {
+  const key = options?.pulseKey ?? callId;
   if (options?.stopPulse === false) {
-    const entry = callPushPulseTimers.get(callId);
+    const entry = callPushPulseTimers.get(key);
     if (entry) {
       for (const uid of recipientUserIds) {
         entry.recipients.delete(uid);
       }
       if (entry.recipients.size === 0) {
-        stopIncomingCallPushPulse(callId);
+        stopIncomingCallPushPulse(key);
       }
     }
   } else {
-    stopIncomingCallPushPulse(callId);
+    stopIncomingCallPushPulse(key);
   }
   if (recipientUserIds.length === 0) return;
   await sendPushToUsers(
@@ -367,17 +375,23 @@ export async function sendCallMissedPush(params: {
   callId: string;
   conversationId: string;
   callerName: string;
+  callKind?: "direct_call" | "meeting";
+  conversationTitle?: string;
+  pulseKey?: string;
 }): Promise<void> {
-  stopIncomingCallPushPulse(params.callId);
+  stopIncomingCallPushPulse(params.pulseKey ?? params.callId);
   if (params.recipientUserIds.length === 0) return;
+  const isMeeting = params.callKind === "meeting";
   await sendPushToUsers(
     params.recipientUserIds,
     {
       type: "call_missed",
-      title: "Пропущенный звонок",
-      body: `${params.callerName} звонил(а) вам`,
+      title: isMeeting ? "Пропущенное приглашение в созвон" : "Пропущенный звонок",
+      body: isMeeting && params.conversationTitle
+        ? `${params.callerName} звал(а) вас в «${params.conversationTitle}»`
+        : `${params.callerName} звонил(а) вам`,
       tag: `call-${params.callId}`,
-      url: `/?openChat=${encodeURIComponent(params.conversationId)}`,
+      url: isMeeting ? "/" : `/?openChat=${encodeURIComponent(params.conversationId)}`,
       renotify: true,
       callId: params.callId,
       conversationId: params.conversationId,

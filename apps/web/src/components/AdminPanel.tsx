@@ -5,6 +5,8 @@ import {
   Bot,
   CheckCircle2,
   Clock,
+  Copy,
+  Download,
   HardDrive,
   KeyRound,
   Lock,
@@ -17,6 +19,7 @@ import {
   ShieldAlert,
   Trash2,
   Unlock,
+  Upload,
   Users,
   Video,
   Webhook,
@@ -29,6 +32,9 @@ import type {
   AgentCapability,
   AgentMode,
   AuditLogDTO,
+  ClientReleaseChannel,
+  ClientReleaseDTO,
+  ClientReleasePlatform,
   PublicUser,
   SystemSettingsDTO,
   WebhookDeliveryDTO,
@@ -36,7 +42,7 @@ import type {
 import { api } from "../api";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
 
-type AdminTab = "users" | "quotas" | "audit" | "webhooks";
+type AdminTab = "users" | "quotas" | "audit" | "webhooks" | "releases";
 
 interface AdminPanelProps {
   token: string;
@@ -94,6 +100,9 @@ const AUDIT_ACTION_OPTIONS = [
   { value: "admin.agent_created", label: "Регистрация ИИ-агента" },
   { value: "admin.agent_updated", label: "Обновление ИИ-агента" },
   { value: "admin.webhook_retried", label: "Повтор вебхука" },
+  { value: "admin.release_published", label: "Публикация релиза клиента" },
+  { value: "admin.release_updated", label: "Обновление релиза клиента" },
+  { value: "admin.release_deleted", label: "Удаление релиза клиента" },
   { value: "meeting.ended", label: "Завершение встречи" },
   { value: "meeting.recording_started", label: "Старт записи" },
   { value: "meeting.recording_stopped", label: "Стоп записи" },
@@ -149,6 +158,21 @@ export function AdminPanel({
   const [newAgentMode, setNewAgentMode] = useState<AgentMode>("passive_notetaker");
   const [creatingAgent, setCreatingAgent] = useState(false);
 
+  // Client Releases state
+  const [releases, setReleases] = useState<ClientReleaseDTO[]>([]);
+  const [releaseFile, setReleaseFile] = useState<File | null>(null);
+  const [releasePlatform, setReleasePlatform] =
+    useState<ClientReleasePlatform>("desktop_mac_arm64");
+  const [releaseChannel, setReleaseChannel] = useState<ClientReleaseChannel>("stable");
+  const [releaseVersion, setReleaseVersion] = useState("0.2.0");
+  const [releaseVersionCode, setReleaseVersionCode] = useState("2");
+  const [releaseMinSupported, setReleaseMinSupported] = useState("");
+  const [releaseMandatory, setReleaseMandatory] = useState(false);
+  const [releaseNotes, setReleaseNotes] = useState("");
+  const [uploadingRelease, setUploadingRelease] = useState(false);
+  const [releaseUploadProgress, setReleaseUploadProgress] = useState(0);
+  const [busyReleaseId, setBusyReleaseId] = useState<string | null>(null);
+
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
     setTimeout(() => {
@@ -160,7 +184,7 @@ export function AdminPanel({
     setLoading(true);
     setError(null);
     try {
-      const [ovRes, usersRes, auditRes, agentsRes, whRes] = await Promise.all([
+      const [ovRes, usersRes, auditRes, agentsRes, whRes, relRes] = await Promise.all([
         api.getAdminOverview(token),
         api.listAdminUsers(token, {
           q: userSearch,
@@ -178,6 +202,7 @@ export function AdminPanel({
           event: webhookEventFilter,
           limit: 80,
         }),
+        api.listAdminReleases(token).catch(() => ({ releases: [] as ClientReleaseDTO[] })),
       ]);
 
       setOverview(ovRes.overview);
@@ -196,6 +221,7 @@ export function AdminPanel({
       setAuditTotal(auditRes.total);
       setAgents(agentsRes.agents);
       setDeliveries(whRes.deliveries);
+      setReleases(relRes.releases);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось загрузить данные админ-панели");
     } finally {
@@ -410,6 +436,100 @@ export function AdminPanel({
     }
   };
 
+  const handleSelectReleaseFile = (file: File | null) => {
+    setReleaseFile(file);
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".dmg")) {
+      setReleasePlatform(lower.includes("x64") ? "desktop_mac_x64" : "desktop_mac_arm64");
+    } else if (lower.endsWith(".zip") && lower.includes("mac")) {
+      setReleasePlatform(lower.includes("x64") ? "desktop_mac_x64" : "desktop_mac_arm64");
+    } else if (lower.endsWith(".exe")) {
+      setReleasePlatform(lower.includes("portable") ? "desktop_win_portable" : "desktop_win_x64");
+    } else if (lower.endsWith(".apk")) {
+      setReleasePlatform(lower.includes("universal") ? "android_universal" : "android_arm64");
+    }
+
+    const withoutExt = file.name.replace(/\.(dmg|zip|exe|apk)$/i, "");
+    const withoutArch = withoutExt.replace(
+      /(?:-android-arm64|-android-universal|-arm64|-x64|-mac)$/i,
+      "",
+    );
+    const verMatch = withoutArch.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
+    if (verMatch?.[1]) {
+      setReleaseVersion(verMatch[1]);
+    }
+  };
+
+  const handlePublishRelease = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!releaseFile) {
+      setError("Выберите файл релиза (.dmg, .zip, .exe или .apk)");
+      return;
+    }
+    setUploadingRelease(true);
+    setReleaseUploadProgress(0);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append("platform", releasePlatform);
+      form.append("channel", releaseChannel);
+      form.append("version", releaseVersion.trim());
+      form.append("versionCode", String(Math.max(1, Number(releaseVersionCode) || 1)));
+      form.append("mandatory", releaseMandatory ? "true" : "false");
+      if (releaseMinSupported.trim()) {
+        form.append("minSupportedVersion", releaseMinSupported.trim());
+      }
+      form.append("releaseNotes", releaseNotes.trim());
+      form.append("file", releaseFile, releaseFile.name);
+
+      const res = await api.uploadAdminRelease(token, form, (pct) => {
+        setReleaseUploadProgress(pct);
+      });
+      showNotice(`Релиз ${res.release.platform} v${res.release.version} опубликован`);
+      setReleaseFile(null);
+      setReleaseNotes("");
+      setReleaseUploadProgress(0);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось опубликовать релиз");
+    } finally {
+      setUploadingRelease(false);
+    }
+  };
+
+  const handleToggleReleaseActive = async (rel: ClientReleaseDTO) => {
+    setBusyReleaseId(rel.id);
+    setError(null);
+    try {
+      await api.updateAdminRelease(token, rel.id, { isActive: !rel.isActive });
+      showNotice(
+        rel.isActive
+          ? `Релиз v${rel.version} отключён (откат)`
+          : `Релиз v${rel.version} активирован`,
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось обновить статус релиза");
+    } finally {
+      setBusyReleaseId(null);
+    }
+  };
+
+  const handleDeleteRelease = async (rel: ClientReleaseDTO) => {
+    setBusyReleaseId(rel.id);
+    setError(null);
+    try {
+      await api.deleteAdminRelease(token, rel.id);
+      showNotice(`Релиз ${rel.fileName} удалён`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось удалить релиз");
+    } finally {
+      setBusyReleaseId(null);
+    }
+  };
+
   const storagePercent = overview
     ? Math.min(
         100,
@@ -619,6 +739,19 @@ export function AdminPanel({
           >
             <Bot className="h-3.5 w-3.5" />
             ИИ-агенты и Webhooks ({deliveries.length})
+          </button>
+          <button
+            type="button"
+            data-testid="admin-tab-releases"
+            onClick={() => setActiveTab("releases")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              activeTab === "releases"
+                ? "bg-violet-500/20 text-violet-200 ring-1 ring-violet-500/40"
+                : "text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
+            }`}
+          >
+            <Upload className="h-3.5 w-3.5" />
+            Обновления клиентов ({releases.length})
           </button>
         </div>
 
@@ -1289,6 +1422,288 @@ export function AdminPanel({
                   </tbody>
                 </table>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* ТАБ 5: ОБНОВЛЕНИЯ КЛИЕНТОВ */}
+        {activeTab === "releases" && (
+          <div className="space-y-4">
+            <form
+              onSubmit={(e) => void handlePublishRelease(e)}
+              className="rounded-xl border border-white/[0.06] bg-[#17212b] p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">
+                    Публикация нового релиза (Self-Hosted Update Hub)
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Загрузите .dmg / .zip (macOS), Setup/Portable .exe (Windows) или .apk (Android).
+                    Хранится в вашем SeaweedFS S3 и проверяется клиентами по SHA-256.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Файл сборки (.dmg, .zip, .exe, .apk)
+                  </label>
+                  <input
+                    type="file"
+                    data-testid="admin-release-file-input"
+                    accept=".dmg,.zip,.exe,.apk"
+                    onChange={(e) => handleSelectReleaseFile(e.target.files?.[0] ?? null)}
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-2.5 py-1.5 text-xs text-slate-200 file:mr-2.5 file:rounded file:border-0 file:bg-violet-600/80 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Платформа
+                  </label>
+                  <select
+                    data-testid="admin-release-platform"
+                    value={releasePlatform}
+                    onChange={(e) => setReleasePlatform(e.target.value as ClientReleasePlatform)}
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-2.5 py-2 text-xs text-white outline-none"
+                  >
+                    <option value="desktop_mac_arm64">macOS Apple Silicon (arm64)</option>
+                    <option value="desktop_mac_x64">macOS Intel (x64)</option>
+                    <option value="desktop_win_x64">Windows Setup (NSIS x64)</option>
+                    <option value="desktop_win_portable">Windows Portable (x64)</option>
+                    <option value="android_arm64">Android APK (arm64-v8a)</option>
+                    <option value="android_universal">Android APK (Universal)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Канал
+                  </label>
+                  <select
+                    data-testid="admin-release-channel"
+                    value={releaseChannel}
+                    onChange={(e) => setReleaseChannel(e.target.value as ClientReleaseChannel)}
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-2.5 py-2 text-xs text-white outline-none"
+                  >
+                    <option value="stable">stable (Продакшн)</option>
+                    <option value="beta">beta (Тест)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Версия (SemVer)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    data-testid="admin-release-version"
+                    value={releaseVersion}
+                    onChange={(e) => setReleaseVersion(e.target.value)}
+                    placeholder="0.2.0"
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-2.5 py-1.5 text-xs text-white outline-none focus:border-violet-500/60"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Build / versionCode
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    data-testid="admin-release-build"
+                    value={releaseVersionCode}
+                    onChange={(e) => setReleaseVersionCode(e.target.value)}
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-2.5 py-1.5 text-xs text-white outline-none focus:border-violet-500/60"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Мин. поддерживаемая версия
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="admin-release-min-version"
+                    value={releaseMinSupported}
+                    onChange={(e) => setReleaseMinSupported(e.target.value)}
+                    placeholder="например, 0.1.0"
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-2.5 py-1.5 text-xs text-white outline-none focus:border-violet-500/60"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 pt-5 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="admin-release-mandatory"
+                    checked={releaseMandatory}
+                    onChange={(e) => setReleaseMandatory(e.target.checked)}
+                    className="rounded border-white/20 bg-[#242f3d]"
+                  />
+                  Обязательное обновление
+                </label>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                  Список изменений (Release notes)
+                </label>
+                <textarea
+                  rows={2}
+                  data-testid="admin-release-notes"
+                  value={releaseNotes}
+                  onChange={(e) => setReleaseNotes(e.target.value)}
+                  placeholder="Что нового в этой версии..."
+                  className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-xs text-white outline-none focus:border-violet-500/60"
+                />
+              </div>
+
+              {uploadingRelease && (
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px] text-slate-300">
+                    <span>Загрузка и расчёт SHA-256 / SHA-512...</span>
+                    <span>{releaseUploadProgress}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full bg-violet-500 transition-all"
+                      style={{ width: `${releaseUploadProgress}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  data-testid="admin-release-submit-btn"
+                  disabled={uploadingRelease || !releaseFile}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {uploadingRelease ? "Публикация..." : "Опубликовать релиз"}
+                </button>
+              </div>
+            </form>
+
+            {/* Таблица опубликованных релизов */}
+            <div className="overflow-x-auto rounded-xl border border-white/[0.06] bg-[#17212b]">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-white/[0.06] bg-[#131c26] text-[11px] uppercase tracking-wider text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2.5">Платформа</th>
+                    <th className="px-3 py-2.5">Версия</th>
+                    <th className="px-3 py-2.5">Файл и размер</th>
+                    <th className="px-3 py-2.5">SHA-256</th>
+                    <th className="px-3 py-2.5">Статус</th>
+                    <th className="px-3 py-2.5 text-right">Действия</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.04]">
+                  {releases.map((rel) => (
+                    <tr
+                      key={rel.id}
+                      data-testid={`admin-release-row-${rel.id}`}
+                      className="hover:bg-white/[0.02]"
+                    >
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <div className="font-medium text-white">{rel.platform}</div>
+                        <div className="text-[11px] text-slate-400">{rel.channel}</div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <div className="font-semibold text-sky-300">
+                          v{rel.version} (build {rel.versionCode})
+                        </div>
+                        {rel.mandatory && (
+                          <span className="mt-0.5 inline-block rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            Обязательное
+                          </span>
+                        )}
+                        {rel.minSupportedVersion && (
+                          <div className="text-[10px] text-slate-400">
+                            Мин.: v{rel.minSupportedVersion}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="max-w-[220px] truncate text-slate-200">{rel.fileName}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {formatBytes(rel.sizeBytes)} · {formatDateTime(rel.createdAt)}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(rel.sha256);
+                            showNotice("SHA-256 скопирован в буфер обмена");
+                          }}
+                          className="inline-flex items-center gap-1 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-white/[0.12]"
+                          title={rel.sha256}
+                        >
+                          {rel.sha256.slice(0, 12)}…
+                          <Copy className="h-2.5 w-2.5" />
+                        </button>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        {rel.isActive ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                            <CheckCircle2 className="h-3 w-3" />
+                            Активен
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-slate-600/30 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                            <XCircle className="h-3 w-3" />
+                            Отключён
+                          </span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <a
+                            href={rel.downloadUrl}
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#242f3d] px-2 py-1 text-[11px] text-slate-200 hover:bg-[#2c394a]"
+                            title="Скачать"
+                          >
+                            <Download className="h-3 w-3" />
+                          </a>
+                          <button
+                            type="button"
+                            data-testid={`admin-release-toggle-${rel.id}`}
+                            disabled={busyReleaseId === rel.id}
+                            onClick={() => void handleToggleReleaseActive(rel)}
+                            className="rounded-lg border border-white/10 bg-[#242f3d] px-2.5 py-1 text-[11px] text-slate-200 hover:bg-[#2c394a] disabled:opacity-50"
+                          >
+                            {rel.isActive ? "Откатить" : "Активировать"}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`admin-release-delete-${rel.id}`}
+                            disabled={busyReleaseId === rel.id}
+                            onClick={() => void handleDeleteRelease(rel)}
+                            title="Удалить релиз"
+                            className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {releases.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-6 text-center text-slate-400">
+                        Опубликованных релизов пока нет. Загрузите сборки через форму выше или{" "}
+                        <code>pnpm release:publish</code>.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
         )}

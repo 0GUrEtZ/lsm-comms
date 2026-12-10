@@ -260,6 +260,7 @@ function buildIframeSrcDoc(
     html, body {
       margin: 0;
       padding: 0;
+      height: auto;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
       font-size: 14px;
       line-height: 1.6;
@@ -269,6 +270,7 @@ function buildIframeSrcDoc(
     }
     body {
       padding: 18px 20px;
+      overflow-y: visible;
     }
     img {
       max-width: 100%;
@@ -440,12 +442,9 @@ export function EmailHtmlRenderer({
     try {
       const doc = iframe.contentDocument;
       if (!doc || !doc.body) return;
-      const measured = Math.max(
-        doc.body.scrollHeight,
-        doc.documentElement?.scrollHeight ?? 0,
-        80,
-      );
-      setIframeHeight(Math.min(Math.max(measured + 8, 80), 4000));
+      const bodyRectHeight = Math.ceil(doc.body.getBoundingClientRect().height);
+      const measured = Math.max(doc.body.scrollHeight, bodyRectHeight, 80);
+      setIframeHeight(Math.min(Math.max(measured + 16, 80), 20000));
     } catch {
       // Ignore cross-origin measurement error
     }

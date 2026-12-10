@@ -24,6 +24,8 @@ contextBridge.exposeInMainWorld("lsmDesktop", {
     callId: string;
     callerName: string;
     withVideo: boolean;
+    callKind?: "direct_call" | "meeting";
+    conversationTitle?: string;
   }): void => {
     ipcRenderer.send("desktop:notify-incoming-call", payload);
   },
@@ -38,6 +40,12 @@ contextBridge.exposeInMainWorld("lsmDesktop", {
 
   openServerSettings: (): void => {
     ipcRenderer.send("desktop:open-server-settings");
+  },
+
+  checkForUpdates: (): Promise<unknown> => ipcRenderer.invoke("desktop:check-updates"),
+
+  openUpdater: (): void => {
+    ipcRenderer.send("desktop:open-updater");
   },
 
   onOpenConversation: (callback: (conversationId: string) => void): (() => void) => {

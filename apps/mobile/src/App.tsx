@@ -11,12 +11,17 @@ import { StatusBar } from "expo-status-bar";
 import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
 import { ApiError, mobileApi } from "./api";
+import { attachMobileAppStateRecovery } from "./callResilience";
 import { IncomingCallOverlay } from "./components/IncomingCallOverlay";
+import { UpdateModal } from "./components/UpdateModal";
 import { connectMobileSocket } from "./socket";
 import {
+  clearActiveCallRecovery,
   DEFAULT_SERVER_URL,
   getStoredServerUrl,
   getStoredToken,
+  loadActiveCallRecovery,
+  saveActiveCallRecovery,
   saveServerUrl,
   saveToken,
 } from "./storage";
@@ -30,6 +35,7 @@ import type {
   MeetingSummary,
   PublicUser,
 } from "./types";
+import { checkForMobileUpdate, type MobileUpdateCheckResult } from "./updater";
 import { AuthScreen } from "./screens/AuthScreen";
 import { ChatDetailScreen } from "./screens/ChatDetailScreen";
 import { ChatsScreen } from "./screens/ChatsScreen";
@@ -56,13 +62,69 @@ export default function App() {
 
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
+  const [isCallMinimized, setIsCallMinimized] = useState(false);
   const [incomingCall, setIncomingCall] = useState<IncomingCallPayload | null>(null);
   const [socketConnected, setSocketConnected] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<MobileUpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
   const activeCallRef = useRef<ActiveCallState | null>(null);
+  const callRecoveryAttemptedRef = useRef(false);
   activeCallRef.current = activeCall;
+
+  useEffect(() => {
+    if (!activeCall) {
+      setIsCallMinimized(false);
+      return;
+    }
+    void saveActiveCallRecovery({
+      kind: activeCall.directCallId ? "direct_call" : "meeting",
+      callId: activeCall.directCallId ?? undefined,
+      meetingId: activeCall.session.meeting.id,
+      initialAudio: activeCall.initialAudio,
+      initialVideo: activeCall.initialVideo,
+    });
+  }, [activeCall]);
+
+  // Авто-восстановление активного звонка/встречи после перезапуска приложения
+  useEffect(() => {
+    if (booting || !token || !user || callRecoveryAttemptedRef.current || activeCallRef.current) {
+      return;
+    }
+    callRecoveryAttemptedRef.current = true;
+    void loadActiveCallRecovery().then(async (saved) => {
+      if (!saved || activeCallRef.current) return;
+      try {
+        if (saved.kind === "direct_call" && saved.callId) {
+          const res = await mobileApi.rejoinDirectCall(serverUrl, token, saved.callId);
+          if (!activeCallRef.current) {
+            setActiveCall({
+              session: res.session,
+              directCallId: saved.callId,
+              directCallRinging: res.status === "ringing",
+              initialAudio: saved.initialAudio,
+              initialVideo: saved.initialVideo,
+            });
+          }
+          return;
+        }
+        const session = await mobileApi.joinMeeting(serverUrl, token, saved.meetingId);
+        if (!activeCallRef.current) {
+          setActiveCall({
+            session,
+            directCallId: null,
+            directCallRinging: false,
+            initialAudio: saved.initialAudio,
+            initialVideo: saved.initialVideo,
+          });
+        }
+      } catch {
+        await clearActiveCallRecovery();
+      }
+    });
+  }, [booting, token, user, serverUrl]);
 
   useEffect(() => {
     let active = true;
@@ -90,6 +152,30 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  const runUpdateCheck = useCallback(
+    async (targetServerUrl: string, openIfAvailable = true): Promise<MobileUpdateCheckResult | null> => {
+      try {
+        const res = await checkForMobileUpdate(targetServerUrl);
+        setUpdateCheck(res);
+        if (res.updateAvailable && res.latest && openIfAvailable) {
+          setUpdateModalOpen(true);
+        }
+        return res;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (booting) return;
+    const timer = setTimeout(() => {
+      void runUpdateCheck(serverUrl, true);
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [booting, serverUrl, runUpdateCheck]);
 
   const refreshWorkspace = useCallback(
     async (baseUrl: string, authToken: string) => {
@@ -187,12 +273,21 @@ export default function App() {
 
     socket.on("call:ended", (payload: { callId: string }) => {
       setIncomingCall((prev) => (prev?.callId === payload.callId ? null : prev));
-      setActiveCall((prev) =>
-        prev?.directCallId === payload.callId ? null : prev,
-      );
+      setActiveCall((prev) => {
+        if (prev?.directCallId === payload.callId) {
+          void clearActiveCallRecovery();
+          return null;
+        }
+        return prev;
+      });
+    });
+
+    const detachAppState = attachMobileAppStateRecovery(socket, () => {
+      void refreshWorkspace(serverUrl, token);
     });
 
     return () => {
+      detachAppState();
       socket.disconnect();
       if (socketRef.current === socket) {
         socketRef.current = null;
@@ -230,21 +325,25 @@ export default function App() {
   const handleLogout = async () => {
     socketRef.current?.disconnect();
     await saveToken(null);
+    await clearActiveCallRecovery();
     setToken(null);
     setUser(null);
     setSelectedConversationId(null);
     setActiveCall(null);
+    setIsCallMinimized(false);
     setIncomingCall(null);
   };
 
   const handleChangeServerUrl = async (nextUrl: string) => {
     const saved = await saveServerUrl(nextUrl);
     await saveToken(null);
+    await clearActiveCallRecovery();
     setServerUrl(saved);
     setToken(null);
     setUser(null);
     setSelectedConversationId(null);
     setActiveCall(null);
+    setIsCallMinimized(false);
   };
 
   const handleCreateDm = async (targetUserId: string) => {
@@ -360,6 +459,8 @@ export default function App() {
   const handleLeaveCall = async () => {
     const cur = activeCall;
     setActiveCall(null);
+    setIsCallMinimized(false);
+    await clearActiveCallRecovery();
     if (cur?.directCallId && token) {
       try {
         await mobileApi.endDirectCall(serverUrl, token, cur.directCallId);
@@ -374,9 +475,10 @@ export default function App() {
     if (!token) return;
     try {
       const res = await mobileApi.acceptDirectCall(serverUrl, token, call.callId);
+      const isDirectCall = res.callKind !== "meeting" && call.callKind !== "meeting";
       setActiveCall({
         session: res.session,
-        directCallId: call.callId,
+        directCallId: isDirectCall ? call.callId : null,
         directCallRinging: false,
         initialAudio: true,
         initialVideo: call.withVideo,
@@ -408,152 +510,168 @@ export default function App() {
           </View>
         ) : !token || !user ? (
           <AuthScreen initialServerUrl={serverUrl} onAuthenticated={(p) => void handleAuthenticated(p)} />
-        ) : activeCall ? (
-          <MeetingRoomScreen
-            serverUrl={serverUrl}
-            token={token}
-            currentUserId={user.id}
-            callState={activeCall}
-            socket={socketRef.current}
-            onLeave={() => void handleLeaveCall()}
-          />
-        ) : selectedConversation ? (
-          <ChatDetailScreen
-            serverUrl={serverUrl}
-            token={token}
-            currentUserId={user.id}
-            conversation={selectedConversation}
-            socket={socketRef.current}
-            onBack={() => setSelectedConversationId(null)}
-            onStartDirectCall={(cid, v) => void handleStartDirectCall(cid, v)}
-          />
         ) : (
           <View style={styles.mainWrap}>
-            {globalError && (
-              <Pressable style={styles.errorBanner} onPress={() => setGlobalError(null)}>
-                <Text style={styles.errorText}>{globalError}</Text>
-              </Pressable>
-            )}
+            {selectedConversation ? (
+              <ChatDetailScreen
+                serverUrl={serverUrl}
+                token={token}
+                currentUserId={user.id}
+                conversation={selectedConversation}
+                socket={socketRef.current}
+                onBack={() => setSelectedConversationId(null)}
+                onStartDirectCall={(cid, v) => void handleStartDirectCall(cid, v)}
+              />
+            ) : (
+              <View style={styles.mainWrap}>
+                {globalError && (
+                  <Pressable style={styles.errorBanner} onPress={() => setGlobalError(null)}>
+                    <Text style={styles.errorText}>{globalError}</Text>
+                  </Pressable>
+                )}
 
-            <View style={{ flex: 1 }}>
-              {activeTab === "chats" && (
-                <ChatsScreen
-                  conversations={conversations}
-                  folders={folders}
-                  users={users}
-                  currentUserId={user.id}
-                  refreshing={refreshing}
-                  onRefresh={() => void refreshWorkspace(serverUrl, token)}
-                  onSelectConversation={(c) => setSelectedConversationId(c.id)}
-                  onCreateDm={handleCreateDm}
-                  onCreateGroup={handleCreateGroup}
-                />
-              )}
-              {activeTab === "contacts" && (
-                <ContactsScreen
-                  users={users}
-                  currentUserId={user.id}
-                  refreshing={refreshing}
-                  onRefresh={() => void refreshWorkspace(serverUrl, token)}
-                  onStartDm={(uid) => void handleCreateDm(uid)}
-                  onStartCall={(uid, v) => void handleStartCallWithUser(uid, v)}
-                />
-              )}
-              {activeTab === "meetings" && (
-                <MeetingsScreen
-                  serverUrl={serverUrl}
-                  meetings={meetings}
-                  calendarEvents={calendarEvents}
-                  refreshing={refreshing}
-                  onRefresh={() => void refreshWorkspace(serverUrl, token)}
-                  onStartInstantMeeting={handleStartInstantMeeting}
-                  onJoinMeeting={handleJoinMeeting}
-                  onOpenMeetingChat={(m) => void handleOpenMeetingChat(m)}
-                />
-              )}
-              {activeTab === "settings" && (
-                <SettingsScreen
-                  serverUrl={serverUrl}
-                  token={token}
-                  user={user}
-                  socketConnected={socketConnected}
-                  onChangeServerUrl={handleChangeServerUrl}
-                  onLogout={() => void handleLogout()}
-                />
-              )}
-            </View>
-
-            {/* Нижний таб-бар */}
-            <View style={styles.tabBar}>
-              <Pressable
-                testID="mobile-tab-chats"
-                style={styles.tabItem}
-                onPress={() => setActiveTab("chats")}
-              >
-                <View>
-                  <Ionicons
-                    name={activeTab === "chats" ? "chatbubbles" : "chatbubbles-outline"}
-                    size={22}
-                    color={activeTab === "chats" ? COLORS.primary : COLORS.textMuted}
-                  />
-                  {totalUnread > 0 && (
-                    <View style={styles.tabBadge}>
-                      <Text style={styles.tabBadgeText}>
-                        {totalUnread > 99 ? "99+" : totalUnread}
-                      </Text>
-                    </View>
+                <View style={{ flex: 1 }}>
+                  {activeTab === "chats" && (
+                    <ChatsScreen
+                      conversations={conversations}
+                      folders={folders}
+                      users={users}
+                      currentUserId={user.id}
+                      refreshing={refreshing}
+                      onRefresh={() => void refreshWorkspace(serverUrl, token)}
+                      onSelectConversation={(c) => setSelectedConversationId(c.id)}
+                      onCreateDm={handleCreateDm}
+                      onCreateGroup={handleCreateGroup}
+                    />
+                  )}
+                  {activeTab === "contacts" && (
+                    <ContactsScreen
+                      users={users}
+                      currentUserId={user.id}
+                      refreshing={refreshing}
+                      onRefresh={() => void refreshWorkspace(serverUrl, token)}
+                      onStartDm={(uid) => void handleCreateDm(uid)}
+                      onStartCall={(uid, v) => void handleStartCallWithUser(uid, v)}
+                    />
+                  )}
+                  {activeTab === "meetings" && (
+                    <MeetingsScreen
+                      serverUrl={serverUrl}
+                      meetings={meetings}
+                      calendarEvents={calendarEvents}
+                      refreshing={refreshing}
+                      onRefresh={() => void refreshWorkspace(serverUrl, token)}
+                      onStartInstantMeeting={handleStartInstantMeeting}
+                      onJoinMeeting={handleJoinMeeting}
+                      onOpenMeetingChat={(m) => void handleOpenMeetingChat(m)}
+                    />
+                  )}
+                  {activeTab === "settings" && (
+                    <SettingsScreen
+                      serverUrl={serverUrl}
+                      token={token}
+                      user={user}
+                      socketConnected={socketConnected}
+                      onChangeServerUrl={handleChangeServerUrl}
+                      onCheckForUpdates={() => runUpdateCheck(serverUrl, true)}
+                      onLogout={() => void handleLogout()}
+                    />
                   )}
                 </View>
-                <Text style={[styles.tabLabel, activeTab === "chats" && styles.tabLabelActive]}>
-                  Чаты
-                </Text>
-              </Pressable>
 
-              <Pressable
-                testID="mobile-tab-contacts"
-                style={styles.tabItem}
-                onPress={() => setActiveTab("contacts")}
-              >
-                <Ionicons
-                  name={activeTab === "contacts" ? "people" : "people-outline"}
-                  size={22}
-                  color={activeTab === "contacts" ? COLORS.primary : COLORS.textMuted}
-                />
-                <Text style={[styles.tabLabel, activeTab === "contacts" && styles.tabLabelActive]}>
-                  Контакты
-                </Text>
-              </Pressable>
+                {/* Нижний таб-бар */}
+                <View style={styles.tabBar}>
+                  <Pressable
+                    testID="mobile-tab-chats"
+                    style={styles.tabItem}
+                    onPress={() => setActiveTab("chats")}
+                  >
+                    <View>
+                      <Ionicons
+                        name={activeTab === "chats" ? "chatbubbles" : "chatbubbles-outline"}
+                        size={22}
+                        color={activeTab === "chats" ? COLORS.primary : COLORS.textMuted}
+                      />
+                      {totalUnread > 0 && (
+                        <View style={styles.tabBadge}>
+                          <Text style={styles.tabBadgeText}>
+                            {totalUnread > 99 ? "99+" : totalUnread}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={[styles.tabLabel, activeTab === "chats" && styles.tabLabelActive]}>
+                      Чаты
+                    </Text>
+                  </Pressable>
 
-              <Pressable
-                testID="mobile-tab-meetings"
-                style={styles.tabItem}
-                onPress={() => setActiveTab("meetings")}
-              >
-                <Ionicons
-                  name={activeTab === "meetings" ? "videocam" : "videocam-outline"}
-                  size={22}
-                  color={activeTab === "meetings" ? COLORS.primary : COLORS.textMuted}
-                />
-                <Text style={[styles.tabLabel, activeTab === "meetings" && styles.tabLabelActive]}>
-                  Встречи
-                </Text>
-              </Pressable>
+                  <Pressable
+                    testID="mobile-tab-contacts"
+                    style={styles.tabItem}
+                    onPress={() => setActiveTab("contacts")}
+                  >
+                    <Ionicons
+                      name={activeTab === "contacts" ? "people" : "people-outline"}
+                      size={22}
+                      color={activeTab === "contacts" ? COLORS.primary : COLORS.textMuted}
+                    />
+                    <Text
+                      style={[styles.tabLabel, activeTab === "contacts" && styles.tabLabelActive]}
+                    >
+                      Контакты
+                    </Text>
+                  </Pressable>
 
-              <Pressable
-                testID="mobile-tab-settings"
-                style={styles.tabItem}
-                onPress={() => setActiveTab("settings")}
-              >
-                <Ionicons
-                  name={activeTab === "settings" ? "settings" : "settings-outline"}
-                  size={22}
-                  color={activeTab === "settings" ? COLORS.primary : COLORS.textMuted}
-                />
-                <Text style={[styles.tabLabel, activeTab === "settings" && styles.tabLabelActive]}>
-                  Настройки
-                </Text>
-              </Pressable>
-            </View>
+                  <Pressable
+                    testID="mobile-tab-meetings"
+                    style={styles.tabItem}
+                    onPress={() => setActiveTab("meetings")}
+                  >
+                    <Ionicons
+                      name={activeTab === "meetings" ? "videocam" : "videocam-outline"}
+                      size={22}
+                      color={activeTab === "meetings" ? COLORS.primary : COLORS.textMuted}
+                    />
+                    <Text
+                      style={[styles.tabLabel, activeTab === "meetings" && styles.tabLabelActive]}
+                    >
+                      Встречи
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    testID="mobile-tab-settings"
+                    style={styles.tabItem}
+                    onPress={() => setActiveTab("settings")}
+                  >
+                    <Ionicons
+                      name={activeTab === "settings" ? "settings" : "settings-outline"}
+                      size={22}
+                      color={activeTab === "settings" ? COLORS.primary : COLORS.textMuted}
+                    />
+                    <Text
+                      style={[styles.tabLabel, activeTab === "settings" && styles.tabLabelActive]}
+                    >
+                      Настройки
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
+
+            {activeCall && (
+              <MeetingRoomScreen
+                serverUrl={serverUrl}
+                token={token}
+                currentUserId={user.id}
+                callState={activeCall}
+                socket={socketRef.current}
+                minimized={isCallMinimized}
+                onMinimize={() => setIsCallMinimized(true)}
+                onExpand={() => setIsCallMinimized(false)}
+                onLeave={() => void handleLeaveCall()}
+              />
+            )}
           </View>
         )}
 
@@ -561,6 +679,16 @@ export default function App() {
           call={incomingCall}
           onAccept={(c) => void handleAcceptIncoming(c)}
           onDecline={(c) => void handleDeclineIncoming(c)}
+        />
+
+        <UpdateModal
+          visible={updateModalOpen && Boolean(updateCheck?.latest)}
+          serverUrl={serverUrl}
+          currentVersion={updateCheck?.currentVersion ?? "0.1.0"}
+          currentBuild={updateCheck?.currentBuild ?? 1}
+          release={updateCheck?.latest ?? null}
+          mandatory={Boolean(updateCheck?.mandatory)}
+          onDismiss={() => setUpdateModalOpen(false)}
         />
       </SafeAreaView>
     </SafeAreaProvider>

@@ -14,6 +14,8 @@ export interface LsmDesktopBridge {
     callId: string;
     callerName: string;
     withVideo: boolean;
+    callKind?: "direct_call" | "meeting";
+    conversationTitle?: string;
   }) => void;
   notifyMessage: (payload: {
     title: string;
@@ -21,6 +23,8 @@ export interface LsmDesktopBridge {
     conversationId: string;
   }) => void;
   openServerSettings: () => void;
+  checkForUpdates?: () => Promise<unknown>;
+  openUpdater?: () => void;
   onOpenConversation?: (cb: (conversationId: string) => void) => () => void;
 }
 

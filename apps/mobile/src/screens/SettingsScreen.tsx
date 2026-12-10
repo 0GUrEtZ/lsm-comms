@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import Constants from "expo-constants";
 import { mobileApi } from "../api";
 import { COLORS, getAvatarColor, getInitials } from "../theme";
 import type { PublicUser } from "../types";
+import { getAppVersionInfo, type MobileUpdateCheckResult } from "../updater";
 
 interface SettingsScreenProps {
   serverUrl: string;
@@ -12,6 +12,7 @@ interface SettingsScreenProps {
   user: PublicUser;
   socketConnected: boolean;
   onChangeServerUrl: (nextUrl: string) => Promise<void>;
+  onCheckForUpdates: () => Promise<MobileUpdateCheckResult | null>;
   onLogout: () => void;
 }
 
@@ -21,13 +22,22 @@ export function SettingsScreen({
   user,
   socketConnected,
   onChangeServerUrl,
+  onCheckForUpdates,
   onLogout,
 }: SettingsScreenProps) {
   const [urlInput, setUrlInput] = useState(serverUrl);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
+  const [appVersionLabel, setAppVersionLabel] = useState("v0.1.0 (build 1)");
   const [busy, setBusy] = useState(false);
 
-  const appVersion = Constants.expoConfig?.version ?? "0.1.0";
+  useEffect(() => {
+    void getAppVersionInfo().then((info) => {
+      setAppVersionLabel(`v${info.versionName} (build ${info.versionCode})`);
+    });
+  }, []);
+
+  const appVersion = appVersionLabel;
 
   const handleSaveUrl = async () => {
     setBusy(true);
@@ -59,6 +69,27 @@ export function SettingsScreen({
       );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Не удалось зарегистрировать устройство");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setBusy(true);
+    setUpdateStatusMsg("Проверка обновлений...");
+    try {
+      const res = await onCheckForUpdates();
+      if (!res) {
+        setUpdateStatusMsg("Не удалось проверить обновления.");
+      } else if (!res.supported) {
+        setUpdateStatusMsg("Сервер пока не поддерживает эндпоинт обновлений.");
+      } else if (res.updateAvailable && res.latest) {
+        setUpdateStatusMsg(`Доступна новая версия v${res.latest.version}!`);
+      } else {
+        setUpdateStatusMsg(`Установлена актуальная версия (${appVersionLabel}).`);
+      }
+    } catch (err) {
+      setUpdateStatusMsg(err instanceof Error ? err.message : "Ошибка проверки обновлений");
     } finally {
       setBusy(false);
     }
@@ -120,7 +151,17 @@ export function SettingsScreen({
       </View>
 
       <View style={styles.section}>
-        <Text style={styles.metaText}>Версия приложения: LSM.Comms Mobile v{appVersion}</Text>
+        <Text style={styles.metaText}>Версия приложения: LSM.Comms Mobile {appVersion}</Text>
+        <Pressable
+          testID="settings-check-updates-btn"
+          style={styles.secondaryBtn}
+          disabled={busy}
+          onPress={() => void handleCheckUpdates()}
+        >
+          <Ionicons name="cloud-download-outline" size={18} color={COLORS.primary} />
+          <Text style={styles.secondaryBtnText}>Проверить обновления</Text>
+        </Pressable>
+        {updateStatusMsg && <Text style={styles.statusMsg}>{updateStatusMsg}</Text>}
         <Pressable testID="settings-logout-btn" style={styles.logoutBtn} onPress={onLogout}>
           <Ionicons name="log-out-outline" size={18} color="#fecdd3" />
           <Text style={styles.logoutText}>Выйти из аккаунта</Text>

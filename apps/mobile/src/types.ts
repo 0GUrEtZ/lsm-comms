@@ -157,6 +157,8 @@ export interface DirectCallDTO {
   withVideo: boolean;
   status: "ringing" | "active" | "ended";
   createdAt: string;
+  callKind?: "direct_call" | "meeting";
+  inviteId?: string | null;
 }
 
 export interface IncomingCallPayload {
@@ -166,6 +168,22 @@ export interface IncomingCallPayload {
   callerName: string;
   callerId: string;
   withVideo: boolean;
+  callKind?: "direct_call" | "meeting";
+  inviteId?: string | null;
+}
+
+export interface CallInviteDTO {
+  id: string;
+  callSessionId: string;
+  inviterId: string;
+  inviterName: string;
+  inviteeId: string;
+  inviteeName: string;
+  inviteeEmail: string | null;
+  withVideo: boolean;
+  status: "ringing" | "accepted" | "declined" | "missed" | "cancelled";
+  createdAt: string;
+  respondedAt: string | null;
 }
 
 export interface ActiveCallState {
@@ -174,4 +192,35 @@ export interface ActiveCallState {
   directCallRinging: boolean;
   initialVideo: boolean;
   initialAudio: boolean;
+}
+
+export interface ClientReleaseDTO {
+  id: string;
+  platform: string;
+  channel: string;
+  version: string;
+  versionCode: number;
+  minSupportedVersion: string | null;
+  mandatory: boolean;
+  releaseNotes: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  downloadUrl: string;
+  createdAt: string;
+}
+
+export interface UpdateCheckResponseDTO {
+  updateAvailable: boolean;
+  mandatory: boolean;
+  currentVersion: string;
+  currentBuild?: number;
+  latest: ClientReleaseDTO | null;
+}
+
+export interface AppVersionInfo {
+  versionName: string;
+  versionCode: number;
+  packageName: string;
+  abi: string;
 }

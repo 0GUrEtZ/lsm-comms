@@ -5,6 +5,7 @@ import {
   Loader2,
   Mic,
   MicOff,
+  RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Volume2,
@@ -31,6 +32,8 @@ export interface DeviceSettingsPopoverProps {
   micEnabled: boolean;
   micLevel: AudioLevelState;
   effectBusy?: boolean;
+  micBusy?: boolean;
+  onRestartMic?: () => void;
   onOpenFullSettings: () => void;
 }
 
@@ -43,6 +46,8 @@ export function DeviceSettingsPopover({
   micEnabled,
   micLevel,
   effectBusy = false,
+  micBusy = false,
+  onRestartMic,
   onOpenFullSettings,
 }: DeviceSettingsPopoverProps) {
   const [speakerTesting, setSpeakerTesting] = useState(false);
@@ -201,6 +206,18 @@ export function DeviceSettingsPopover({
                   );
                 })}
               </div>
+              {onRestartMic && (
+                <button
+                  type="button"
+                  data-testid="restart-mic-btn"
+                  disabled={micBusy}
+                  onClick={() => onRestartMic()}
+                  className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/12 disabled:opacity-40 transition cursor-pointer"
+                >
+                  <RefreshCw className={`h-3 w-3 ${micBusy ? "animate-spin" : ""}`} />
+                  <span>{micBusy ? "Перезапуск микрофона..." : "Перезапустить микрофон"}</span>
+                </button>
+              )}
             </div>
 
             {/* Audio output sources */}
