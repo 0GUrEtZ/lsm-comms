@@ -5,19 +5,26 @@ import type {
   Track,
   TrackProcessor,
 } from "livekit-client";
+import { loadRnnoise, RnnoiseWorkletNode } from "@sapphi-red/web-noise-suppressor";
 
 export type NoiseSuppressionMode = "off" | "standard" | "enhanced";
 
 export interface NoiseSuppressionConfig {
   mode: NoiseSuppressionMode;
-  /** Интенсивность клиентского DSP-шумодава в режиме "enhanced" (0..100). */
+  /** Интенсивность нейросетевого шумодава RNNoise в режиме "enhanced" (0..100, wet/dry mix). */
   strength: number;
 }
 
 export const DEFAULT_NOISE_SUPPRESSION: NoiseSuppressionConfig = {
   mode: "standard",
-  strength: 65,
+  strength: 85,
 };
+
+export const RNNOISE_ASSET_URLS = {
+  wasmUrl: "/rnnoise/rnnoise.wasm",
+  simdWasmUrl: "/rnnoise/rnnoise_simd.wasm",
+  workletUrl: "/rnnoise/workletProcessor.js",
+} as const;
 
 export function sanitizeNoiseSuppressionConfig(
   raw: Partial<NoiseSuppressionConfig> | null | undefined,
@@ -50,7 +57,6 @@ export function buildAudioCaptureOptions(
 
 /**
  * Пробует обновить WebRTC constraints на живом MediaStreamTrack без пересоздания трека.
- * Возвращает true при успехе.
  */
 export async function applyAudioConstraintsToTrack(
   track: MediaStreamTrack | null | undefined,
@@ -71,7 +77,6 @@ export async function applyAudioConstraintsToTrack(
     await track.applyConstraints(constraints);
     return true;
   } catch {
-    // Некоторые браузеры отклоняют неизвестный voiceIsolation — пробуем без него
     try {
       await track.applyConstraints({
         echoCancellation: true,
@@ -85,153 +90,46 @@ export async function applyAudioConstraintsToTrack(
   }
 }
 
-/**
- * Inline FOSS AudioWorkletProcessor: адаптивный шумодав (adaptive noise-floor estimation
- * + soft noise gate / expander с гистерезисом, hold-таймером и детектором высокочастотного шипения).
- * Задержка — 1 блок (128 сэмплов ≈ 2.67 мс при 48 kHz), выполняется в отдельном audio thread.
- */
-const WORKLET_PROCESSOR_NAME = "lsm-adaptive-noise-gate";
+let cachedRnnoiseWasm: Promise<ArrayBuffer> | null = null;
 
-const WORKLET_SOURCE = `
-class LsmAdaptiveNoiseGateProcessor extends AudioWorkletProcessor {
-  constructor(options) {
-    super();
-    const initStrength = options?.processorOptions?.strength;
-    this.strength = typeof initStrength === "number" ? Math.min(100, Math.max(0, initStrength)) : 65;
-    this.noiseFloor = 0.004;
-    this.currentGain = 1.0;
-    this.gateOpen = false;
-    this.holdRemainingSamples = 0;
-    this.port.onmessage = (event) => {
-      const data = event.data;
-      if (data && data.type === "config" && typeof data.strength === "number") {
-        this.strength = Math.min(100, Math.max(0, data.strength));
-      }
-    };
+function getRnnoiseWasmBinary(): Promise<ArrayBuffer> {
+  if (!cachedRnnoiseWasm) {
+    cachedRnnoiseWasm = loadRnnoise({
+      url: RNNOISE_ASSET_URLS.wasmUrl,
+      simdUrl: RNNOISE_ASSET_URLS.simdWasmUrl,
+    }).catch((err) => {
+      cachedRnnoiseWasm = null;
+      throw err;
+    });
   }
-
-  process(inputs, outputs) {
-    const input = inputs[0];
-    const output = outputs[0];
-    if (!input || input.length === 0 || !output || output.length === 0) {
-      return true;
-    }
-
-    const ch0 = input[0];
-    if (!ch0 || ch0.length === 0) {
-      return true;
-    }
-
-    const frameLen = ch0.length;
-    const s = this.strength / 100; // 0..1
-
-    // 1. RMS и Zero-Crossing Rate по первому каналу
-    let sumSq = 0;
-    let zeroCrossings = 0;
-    let prev = ch0[0];
-    for (let i = 0; i < frameLen; i++) {
-      const sample = ch0[i];
-      sumSq += sample * sample;
-      if ((sample >= 0 && prev < 0) || (sample < 0 && prev >= 0)) {
-        zeroCrossings++;
-      }
-      prev = sample;
-    }
-    const rms = Math.sqrt(sumSq / frameLen);
-    const zcr = zeroCrossings / frameLen;
-
-    // 2. Адаптивная оценка уровня фонового шума (noiseFloor)
-    // Быстро опускается к тишине и медленно подстраивается вверх на стационарном шуме
-    if (rms < this.noiseFloor) {
-      this.noiseFloor = this.noiseFloor * 0.92 + rms * 0.08;
-    } else if (!this.gateOpen || rms < this.noiseFloor * 2.1) {
-      this.noiseFloor = Math.min(0.045, this.noiseFloor * 0.996 + rms * 0.004);
-    }
-    if (this.noiseFloor < 0.0008) {
-      this.noiseFloor = 0.0008;
-    }
-
-    // 3. Пороги открытия/закрытия с гистерезисом и поправкой на высокочастотное шипение
-    const baseThreshold = 0.004 + s * 0.016;
-    const hissPenalty = zcr > 0.36 ? 1.25 : 1.0;
-    const openThreshold = Math.max(baseThreshold, this.noiseFloor * (1.55 + s * 2.15)) * hissPenalty;
-    const closeThreshold = openThreshold * 0.72;
-
-    const holdSamples = Math.round(sampleRate * (0.14 - s * 0.03)); // ~110-140ms
-
-    if (rms >= openThreshold) {
-      this.gateOpen = true;
-      this.holdRemainingSamples = holdSamples;
-    } else if (this.gateOpen) {
-      if (rms >= closeThreshold) {
-        this.holdRemainingSamples = holdSamples;
-      } else if (this.holdRemainingSamples > 0) {
-        this.holdRemainingSamples -= frameLen;
-      } else {
-        this.gateOpen = false;
-      }
-    }
-
-    // 4. Целевой коэффициент усиления (мягкий экспандер вместо жесткого обрезания в 0)
-    // При strength=0: -8 dB, при strength=100: -34 dB
-    const minGainDb = -(8 + s * 26);
-    const minGain = Math.pow(10, minGainDb / 20);
-    let targetGain = 1.0;
-    if (!this.gateOpen) {
-      const ratio = Math.min(1, rms / Math.max(openThreshold, 0.0001));
-      targetGain = minGain + (1 - minGain) * Math.pow(ratio, 2.2 + s * 1.5);
-    }
-
-    // 5. Плавное по-сэмпловое сглаживание (атака ~6ms, релиз ~130ms)
-    const attackCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.006));
-    const releaseCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.13));
-
-    const numChannels = Math.min(input.length, output.length);
-    for (let i = 0; i < frameLen; i++) {
-      const coeff = targetGain > this.currentGain ? attackCoeff : releaseCoeff;
-      this.currentGain = targetGain + coeff * (this.currentGain - targetGain);
-      const g = this.currentGain;
-      for (let c = 0; c < numChannels; c++) {
-        output[c][i] = input[c][i] * g;
-      }
-    }
-
-    return true;
-  }
+  return cachedRnnoiseWasm;
 }
 
-registerProcessor("${WORKLET_PROCESSOR_NAME}", LsmAdaptiveNoiseGateProcessor);
-`;
+const registeredRnnoiseContexts = new WeakMap<BaseAudioContext, Promise<boolean>>();
 
-const registeredContexts = new WeakMap<AudioContext, Promise<boolean>>();
-
-async function ensureWorkletRegistered(audioContext: AudioContext): Promise<boolean> {
-  if (!audioContext.audioWorklet || typeof Blob === "undefined" || typeof URL === "undefined") {
+async function ensureRnnoiseWorkletRegistered(audioContext: BaseAudioContext): Promise<boolean> {
+  if (!audioContext.audioWorklet) {
     return false;
   }
-  const existing = registeredContexts.get(audioContext);
+  const existing = registeredRnnoiseContexts.get(audioContext);
   if (existing) {
     return existing;
   }
-  const registration = (async () => {
-    const blob = new Blob([WORKLET_SOURCE], { type: "application/javascript" });
-    const url = URL.createObjectURL(blob);
-    try {
-      await audioContext.audioWorklet.addModule(url);
-      return true;
-    } catch {
-      registeredContexts.delete(audioContext);
-      return false;
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  })();
-  registeredContexts.set(audioContext, registration);
+  const registration = audioContext.audioWorklet
+    .addModule(RNNOISE_ASSET_URLS.workletUrl)
+    .then(() => true)
+    .catch(() => false);
+  registeredRnnoiseContexts.set(audioContext, registration);
   return registration;
 }
 
-export type NoiseSuppressionEngine = "off" | "webrtc" | "worklet-dsp" | "webaudio-filters";
+export type NoiseSuppressionEngine = "off" | "webrtc" | "rnnoise-wasm" | "webaudio-filters";
 
+/**
+ * LiveKit LocalAudioTrack processor на базе FOSS RNNoise WASM (Xiph.org, BSD-3-Clause)
+ * с параллельным сфазированным wet/dry-миксом для плавной регулировки интенсивности (0..100%)
+ * и саб-низкочастотным high-pass фильтром (75 Гц) без искажения громкости речи.
+ */
 export class NoiseSuppressionTrackProcessor
   implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions>
 {
@@ -240,15 +138,13 @@ export class NoiseSuppressionTrackProcessor
   engine: NoiseSuppressionEngine = "webaudio-filters";
 
   private strength: number;
-  private initSeq = 0;
-  private destroyed = false;
   private audioContext: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private highPassNode: BiquadFilterNode | null = null;
-  private lowPassNode: BiquadFilterNode | null = null;
-  private presenceNode: BiquadFilterNode | null = null;
-  private workletNode: AudioWorkletNode | null = null;
-  private compressorNode: DynamicsCompressorNode | null = null;
+  private rnnoiseNode: RnnoiseWorkletNode | null = null;
+  private dryDelayNode: DelayNode | null = null;
+  private wetGainNode: GainNode | null = null;
+  private dryGainNode: GainNode | null = null;
   private destinationNode: MediaStreamAudioDestinationNode | null = null;
 
   constructor(strength: number = DEFAULT_NOISE_SUPPRESSION.strength) {
@@ -256,84 +152,77 @@ export class NoiseSuppressionTrackProcessor
   }
 
   async init(opts: AudioProcessorOptions): Promise<void> {
-    const seq = ++this.initSeq;
-    this.destroyed = false;
     this.teardownGraph();
     this.audioContext = opts.audioContext;
 
-    if (opts.audioContext.state === "suspended") {
-      await opts.audioContext.resume().catch(() => {});
+    const ctx = opts.audioContext;
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
     }
-    if (this.destroyed || seq !== this.initSeq) return;
 
     const inputStream = new MediaStream([opts.track]);
-    const ctx = opts.audioContext;
-
-    const workletOk = await ensureWorkletRegistered(ctx);
-    if (this.destroyed || seq !== this.initSeq) return;
-
     const source = ctx.createMediaStreamSource(inputStream);
 
+    // Срез саб-низкочастотного гула/ветра/50 Гц без влияния на основной тон голоса
     const highPass = ctx.createBiquadFilter();
     highPass.type = "highpass";
+    highPass.frequency.value = 75;
     highPass.Q.value = 0.707;
-
-    const lowPass = ctx.createBiquadFilter();
-    lowPass.type = "lowpass";
-    lowPass.Q.value = 0.707;
-
-    const presence = ctx.createBiquadFilter();
-    presence.type = "peaking";
-    presence.frequency.value = 2600;
-    presence.Q.value = 1.1;
-
-    const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -18;
-    compressor.knee.value = 18;
-    compressor.ratio.value = 3.5;
-    compressor.attack.value = 0.005;
-    compressor.release.value = 0.14;
 
     const destination = ctx.createMediaStreamDestination();
 
     this.sourceNode = source;
     this.highPassNode = highPass;
-    this.lowPassNode = lowPass;
-    this.presenceNode = presence;
-    this.compressorNode = compressor;
     this.destinationNode = destination;
 
-    this.applyFilterParams(ctx.currentTime);
-
-    let workletNode: AudioWorkletNode | null = null;
-    if (workletOk) {
-      try {
-        workletNode = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
-          numberOfInputs: 1,
-          numberOfOutputs: 1,
-          channelCount: 1,
-          processorOptions: { strength: this.strength },
-        });
-        this.workletNode = workletNode;
-        this.engine = "worklet-dsp";
-      } catch {
-        workletNode = null;
-      }
-    }
-
     source.connect(highPass);
-    highPass.connect(lowPass);
-    lowPass.connect(presence);
 
-    if (workletNode) {
-      presence.connect(workletNode);
-      workletNode.connect(compressor);
-    } else {
-      this.engine = "webaudio-filters";
-      presence.connect(compressor);
+    // Пробуем поднять настоящий нейросетевой RNNoise WASM AudioWorklet
+    let rnnoiseNode: RnnoiseWorkletNode | null = null;
+    try {
+      const [workletOk, wasmBinary] = await Promise.all([
+        ensureRnnoiseWorkletRegistered(ctx),
+        getRnnoiseWasmBinary(),
+      ]);
+      if (workletOk && wasmBinary.byteLength > 0) {
+        // Копируем ArrayBuffer, т.к. AudioWorkletNode переносит (detaches) его в audio thread
+        rnnoiseNode = new RnnoiseWorkletNode(ctx, {
+          maxChannels: 1,
+          wasmBinary: wasmBinary.slice(0),
+        });
+        this.rnnoiseNode = rnnoiseNode;
+        this.engine = "rnnoise-wasm";
+      }
+    } catch {
+      rnnoiseNode = null;
     }
 
-    compressor.connect(destination);
+    if (rnnoiseNode) {
+      // RNNoise работает фреймами по 480 сэмплов (10 мс при 48 кГц) — компенсируем задержку в dry-ветке
+      const dryDelay = ctx.createDelay(0.05);
+      dryDelay.delayTime.value = 480 / Math.max(8000, ctx.sampleRate || 48000);
+
+      const wetGain = ctx.createGain();
+      const dryGain = ctx.createGain();
+
+      this.dryDelayNode = dryDelay;
+      this.wetGainNode = wetGain;
+      this.dryGainNode = dryGain;
+
+      this.applyMixGains(ctx.currentTime);
+
+      highPass.connect(rnnoiseNode);
+      rnnoiseNode.connect(wetGain);
+      wetGain.connect(destination);
+
+      highPass.connect(dryDelay);
+      dryDelay.connect(dryGain);
+      dryGain.connect(destination);
+    } else {
+      // Graceful fallback: чистый high-pass фильтр без компрессора
+      this.engine = "webaudio-filters";
+      highPass.connect(destination);
+    }
 
     this.processedTrack = destination.stream.getAudioTracks()[0];
   }
@@ -346,30 +235,18 @@ export class NoiseSuppressionTrackProcessor
     const clamped = Math.min(100, Math.max(0, Math.round(nextStrength)));
     this.strength = clamped;
     if (this.audioContext) {
-      this.applyFilterParams(this.audioContext.currentTime);
-    }
-    if (this.workletNode) {
-      try {
-        this.workletNode.port.postMessage({ type: "config", strength: clamped });
-      } catch {
-        // Ignore if port is closed
-      }
+      this.applyMixGains(this.audioContext.currentTime);
     }
   }
 
-  private applyFilterParams(now: number): void {
-    const s = this.strength / 100;
-    if (this.highPassNode) {
-      const hpFreq = 80 + s * 45; // 80..125 Hz — срезает гул вентиляторов/стола
-      this.highPassNode.frequency.setTargetAtTime(hpFreq, now, 0.02);
+  private applyMixGains(now: number): void {
+    const wet = this.strength / 100;
+    const dry = 1 - wet;
+    if (this.wetGainNode) {
+      this.wetGainNode.gain.setTargetAtTime(wet, now, 0.015);
     }
-    if (this.lowPassNode) {
-      const lpFreq = 9800 - s * 2000; // 9800..7800 Hz — срезает высокочастотное шипение
-      this.lowPassNode.frequency.setTargetAtTime(lpFreq, now, 0.02);
-    }
-    if (this.presenceNode) {
-      const gain = 0.8 + s * 1.4; // лёгкое подчёркивание разборчивости голоса
-      this.presenceNode.gain.setTargetAtTime(gain, now, 0.02);
+    if (this.dryGainNode) {
+      this.dryGainNode.gain.setTargetAtTime(dry, now, 0.015);
     }
   }
 
@@ -385,25 +262,25 @@ export class NoiseSuppressionTrackProcessor
       // ignore
     }
     try {
-      this.lowPassNode?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.presenceNode?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      if (this.workletNode) {
-        this.workletNode.port.onmessage = null;
-        this.workletNode.disconnect();
+      if (this.rnnoiseNode) {
+        this.rnnoiseNode.disconnect();
+        this.rnnoiseNode.destroy();
       }
     } catch {
       // ignore
     }
     try {
-      this.compressorNode?.disconnect();
+      this.dryDelayNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.wetGainNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.dryGainNode?.disconnect();
     } catch {
       // ignore
     }
@@ -414,17 +291,15 @@ export class NoiseSuppressionTrackProcessor
     }
     this.sourceNode = null;
     this.highPassNode = null;
-    this.lowPassNode = null;
-    this.presenceNode = null;
-    this.workletNode = null;
-    this.compressorNode = null;
+    this.rnnoiseNode = null;
+    this.dryDelayNode = null;
+    this.wetGainNode = null;
+    this.dryGainNode = null;
     this.destinationNode = null;
     this.processedTrack = undefined;
   }
 
   async destroy(): Promise<void> {
-    this.destroyed = true;
-    this.initSeq++;
     this.teardownGraph();
     this.audioContext = null;
   }
@@ -478,7 +353,7 @@ export class NoiseSuppressionManager {
     // 1. Обновляем WebRTC constraints на исходном треке (best effort)
     await applyAudioConstraintsToTrack(track.mediaStreamTrack, config);
 
-    // 2. Если режим не "enhanced" — снимаем клиентский DSP-процессор
+    // 2. Если режим не "enhanced" — снимаем клиентский процессор
     if (config.mode !== "enhanced") {
       if (this.boundTrack === track && this.processor) {
         try {
@@ -502,7 +377,7 @@ export class NoiseSuppressionManager {
       };
     }
 
-    // 3. Режим "enhanced": если процессор уже привязан к этому же треку — обновляем strength на лету
+    // 3. Режим "enhanced": если процессор уже привязан к этому же треку — обновляем wet/dry на лету
     if (
       this.boundTrack === track &&
       this.processor &&
@@ -516,7 +391,7 @@ export class NoiseSuppressionManager {
       };
     }
 
-    // 4. Иначе ставим новый NoiseSuppressionTrackProcessor на трек
+    // 4. Иначе ставим новый NoiseSuppressionTrackProcessor (RNNoise WASM) на трек
     if (this.boundTrack && this.boundTrack !== track) {
       await this.disposeInternal();
     }
@@ -529,7 +404,10 @@ export class NoiseSuppressionManager {
       return {
         appliedMode: "enhanced",
         engine: processor.engine,
-        warning: null,
+        warning:
+          processor.engine === "rnnoise-wasm"
+            ? null
+            : "Нейросеть RNNoise недоступна в этом браузере — используется базовый фильтр.",
       };
     } catch {
       try {

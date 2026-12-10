@@ -226,21 +226,23 @@ async function main() {
     await alicePage.screenshot({ path: shot2 });
     report.screenshots.push(shot2);
 
-    // Verify AudioWorkletNode was instantiated for lsm-adaptive-noise-gate
+    // Verify RNNoise WASM AudioWorkletNode was instantiated
     const workletAfterJoin = await alicePage.evaluate(() => window.__lsmWorkletLog);
     assert(
-      workletAfterJoin.created.some((w) => w.name === "lsm-adaptive-noise-gate"),
-      `Expected lsm-adaptive-noise-gate AudioWorkletNode, got ${JSON.stringify(workletAfterJoin)}`,
+      workletAfterJoin.created.some((w) => w.name === "@sapphi-red/web-noise-suppressor/rnnoise"),
+      `Expected RNNoise AudioWorkletNode, got ${JSON.stringify(workletAfterJoin)}`,
     );
     report.checks.audioWorkletActiveInMeeting = true;
 
-    // Live-adjust strength to 45% without tearing down audio
+    // Live-adjust strength to 45% without tearing down audio (wet/dry GainNode mix)
     await popoverSlider.fill("45");
     await alicePage.waitForTimeout(400);
-    const workletAfterSlide = await alicePage.evaluate(() => window.__lsmWorkletLog);
+    const prefsAfterSlide = await alicePage.evaluate(() =>
+      JSON.parse(localStorage.getItem("lsm_comms_media_prefs") || "{}"),
+    );
     assert(
-      workletAfterSlide.configMessages.some((m) => m && m.type === "config" && m.strength === 45),
-      `Expected live worklet config update strength=45, got ${JSON.stringify(workletAfterSlide.configMessages)}`,
+      prefsAfterSlide.noiseSuppression?.strength === 45,
+      `Expected live strength update to 45, got ${JSON.stringify(prefsAfterSlide.noiseSuppression)}`,
     );
     report.checks.liveStrengthUpdateWithoutRestart = true;
 

@@ -258,7 +258,7 @@ export function DeviceSettingsPopover({
                       ? "Выкл"
                       : activeNoise.mode === "standard"
                         ? "WebRTC"
-                        : `DSP ${activeNoise.strength}%`}
+                        : `RNNoise ${activeNoise.strength}%`}
                   </span>
                 )}
               </div>
@@ -314,7 +314,7 @@ export function DeviceSettingsPopover({
                   ? "Чистый звук без обработки — подходит для музыки и студийных микрофонов."
                   : activeNoise.mode === "standard"
                     ? "Встроенное шумоподавление WebRTC с минимальной нагрузкой."
-                    : "Убирает гул, клавиатуру и фоновый шум с помощью локального DSP-фильтра."}
+                    : "Локальная нейросеть RNNoise (WASM): эффективно убирает гул, улицу, клавиатуру и фоновые голоса."}
               </p>
               {noiseWarning && (
                 <p className="text-[11px] text-amber-300">{noiseWarning}</p>

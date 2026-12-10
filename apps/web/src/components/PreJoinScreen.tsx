@@ -979,7 +979,7 @@ export function PreJoinScreen({
                         ? "Выкл"
                         : (config.noiseSuppression?.mode ?? "standard") === "standard"
                           ? "Стандарт"
-                          : `Усиленный (${config.noiseSuppression?.strength ?? 65}%)`}
+                          : `RNNoise (${config.noiseSuppression?.strength ?? 85}%)`}
                     </span>
                   )}
                 </div>
