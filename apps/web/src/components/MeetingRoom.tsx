@@ -132,6 +132,7 @@ import {
 import { NoiseSuppressionManager } from "../lib/noiseSuppression";
 import { useScreenWakeLock, type ScreenWakeLockState } from "../lib/screenWakeLock";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { getOpenModalCount } from "../lib/useModalA11y";
 import { computeVideoGridLayout } from "../lib/videoGridLayout";
 import {
   CALL_REACTION_EMOJIS,
@@ -406,7 +407,7 @@ const CallParticipantTile = memo(function CallParticipantTile({
             }`}
           />
         ) : (
-          <MicOff className="h-3.5 w-3.5 shrink-0 text-zinc-200" />
+          <MicOff className="h-3.5 w-3.5 shrink-0 text-rose-400" />
         )}
         <span className="h-3 w-px bg-white/20" aria-hidden="true" />
         <span className="max-w-[160px] truncate font-medium leading-none">{displayLabel}</span>
@@ -1917,6 +1918,75 @@ function MeetingWorkspace({
     setIsScreenFullscreen(true);
   }, [isScreenViewportFallback]);
 
+  useEffect(() => {
+    if (isMinimized) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.defaultPrevented) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (mediaModalOpen || inviteModalOpen || getOpenModalCount() > 0) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          Boolean(target.closest?.("input, textarea, select, [contenteditable='true']")))
+      ) {
+        return;
+      }
+
+      const code = e.code;
+      const key = e.key.toLowerCase();
+
+      if (code === "KeyM" || key === "m") {
+        if (!micBusy && connectionState === ConnectionState.Connected) {
+          e.preventDefault();
+          void toggleMic();
+        }
+      } else if (code === "KeyV" || key === "v") {
+        if (!camBusy && connectionState === ConnectionState.Connected) {
+          e.preventDefault();
+          void toggleCamera();
+        }
+      } else if (code === "KeyH" || key === "h") {
+        if (connectionState === ConnectionState.Connected) {
+          e.preventDefault();
+          toggleRaiseHand();
+        }
+      } else if (code === "KeyC" || key === "c") {
+        e.preventDefault();
+        setRightPanel((prev) => (prev === "chat" ? null : "chat"));
+      } else if (code === "KeyP" || key === "p") {
+        e.preventDefault();
+        setRightPanel((prev) => (prev === "participants" ? null : "participants"));
+      } else if (code === "KeyA" || key === "a") {
+        e.preventDefault();
+        setRightPanel((prev) => (prev === "plushkin" ? null : "plushkin"));
+      } else if (code === "KeyS" || key === "s") {
+        if (!screenBusy && connectionState === ConnectionState.Connected) {
+          e.preventDefault();
+          void toggleScreenShare();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    isMinimized,
+    mediaModalOpen,
+    inviteModalOpen,
+    micBusy,
+    camBusy,
+    screenBusy,
+    connectionState,
+    toggleMic,
+    toggleCamera,
+    toggleRaiseHand,
+    toggleScreenShare,
+  ]);
+
   const gridLayout = useMemo(
     () => computeVideoGridLayout(gridBounds.width, gridBounds.height, visibleCameraTracks.length, 12),
     [gridBounds.height, gridBounds.width, visibleCameraTracks.length],
@@ -1970,6 +2040,7 @@ function MeetingWorkspace({
       )}
 
       <div
+        style={isMinimized ? undefined : { backgroundColor: "#18191B" }}
         className={
           isMinimized
             ? "hidden"
@@ -1977,7 +2048,7 @@ function MeetingWorkspace({
         }
       >
         {/* Верхняя панель (minimalist header matching reference) */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 bg-[#18191B] px-3 sm:px-5 overflow-hidden">
+        <header className="lsm-cinema-dark flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 bg-[#18191B] px-3 sm:px-5 overflow-hidden">
           {/* Левая часть: свернуть + иконка встречи + название + статусные бейджи */}
           <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5 overflow-hidden">
             {canMinimize && onMinimize && (
@@ -2155,7 +2226,7 @@ function MeetingWorkspace({
             onClick={() =>
               setRightPanel((prev) => (prev === "participants" ? null : "participants"))
             }
-            title="Участники"
+            title="Участники (P)"
             className={`relative inline-flex h-8 sm:h-9 items-center gap-1 sm:gap-1.5 rounded-lg px-1.5 sm:px-2 text-[13px] font-medium transition cursor-pointer ${
               rightPanel === "participants"
                 ? "bg-white/14 text-white"
@@ -2175,7 +2246,7 @@ function MeetingWorkspace({
             type="button"
             data-testid="toggle-chat-btn"
             onClick={() => setRightPanel((prev) => (prev === "chat" ? null : "chat"))}
-            title="Чат"
+            title="Чат (C)"
             aria-label="Чат"
             className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg transition cursor-pointer ${
               rightPanel === "chat"
@@ -2193,8 +2264,8 @@ function MeetingWorkspace({
             onClick={() => setRightPanel((prev) => (prev === "plushkin" ? null : "plushkin"))}
             title={
               activeAgent
-                ? `Плюшкин (${activeAgent.mode === "active_voice" ? "Активный" : "Постобработка"})`
-                : "ИИ-агент Плюшкин"
+                ? `Плюшкин (${activeAgent.mode === "active_voice" ? "Активный" : "Постобработка"}) (A)`
+                : "ИИ-агент Плюшкин (A)"
             }
             aria-label="ИИ-агент Плюшкин"
             className={`relative inline-flex h-8 sm:h-9 items-center gap-1.5 rounded-lg px-1.5 sm:px-2 text-xs font-medium transition cursor-pointer ${
@@ -2432,7 +2503,7 @@ function MeetingWorkspace({
           data-testid="reconnect-banner"
           data-reconnect-phase={reconnectPhase}
           role="status"
-          className={`mx-3 sm:mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs shrink-0 ${
+          className={`lsm-cinema-dark mx-3 sm:mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs shrink-0 ${
             reconnectPhase === "offline" || reconnectPhase === "duplicate"
               ? "border-rose-500/35 bg-rose-950/75 text-rose-100"
               : "border-amber-500/35 bg-amber-950/70 text-amber-100"
@@ -2479,7 +2550,7 @@ function MeetingWorkspace({
         <div
           role="alert"
           data-testid="call-action-error"
-          className="mx-3 sm:mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-950/80 px-3.5 py-2 text-xs text-rose-200 shrink-0"
+          className="lsm-cinema-dark mx-3 sm:mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-950/80 px-3.5 py-2 text-xs text-rose-200 shrink-0"
         >
           <span className="inline-flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
@@ -2516,9 +2587,7 @@ function MeetingWorkspace({
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Видеосцена */}
         <div
-          className={`relative flex-1 min-w-0 flex-col px-3 sm:px-5 py-2 gap-3 overflow-hidden ${
-            rightPanel ? "hidden sm:flex" : "flex"
-          }`}
+          className="lsm-cinema-dark flex relative flex-1 min-w-0 flex-col bg-[#18191B] px-3 sm:px-5 py-2 gap-3 overflow-hidden"
         >
           <CallToastStack toasts={toasts} />
           <CallReactionsLayer reactions={floatingReactions} />
@@ -2672,13 +2741,14 @@ function MeetingWorkspace({
 
         {/* Правая панель: Чат */}
         {rightPanel === "chat" && (
-          <aside className="w-full max-w-sm shrink-0 border-l border-white/[0.08] bg-[#1E2023]">
+          <aside className="fixed inset-0 z-40 pt-safe pb-safe sm:pt-0 sm:pb-0 sm:static sm:z-auto animate-lsm-slide-in-right flex w-full sm:max-w-sm shrink-0 flex-col border-l border-white/[0.08] bg-[#1E2023]">
             <ChatPanel
               conversationId={session.meeting.conversationId}
               token={session.chatToken}
               isEmployee={isEmployee}
               currentUserId={currentUserId}
               currentUserName={session.participant.displayName}
+              onMobileBack={() => setRightPanel(null)}
               onRecordingEvent={(ev) => {
                 if (ev.meetingId === session.meeting.id) {
                   onRecordingStateChange(ev.status === "active", ev.mode ?? null);
@@ -2705,52 +2775,54 @@ function MeetingWorkspace({
 
         {/* Правая панель: ИИ-агент Плюшкин */}
         {rightPanel === "plushkin" && (
-          <PlushkinDrawer
-            open={true}
-            onClose={() => setRightPanel(null)}
-            meetingId={session.meeting.id}
-            meetingTitle={meetingTitle}
-            authToken={session.chatToken}
-            mutationToken={userToken}
-            canManageInsights={isEmployee}
-            isHost={isHost}
-            agents={agents}
-            activeAgent={activeAgent}
-            agentBusy={agentBusy}
-            onInviteAgent={onInviteAgentWithMode}
-            onSwitchMode={onSwitchAgentMode}
-            onDisconnectAgent={onDisconnectAgent}
-            onStopSpeech={onStopAgentSpeech}
-            agentVoiceMuted={agentVoiceMuted}
-            onToggleAgentVoiceMuted={onToggleAgentVoiceMuted}
-            isAgentPlayingAudio={isAgentPlayingAudio}
-            sttMode={sttMode}
-            onChangeSttMode={onChangeSttMode}
-            sttStatus={sttStatus}
-            interimCaption={interimCaption}
-            interimWakeDetected={interimWakeDetected}
-            segments={transcriptSegments}
-            latestHeartbeat={latestHeartbeat}
-            toolLogs={toolLogs}
-            toolProgress={toolProgress}
-            insights={meetingInsights}
-            talkTime={speakerTalkTime}
-            onInsightsChange={onInsightsChange}
-            onRefreshInsights={onRefreshInsights}
-            onSendManualUtterance={onSendManualUtterance}
-            ttsEngine={plushkinTtsEngine}
-            ttsVoice={plushkinTtsVoice}
-            canChangeVoice={canChangePlushkinVoice}
-            voiceChanging={plushkinVoiceChanging}
-            onChangeVoice={onChangePlushkinVoice}
-          />
+          <div className="fixed inset-0 z-40 flex pt-safe pb-safe sm:pt-0 sm:pb-0 bg-[#17212b] sm:bg-transparent sm:static sm:z-auto sm:shrink-0 animate-lsm-slide-in-right">
+            <PlushkinDrawer
+              open={true}
+              onClose={() => setRightPanel(null)}
+              meetingId={session.meeting.id}
+              meetingTitle={meetingTitle}
+              authToken={session.chatToken}
+              mutationToken={userToken}
+              canManageInsights={isEmployee}
+              isHost={isHost}
+              agents={agents}
+              activeAgent={activeAgent}
+              agentBusy={agentBusy}
+              onInviteAgent={onInviteAgentWithMode}
+              onSwitchMode={onSwitchAgentMode}
+              onDisconnectAgent={onDisconnectAgent}
+              onStopSpeech={onStopAgentSpeech}
+              agentVoiceMuted={agentVoiceMuted}
+              onToggleAgentVoiceMuted={onToggleAgentVoiceMuted}
+              isAgentPlayingAudio={isAgentPlayingAudio}
+              sttMode={sttMode}
+              onChangeSttMode={onChangeSttMode}
+              sttStatus={sttStatus}
+              interimCaption={interimCaption}
+              interimWakeDetected={interimWakeDetected}
+              segments={transcriptSegments}
+              latestHeartbeat={latestHeartbeat}
+              toolLogs={toolLogs}
+              toolProgress={toolProgress}
+              insights={meetingInsights}
+              talkTime={speakerTalkTime}
+              onInsightsChange={onInsightsChange}
+              onRefreshInsights={onRefreshInsights}
+              onSendManualUtterance={onSendManualUtterance}
+              ttsEngine={plushkinTtsEngine}
+              ttsVoice={plushkinTtsVoice}
+              canChangeVoice={canChangePlushkinVoice}
+              voiceChanging={plushkinVoiceChanging}
+              onChangeVoice={onChangePlushkinVoice}
+            />
+          </div>
         )}
 
         {/* Правая панель: Участники */}
         {rightPanel === "participants" && (
           <aside
             data-testid="participants-panel"
-            className="flex w-full max-w-xs shrink-0 flex-col border-l border-white/[0.08] bg-[#1E2023]"
+            className="fixed inset-0 z-40 pt-safe pb-safe sm:pt-0 sm:pb-0 sm:static sm:z-auto animate-lsm-slide-in-right flex w-full sm:max-w-xs shrink-0 flex-col border-l border-white/[0.08] bg-[#1E2023]"
           >
             <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">
               <span className="text-sm font-semibold text-white">
@@ -2869,7 +2941,7 @@ function MeetingWorkspace({
       {/* Нижняя панель управления (адаптивна под 360px+ мобильные и desktop) */}
       <footer
         ref={bottomBarRef}
-        className="relative flex shrink-0 items-end justify-center sm:justify-between gap-2 bg-[#18191B] px-2 sm:px-7 pb-3.5 sm:pb-4 pt-2.5 sm:pt-3"
+        className="lsm-cinema-dark relative flex shrink-0 items-end justify-center sm:justify-between gap-2 bg-[#18191B] px-2 sm:px-7 pb-3.5 sm:pb-4 pt-2.5 sm:pt-3"
       >
         {/* Левая группа: Поднять руку, Реакция */}
         <div className="flex items-center gap-1.5 sm:gap-6">
@@ -2882,7 +2954,7 @@ function MeetingWorkspace({
               aria-pressed={handRaised}
               onClick={toggleRaiseHand}
               disabled={connectionState !== ConnectionState.Connected}
-              title={handRaised ? "Опустить руку" : "Поднять руку"}
+              title={handRaised ? "Опустить руку (H)" : "Поднять руку (H)"}
               aria-label={handRaised ? "Опустить руку" : "Поднять руку"}
               className={`flex h-10 w-10 sm:h-12 sm:w-12 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40 cursor-pointer ${
                 handRaised
@@ -2902,7 +2974,7 @@ function MeetingWorkspace({
             {openPopover === "reactions" && (
               <div
                 data-testid="call-reactions-tray"
-                className="animate-lsm-pop absolute bottom-full left-0 z-50 mb-3 flex items-center gap-1 rounded-full border border-white/12 bg-[#25272A]/98 px-2.5 py-1.5 shadow-2xl shadow-black/75 backdrop-blur-xl"
+                className="animate-lsm-popover absolute bottom-full left-0 z-50 mb-3 flex items-center gap-1 rounded-full border border-white/15 bg-[#25272A] px-2.5 py-1.5 shadow-2xl shadow-black/80"
               >
                 {CALL_REACTION_EMOJIS.map((emoji) => (
                   <button
@@ -2971,13 +3043,17 @@ function MeetingWorkspace({
                 aria-pressed={isMicrophoneEnabled}
                 onClick={toggleMic}
                 disabled={micBusy || connectionState !== ConnectionState.Connected}
-                title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
-                className="relative inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full bg-[#36383B] px-2.5 sm:px-3.5 text-white hover:bg-[#44474B] transition active:scale-95 disabled:opacity-40 cursor-pointer"
+                title={isMicrophoneEnabled ? "Выключить микрофон (M)" : "Включить микрофон (M)"}
+                className={`relative inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full px-2.5 sm:px-3.5 transition active:scale-95 disabled:opacity-40 cursor-pointer ${
+                  isMicrophoneEnabled
+                    ? "bg-[#36383B] text-white hover:bg-[#44474B]"
+                    : "bg-rose-500/20 text-rose-200 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
+                }`}
               >
                 {isMicrophoneEnabled ? (
                   <Mic className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
                 ) : (
-                  <MicOff className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
+                  <MicOff className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-rose-200" />
                 )}
                 <span className="sr-only">
                   {isMicrophoneEnabled ? "Микрофон вкл" : "Микрофон выкл"}
@@ -3051,13 +3127,17 @@ function MeetingWorkspace({
                 aria-pressed={isCameraEnabled}
                 onClick={toggleCamera}
                 disabled={camBusy || connectionState !== ConnectionState.Connected}
-                title={isCameraEnabled ? "Выключить камеру" : "Включить камеру"}
-                className="inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full bg-[#36383B] px-2.5 sm:px-3.5 text-white hover:bg-[#44474B] transition active:scale-95 disabled:opacity-40 cursor-pointer"
+                title={isCameraEnabled ? "Выключить камеру (V)" : "Включить камеру (V)"}
+                className={`inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full px-2.5 sm:px-3.5 transition active:scale-95 disabled:opacity-40 cursor-pointer ${
+                  isCameraEnabled
+                    ? "bg-[#36383B] text-white hover:bg-[#44474B]"
+                    : "bg-rose-500/20 text-rose-200 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
+                }`}
               >
                 {isCameraEnabled ? (
                   <Video className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
                 ) : (
-                  <VideoOff className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
+                  <VideoOff className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-rose-200" />
                 )}
                 <span className="sr-only">
                   {isCameraEnabled ? "Камера вкл" : "Включить камеру"}
@@ -3115,7 +3195,7 @@ function MeetingWorkspace({
               aria-pressed={isScreenShareEnabled}
               onClick={toggleScreenShare}
               disabled={screenBusy || connectionState !== ConnectionState.Connected}
-              title={isScreenShareEnabled ? "Остановить демонстрацию" : "Демонстрация экрана"}
+              title={isScreenShareEnabled ? "Остановить демонстрацию (S)" : "Демонстрация экрана (S)"}
               className={`flex h-12 w-12 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40 cursor-pointer ${
                 isScreenShareEnabled
                   ? "bg-sky-500 text-white hover:bg-sky-400"
@@ -3159,7 +3239,7 @@ function MeetingWorkspace({
             {openPopover === "layout" && (
               <div
                 data-testid="layout-popover"
-                className="animate-lsm-pop absolute bottom-full right-0 z-50 mb-3 w-52 overflow-hidden rounded-2xl border border-white/10 bg-[#25272A]/98 p-1.5 text-zinc-100 shadow-2xl shadow-black/75 backdrop-blur-xl"
+                className="animate-lsm-popover absolute bottom-full right-0 z-50 mb-3 w-52 overflow-hidden rounded-2xl border border-white/15 bg-[#25272A] p-1.5 text-zinc-100 shadow-2xl shadow-black/80"
               >
                 <div className="px-2.5 py-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
                   Раскладка
@@ -3249,8 +3329,51 @@ function MeetingWorkspace({
             {openPopover === "more" && (
               <div
                 data-testid="more-menu-popover"
-                className="animate-lsm-pop absolute bottom-full right-0 z-50 mb-3 w-64 overflow-hidden rounded-2xl border border-white/10 bg-[#25272A]/98 p-1.5 text-zinc-100 shadow-2xl shadow-black/75 backdrop-blur-xl"
+                className="animate-lsm-popover absolute bottom-full right-0 z-50 mb-3 w-64 overflow-hidden rounded-2xl border border-white/15 bg-[#25272A] p-1.5 text-zinc-100 shadow-2xl shadow-black/80"
               >
+                <div className="sm:hidden">
+                  <div className="px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    Раскладка
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setViewMode("grid");
+                      setOpenPopover(null);
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition cursor-pointer ${
+                      viewMode === "grid"
+                        ? "bg-white/12 font-medium text-white"
+                        : "text-zinc-200 hover:bg-white/[0.08]"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <LayoutGrid className="h-4 w-4 text-zinc-300" />
+                      <span>Сетка</span>
+                    </span>
+                    {viewMode === "grid" && <Check className="h-3.5 w-3.5 text-emerald-400" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setViewMode("speaker");
+                      setOpenPopover(null);
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition cursor-pointer ${
+                      viewMode === "speaker"
+                        ? "bg-white/12 font-medium text-white"
+                        : "text-zinc-200 hover:bg-white/[0.08]"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <User className="h-4 w-4 text-zinc-300" />
+                      <span>Докладчик</span>
+                    </span>
+                    {viewMode === "speaker" && <Check className="h-3.5 w-3.5 text-emerald-400" />}
+                  </button>
+                  <div className="my-1 h-px bg-white/[0.08]" />
+                </div>
+
                 <button
                   type="button"
                   onClick={() => {

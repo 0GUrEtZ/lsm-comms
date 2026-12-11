@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Check,
   Copy,
@@ -24,6 +24,7 @@ import type {
   PublicUser,
 } from "@lsm/shared";
 import { getAvatarGradient, getInitials, getTagBadgeClass } from "../lib/uiHelpers";
+import { useModalA11y } from "../lib/useModalA11y";
 
 const ROLE_LABELS: Record<MemberRole, string> = {
   owner: "Владелец",
@@ -58,14 +59,9 @@ function ModalShell({
   icon: ReactNode;
   children: ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({ open, onClose, containerRef: dialogRef });
 
   if (!open) return null;
 
@@ -80,7 +76,10 @@ function ModalShell({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#060b12]/75 p-4 backdrop-blur-sm"
     >
-      <div className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl">
+      <div
+        ref={dialogRef}
+        className="animate-lsm-pop flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl"
+      >
         <div className="flex items-start justify-between gap-3 border-b border-white/[0.06] bg-[#131c26] px-5 py-4">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-sky-500/30 bg-sky-500/15 text-sky-400">

@@ -4,143 +4,502 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Выбор экрана или окна</title>
+    <script>
+      (function () {
+        function applyTheme(t) {
+          var theme = t === "light" ? "light" : "dark";
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.style.colorScheme = theme;
+        }
+        try {
+          applyTheme(new URLSearchParams(window.location.search).get("theme"));
+        } catch (_) {
+          applyTheme("dark");
+        }
+        window.__lsmApplyTheme = applyTheme;
+      })();
+    </script>
     <style>
       :root {
         color-scheme: dark;
+        --lsm-bg: #0e1621;
+        --lsm-surface: #17212b;
+        --lsm-surface-elevated: #1c2a3a;
+        --lsm-surface-control: #242f3d;
+        --lsm-surface-hover: #2e3b4c;
+        --lsm-thumb-bg: #0b111a;
+        --lsm-text: #f1f5f9;
+        --lsm-text-secondary: #cbd5e1;
+        --lsm-text-muted: #94a3b8;
+        --lsm-border: rgba(255, 255, 255, 0.08);
+        --lsm-border-strong: rgba(255, 255, 255, 0.14);
+        --lsm-accent: #3390ec;
+        --lsm-accent-hover: #2b82da;
+        --lsm-accent-border: rgba(56, 189, 248, 0.6);
+        --lsm-focus-ring: rgba(56, 189, 248, 0.55);
+        --lsm-shadow-elevated: 0 10px 24px rgba(0, 0, 0, 0.35);
+        --lsm-shimmer-base: rgba(148, 163, 184, 0.12);
+        --lsm-shimmer-highlight: rgba(226, 232, 240, 0.22);
+        --lsm-scroll-thumb: rgba(148, 163, 184, 0.24);
+        --lsm-scroll-thumb-hover: rgba(148, 163, 184, 0.42);
+        --lsm-switch-track: #242f3d;
+        --lsm-switch-thumb: #f8fafc;
       }
+
+      html[data-theme="light"] {
+        color-scheme: light;
+        --lsm-bg: #f1f5f9;
+        --lsm-surface: #ffffff;
+        --lsm-surface-elevated: #eff6ff;
+        --lsm-surface-control: #e2e8f0;
+        --lsm-surface-hover: #cbd5e1;
+        --lsm-thumb-bg: #e2e8f0;
+        --lsm-text: #0f172a;
+        --lsm-text-secondary: #334155;
+        --lsm-text-muted: #475569;
+        --lsm-border: rgba(15, 23, 42, 0.1);
+        --lsm-border-strong: rgba(15, 23, 42, 0.16);
+        --lsm-accent: #2280de;
+        --lsm-accent-hover: #1b6ec2;
+        --lsm-accent-border: rgba(34, 128, 222, 0.55);
+        --lsm-focus-ring: rgba(34, 128, 222, 0.45);
+        --lsm-shadow-elevated: 0 10px 24px rgba(15, 23, 42, 0.12);
+        --lsm-shimmer-base: rgba(15, 23, 42, 0.08);
+        --lsm-shimmer-highlight: rgba(15, 23, 42, 0.16);
+        --lsm-scroll-thumb: rgba(15, 23, 42, 0.2);
+        --lsm-scroll-thumb-hover: rgba(15, 23, 42, 0.36);
+        --lsm-switch-track: #cbd5e1;
+        --lsm-switch-thumb: #ffffff;
+      }
+
       * {
         box-sizing: border-box;
       }
+
+      .lsm-scroll {
+        scrollbar-width: thin;
+        scrollbar-color: var(--lsm-scroll-thumb) transparent;
+      }
+      .lsm-scroll::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      .lsm-scroll::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      .lsm-scroll::-webkit-scrollbar-thumb {
+        background-color: var(--lsm-scroll-thumb);
+        border-radius: 9999px;
+      }
+      .lsm-scroll::-webkit-scrollbar-thumb:hover {
+        background-color: var(--lsm-scroll-thumb-hover);
+      }
+
       body {
         margin: 0;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        background: #0e1621;
-        color: #f1f5f9;
+        background: var(--lsm-bg);
+        color: var(--lsm-text);
         display: flex;
         flex-direction: column;
         height: 100vh;
+        transition: background-color 0.18s ease, color 0.18s ease;
       }
+
       header {
-        padding: 16px 20px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-        background: #17212b;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--lsm-border);
+        background: var(--lsm-surface);
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
+        flex-wrap: wrap;
       }
+
+      .header-brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 0;
+      }
+
+      .logo {
+        width: 38px;
+        height: 38px;
+        border-radius: 11px;
+        background: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+      }
+
       h1 {
         margin: 0;
         font-size: 16px;
+        color: var(--lsm-text);
       }
+
       .sub {
         font-size: 12px;
-        color: #94a3b8;
+        color: var(--lsm-text-muted);
         margin-top: 2px;
       }
+
+      .header-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
       .tabs {
         display: flex;
         gap: 6px;
       }
+
       .tab {
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        background: #242f3d;
-        color: #cbd5e1;
+        border: 1px solid var(--lsm-border-strong);
+        background: var(--lsm-surface-control);
+        color: var(--lsm-text-secondary);
         border-radius: 8px;
         padding: 6px 12px;
         font-size: 12px;
+        font-weight: 500;
         cursor: pointer;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
       }
+
+      .tab:hover:not(.active) {
+        background: var(--lsm-surface-hover);
+        color: var(--lsm-text);
+      }
+
       .tab.active {
-        background: #3390ec;
-        border-color: #3390ec;
+        background: var(--lsm-accent);
+        border-color: var(--lsm-accent);
         color: #fff;
         font-weight: 600;
       }
+
+      .refresh-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border: 1px solid var(--lsm-border-strong);
+        background: var(--lsm-surface-control);
+        color: var(--lsm-text-secondary);
+        border-radius: 8px;
+        padding: 6px 10px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease,
+          opacity 0.15s ease;
+      }
+
+      .refresh-btn:hover:not(:disabled) {
+        background: var(--lsm-surface-hover);
+        color: var(--lsm-text);
+      }
+
+      .refresh-btn:disabled {
+        opacity: 0.65;
+        cursor: wait;
+      }
+
+      .refresh-icon {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+      }
+
+      .refresh-btn.loading .refresh-icon {
+        animation: lsm-spin 0.8s linear infinite;
+      }
+
+      @keyframes lsm-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
       main {
         flex: 1;
         overflow-y: auto;
         padding: 16px 20px;
       }
+
       .grid {
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
         gap: 12px;
       }
+
       .item {
-        border: 2px solid rgba(255, 255, 255, 0.08);
-        background: #17212b;
+        position: relative;
+        border: 2px solid var(--lsm-border);
+        background: var(--lsm-surface);
         border-radius: 12px;
         padding: 8px;
         cursor: pointer;
         text-align: left;
-        color: #f1f5f9;
-        transition: border-color 0.15s, transform 0.1s;
+        color: var(--lsm-text);
+        transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.15s ease,
+          box-shadow 0.15s ease;
       }
+
       .item:hover {
-        border-color: rgba(51, 144, 236, 0.6);
+        border-color: var(--lsm-accent-border);
+        transform: translateY(-2px);
+        box-shadow: var(--lsm-shadow-elevated);
       }
+
+      .item:focus-visible {
+        outline: none;
+        border-color: var(--lsm-accent);
+        transform: translateY(-2px);
+        box-shadow: 0 0 0 3px var(--lsm-focus-ring), var(--lsm-shadow-elevated);
+      }
+
       .item.selected {
-        border-color: #3390ec;
-        background: #1c2a3a;
+        border-color: var(--lsm-accent);
+        background: var(--lsm-surface-elevated);
+        box-shadow: 0 0 0 1px var(--lsm-accent), var(--lsm-shadow-elevated);
       }
-      .thumb {
+
+      .thumb-wrap {
+        position: relative;
         width: 100%;
         aspect-ratio: 16 / 10;
-        object-fit: cover;
         border-radius: 8px;
-        background: #0b111a;
+        overflow: hidden;
+        background: var(--lsm-thumb-bg);
       }
+
+      .thumb {
+        width: 100%;
+        height: 100%;
+        display: block;
+        object-fit: cover;
+      }
+
+      .selected-badge {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        width: 22px;
+        height: 22px;
+        border-radius: 9999px;
+        background: var(--lsm-accent);
+        color: #ffffff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+        opacity: 0;
+        transform: scale(0.75);
+        transition: opacity 0.15s ease, transform 0.15s ease;
+        pointer-events: none;
+      }
+
+      .item.selected .selected-badge {
+        opacity: 1;
+        transform: scale(1);
+      }
+
       .meta {
         display: flex;
         align-items: center;
         gap: 6px;
         margin-top: 8px;
       }
+
       .app-icon {
         width: 16px;
         height: 16px;
         border-radius: 4px;
         flex-shrink: 0;
       }
+
       .name {
         font-size: 12px;
+        font-weight: 500;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
+
+      /* Animated shimmer loading cards (never uses .item selector) */
+      .skeleton-card {
+        border: 2px solid var(--lsm-border);
+        background: var(--lsm-surface);
+        border-radius: 12px;
+        padding: 8px;
+        pointer-events: none;
+      }
+
+      .shimmer-block {
+        background-image: linear-gradient(
+          90deg,
+          var(--lsm-shimmer-base) 25%,
+          var(--lsm-shimmer-highlight) 50%,
+          var(--lsm-shimmer-base) 75%
+        );
+        background-size: 200% 100%;
+        animation: lsm-shimmer 1.5s ease-in-out infinite;
+      }
+
+      .skeleton-thumb {
+        width: 100%;
+        aspect-ratio: 16 / 10;
+        border-radius: 8px;
+      }
+
+      .skeleton-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+      }
+
+      .skeleton-icon {
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+        flex-shrink: 0;
+      }
+
+      .skeleton-text {
+        height: 12px;
+        flex: 1;
+        border-radius: 6px;
+      }
+
+      @keyframes lsm-shimmer {
+        0% {
+          background-position: 200% 0;
+        }
+        100% {
+          background-position: -200% 0;
+        }
+      }
+
+      .empty-state {
+        grid-column: 1 / -1;
+        background: var(--lsm-surface);
+        border: 1px solid var(--lsm-border);
+        border-radius: 14px;
+        padding: 24px;
+        text-align: center;
+      }
+
+      .empty-title {
+        font-size: 15px;
+        font-weight: 600;
+        margin-bottom: 8px;
+        color: var(--lsm-text);
+      }
+
+      .empty-desc {
+        font-size: 12px;
+        color: var(--lsm-text-muted);
+        line-height: 1.5;
+        margin-bottom: 14px;
+      }
+
       footer {
         padding: 12px 20px;
-        border-top: 1px solid rgba(255, 255, 255, 0.08);
-        background: #17212b;
+        border-top: 1px solid var(--lsm-border);
+        background: var(--lsm-surface);
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
       }
+
+      /* Sleek custom toggle switch preserving #audioCheckbox */
       .audio-toggle {
-        display: flex;
+        position: relative;
+        display: inline-flex;
         align-items: center;
-        gap: 8px;
+        gap: 10px;
         font-size: 12px;
-        color: #cbd5e1;
+        font-weight: 500;
+        color: var(--lsm-text-secondary);
         cursor: pointer;
+        user-select: none;
       }
+
+      .switch-input {
+        position: absolute;
+        opacity: 0;
+        width: 1px;
+        height: 1px;
+        margin: 0;
+        pointer-events: none;
+      }
+
+      .switch-track {
+        position: relative;
+        width: 36px;
+        height: 20px;
+        border-radius: 9999px;
+        background: var(--lsm-switch-track);
+        border: 1px solid var(--lsm-border-strong);
+        transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+        flex-shrink: 0;
+      }
+
+      .switch-thumb {
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 14px;
+        height: 14px;
+        border-radius: 9999px;
+        background: var(--lsm-switch-thumb);
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+        transition: transform 0.16s ease;
+      }
+
+      .switch-input:checked + .switch-track {
+        background: var(--lsm-accent);
+        border-color: var(--lsm-accent);
+      }
+
+      .switch-input:checked + .switch-track .switch-thumb {
+        transform: translateX(16px);
+      }
+
+      .switch-input:focus-visible + .switch-track {
+        box-shadow: 0 0 0 3px var(--lsm-focus-ring);
+      }
+
       .actions {
         display: flex;
         gap: 8px;
       }
+
       button.secondary {
-        background: #242f3d;
-        color: #e2e8f0;
-        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: var(--lsm-surface-control);
+        color: var(--lsm-text);
+        border: 1px solid var(--lsm-border-strong);
         border-radius: 10px;
         padding: 8px 14px;
         font-size: 13px;
+        font-weight: 500;
         cursor: pointer;
+        transition: background-color 0.15s ease;
       }
+
+      button.secondary:hover:not(:disabled) {
+        background: var(--lsm-surface-hover);
+      }
+
       button.primary {
-        background: #3390ec;
+        background: var(--lsm-accent);
         color: #fff;
         border: none;
         border-radius: 10px;
@@ -148,33 +507,98 @@
         font-size: 13px;
         font-weight: 600;
         cursor: pointer;
+        transition: background-color 0.15s ease, opacity 0.15s ease;
       }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--lsm-accent-hover);
+      }
+
       button.primary:disabled {
         opacity: 0.45;
         cursor: not-allowed;
+      }
+
+      .tab:focus-visible,
+      .refresh-btn:focus-visible,
+      button.primary:focus-visible,
+      button.secondary:focus-visible {
+        outline: 2px solid var(--lsm-focus-ring);
+        outline-offset: 2px;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
       }
     </style>
   </head>
   <body>
     <header>
-      <div>
-        <h1>Демонстрация экрана</h1>
-        <div class="sub">Выберите экран или окно для трансляции во встречу</div>
+      <div class="header-brand">
+        <div class="logo" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path
+              d="M4.5 6.75C4.5 5.23122 5.73122 4 7.25 4H16.75C18.2688 4 19.5 5.23122 19.5 6.75V13.75C19.5 15.2688 18.2688 16.5 16.75 16.5H10.6L6.65 19.65C6.14 20.06 5.4 19.69 5.4 19.04V16.43C4.85 15.96 4.5 15.26 4.5 14.48V6.75Z"
+              fill="rgba(255,255,255,0.16)"
+              stroke="#ffffff"
+              stroke-width="1.75"
+              stroke-linejoin="round"
+            />
+            <path d="M10.25 8.15L14.75 10.75L10.25 13.35V8.15Z" fill="#ffffff" />
+          </svg>
+        </div>
+        <div>
+          <h1>Демонстрация экрана</h1>
+          <div class="sub">Выберите экран или окно для трансляции во встречу</div>
+        </div>
       </div>
-      <div class="tabs">
-        <button type="button" class="tab active" data-kind="all">Все</button>
-        <button type="button" class="tab" data-kind="screen">Экраны</button>
-        <button type="button" class="tab" data-kind="window">Окна</button>
+      <div class="header-controls">
+        <div class="tabs">
+          <button type="button" class="tab active" data-kind="all">Все</button>
+          <button type="button" class="tab" data-kind="screen">Экраны</button>
+          <button type="button" class="tab" data-kind="window">Окна</button>
+        </div>
+        <button
+          type="button"
+          id="refreshBtn"
+          class="refresh-btn"
+          title="Обновить список экранов и окон"
+          aria-label="Обновить список экранов и окон"
+        >
+          <svg
+            class="refresh-icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+          <span>Обновить</span>
+        </button>
       </div>
     </header>
 
-    <main>
+    <main class="lsm-scroll">
       <div id="grid" class="grid"></div>
     </main>
 
     <footer>
-      <label class="audio-toggle">
-        <input id="audioCheckbox" type="checkbox" checked />
+      <label class="audio-toggle" for="audioCheckbox">
+        <input id="audioCheckbox" class="switch-input" type="checkbox" checked />
+        <span class="switch-track" aria-hidden="true">
+          <span class="switch-thumb"></span>
+        </span>
         <span>Передавать системный звук</span>
       </label>
 
@@ -188,35 +612,88 @@
       let allSources = [];
       let filterKind = "all";
       let selectedId = null;
+      let isLoading = true;
 
       const grid = document.getElementById("grid");
       const shareBtn = document.getElementById("shareBtn");
       const cancelBtn = document.getElementById("cancelBtn");
+      const refreshBtn = document.getElementById("refreshBtn");
       const audioCheckbox = document.getElementById("audioCheckbox");
 
+      function renderLoading() {
+        grid.innerHTML = "";
+        grid.setAttribute("aria-busy", "true");
+        for (let i = 0; i < 6; i++) {
+          const card = document.createElement("div");
+          card.className = "skeleton-card";
+          card.setAttribute("aria-hidden", "true");
+
+          const thumb = document.createElement("div");
+          thumb.className = "shimmer-block skeleton-thumb";
+          card.appendChild(thumb);
+
+          const meta = document.createElement("div");
+          meta.className = "skeleton-meta";
+
+          const icon = document.createElement("div");
+          icon.className = "shimmer-block skeleton-icon";
+          meta.appendChild(icon);
+
+          const text = document.createElement("div");
+          text.className = "shimmer-block skeleton-text";
+          meta.appendChild(text);
+
+          card.appendChild(meta);
+          grid.appendChild(card);
+        }
+      }
+
+      function setLoadingState(loading) {
+        isLoading = loading;
+        refreshBtn.disabled = loading;
+        refreshBtn.classList.toggle("loading", loading);
+        refreshBtn.setAttribute("aria-busy", loading ? "true" : "false");
+        if (loading) {
+          shareBtn.disabled = true;
+          renderLoading();
+        } else {
+          grid.removeAttribute("aria-busy");
+        }
+      }
+
       function render() {
+        if (isLoading) {
+          renderLoading();
+          return;
+        }
+
         const filtered =
           filterKind === "all" ? allSources : allSources.filter((s) => s.kind === filterKind);
 
         grid.innerHTML = "";
         if (filtered.length === 0) {
           const box = document.createElement("div");
-          box.style.gridColumn = "1 / -1";
-          box.style.background = "#17212b";
-          box.style.border = "1px solid rgba(255,255,255,0.08)";
-          box.style.borderRadius = "14px";
-          box.style.padding = "24px";
-          box.style.textAlign = "center";
-          box.innerHTML =
-            '<div style="font-size:15px;font-weight:600;margin-bottom:8px;">Нет доступных источников экрана</div>' +
-            '<div style="font-size:12px;color:#94a3b8;line-height:1.5;margin-bottom:14px;">' +
-            (window.__pickerError
-              ? `Система ограничила захват экрана (${window.__pickerError}). `
-              : "") +
-            "Разрешите LSM.Comms доступ к записи экрана в Системных настройках и повторите попытку.</div>";
+          box.className = "empty-state";
+
+          const title = document.createElement("div");
+          title.className = "empty-title";
+          title.textContent = "Нет доступных источников экрана";
+          box.appendChild(title);
+
+          const desc = document.createElement("div");
+          desc.className = "empty-desc";
+          const prefix = window.__pickerError
+            ? `Система ограничила захват экрана (${window.__pickerError}). `
+            : "";
+          desc.textContent =
+            prefix +
+            "Разрешите LSM.Comms доступ к записи экрана в Системных настройках и повторите попытку.";
+          box.appendChild(desc);
+
           if (window.__pickerPlatform === "darwin") {
             const sysBtn = document.createElement("button");
             sysBtn.type = "button";
+            sysBtn.id = "sysSettingsBtn";
             sysBtn.className = "primary";
             sysBtn.textContent = "Открыть настройки macOS";
             sysBtn.onclick = () => window.lsmScreenPicker.openSystemSettings();
@@ -225,10 +702,13 @@
           grid.appendChild(box);
           return;
         }
+
         for (const src of filtered) {
           const btn = document.createElement("button");
           btn.type = "button";
+          btn.dataset.sourceId = src.id;
           btn.className = "item" + (src.id === selectedId ? " selected" : "");
+          btn.setAttribute("aria-pressed", src.id === selectedId ? "true" : "false");
           btn.onclick = () => {
             selectedId = src.id;
             shareBtn.disabled = false;
@@ -239,10 +719,23 @@
             void window.lsmScreenPicker.selectSource(selectedId, audioCheckbox.checked);
           };
 
+          const thumbWrap = document.createElement("div");
+          thumbWrap.className = "thumb-wrap";
+
           const img = document.createElement("img");
           img.className = "thumb";
           img.src = src.thumbnailDataUrl;
-          btn.appendChild(img);
+          img.alt = "";
+          thumbWrap.appendChild(img);
+
+          const badge = document.createElement("span");
+          badge.className = "selected-badge";
+          badge.setAttribute("aria-hidden", "true");
+          badge.innerHTML =
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+          thumbWrap.appendChild(badge);
+
+          btn.appendChild(thumbWrap);
 
           const meta = document.createElement("div");
           meta.className = "meta";
@@ -250,6 +743,7 @@
             const icon = document.createElement("img");
             icon.className = "app-icon";
             icon.src = src.appIconDataUrl;
+            icon.alt = "";
             meta.appendChild(icon);
           }
           const name = document.createElement("span");
@@ -262,6 +756,33 @@
         }
       }
 
+      async function loadSources() {
+        setLoadingState(true);
+        try {
+          const data = await window.lsmScreenPicker.getSources();
+          if (data && !Array.isArray(data) && data.theme && window.__lsmApplyTheme) {
+            window.__lsmApplyTheme(data.theme);
+          }
+          allSources = Array.isArray(data) ? data : data.sources || [];
+          window.__pickerError = Array.isArray(data) ? null : data.permissionError || null;
+          window.__pickerPlatform = Array.isArray(data) ? "" : data.platform || "";
+
+          const stillExists = selectedId && allSources.some((s) => s.id === selectedId);
+          if (!stillExists) {
+            selectedId = allSources.length > 0 ? allSources[0].id : null;
+          }
+          shareBtn.disabled = !selectedId;
+        } catch (err) {
+          allSources = [];
+          selectedId = null;
+          shareBtn.disabled = true;
+          window.__pickerError = err instanceof Error ? err.message : "Ошибка получения экранов";
+        } finally {
+          setLoadingState(false);
+          render();
+        }
+      }
+
       document.querySelectorAll(".tab").forEach((tab) => {
         tab.addEventListener("click", () => {
           filterKind = tab.getAttribute("data-kind") || "all";
@@ -271,8 +792,13 @@
         });
       });
 
+      refreshBtn.addEventListener("click", () => {
+        if (isLoading) return;
+        void loadSources();
+      });
+
       shareBtn.addEventListener("click", () => {
-        if (!selectedId) return;
+        if (isLoading || !selectedId) return;
         void window.lsmScreenPicker.selectSource(selectedId, audioCheckbox.checked);
       });
 
@@ -280,19 +806,37 @@
         void window.lsmScreenPicker.cancel();
       });
 
-      async function init() {
-        const data = await window.lsmScreenPicker.getSources();
-        allSources = Array.isArray(data) ? data : data.sources || [];
-        window.__pickerError = Array.isArray(data) ? null : data.permissionError || null;
-        window.__pickerPlatform = Array.isArray(data) ? "" : data.platform || "";
-        if (allSources.length > 0) {
-          selectedId = allSources[0].id;
-          shareBtn.disabled = false;
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          void window.lsmScreenPicker.cancel();
+          return;
         }
-        render();
-      }
 
-      void init();
+        if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          const target = e.target;
+          if (target instanceof HTMLElement) {
+            if (target.classList.contains("item")) {
+              if (isLoading) return;
+              const focusedId = target.dataset.sourceId || selectedId;
+              if (!focusedId) return;
+              e.preventDefault();
+              selectedId = focusedId;
+              void window.lsmScreenPicker.selectSource(selectedId, audioCheckbox.checked);
+              return;
+            }
+            if (target.tagName === "BUTTON" || target.tagName === "A") {
+              return;
+            }
+          }
+          if (!isLoading && selectedId && !shareBtn.disabled) {
+            e.preventDefault();
+            void window.lsmScreenPicker.selectSource(selectedId, audioCheckbox.checked);
+          }
+        }
+      });
+
+      void loadSources();
     </script>
   </body>
 </html>

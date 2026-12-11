@@ -27,7 +27,7 @@ import {
   saveServerUrl,
   saveToken,
 } from "./storage";
-import { COLORS } from "./theme";
+import { ThemeProvider, useAppTheme, type ThemePalette } from "./theme";
 import type {
   ActiveCallState,
   CalendarEventDTO,
@@ -122,6 +122,18 @@ function extractMeetingSlugFromUrl(rawUrl: string): string | null {
 }
 
 export default function App() {
+  return (
+    <ThemeProvider>
+      <SafeAreaProvider>
+        <AppContent />
+      </SafeAreaProvider>
+    </ThemeProvider>
+  );
+}
+
+function AppContent() {
+  const { mode, colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [booting, setBooting] = useState(true);
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
   const [token, setToken] = useState<string | null>(null);
@@ -988,72 +1000,84 @@ export default function App() {
   };
 
   return (
-    <SafeAreaProvider>
-      <SafeAreaView style={styles.safeArea} edges={["top", "bottom"]}>
-        <StatusBar style="light" />
+    <SafeAreaView style={styles.safeArea} edges={["top", "bottom"]}>
+      <StatusBar style={mode === "dark" ? "light" : "dark"} />
 
-        {booting ? (
-          <View style={styles.bootCenter}>
-            <ActivityIndicator color={COLORS.primary} size="large" />
-            <Text style={styles.bootText}>Запуск LSM.Comms...</Text>
-          </View>
-        ) : token && !user && offlineStartupPending ? (
-          <View style={styles.offlineCenter}>
-            <Ionicons name="cloud-offline-outline" size={44} color={COLORS.warning} />
-            <Text style={styles.offlineTitle}>Нет сети</Text>
-            <Text style={styles.offlineDesc}>
-              Не удалось проверить сессию на сервере. Сохранённый вход сохранён — повторите
-              подключение, когда появится интернет.
-            </Text>
+      {booting ? (
+        <View style={styles.bootCenter}>
+          <ActivityIndicator color={colors.primary} size="large" />
+          <Text style={styles.bootText}>Запуск LSM.Comms...</Text>
+        </View>
+      ) : token && !user && offlineStartupPending ? (
+        <View style={styles.offlineCenter}>
+          <Ionicons name="cloud-offline-outline" size={44} color={colors.warning} />
+          <Text style={styles.offlineTitle}>Нет сети</Text>
+          <Text style={styles.offlineDesc}>
+            Не удалось проверить сессию на сервере. Сохранённый вход сохранён — повторите
+            подключение, когда появится интернет.
+          </Text>
+          <Pressable
+            style={({ pressed }) => [
+              styles.offlineRetryBtn,
+              offlineRetryBusy && { opacity: 0.6 },
+              pressed && { opacity: 0.72 },
+            ]}
+            disabled={offlineRetryBusy}
+            onPress={() => void bootstrapAuth()}
+          >
+            {offlineRetryBusy ? (
+              <ActivityIndicator color="#111827" size="small" />
+            ) : (
+              <Text style={styles.offlineRetryBtnText}>Нет сети — Повторить</Text>
+            )}
+          </Pressable>
+          <Pressable
+            style={({ pressed }) => [styles.offlineLogoutBtn, pressed && { opacity: 0.72 }]}
+            onPress={() => void handleLogout()}
+          >
+            <Text style={styles.offlineLogoutText}>Войти в другой аккаунт</Text>
+          </Pressable>
+        </View>
+      ) : !token || !user ? (
+        <View style={styles.mainWrap}>
+          {globalError && (
             <Pressable
-              style={[styles.offlineRetryBtn, offlineRetryBusy && { opacity: 0.6 }]}
+              style={({ pressed }) => [styles.errorBanner, pressed && { opacity: 0.72 }]}
+              onPress={() => setGlobalError(null)}
+            >
+              <Text style={styles.errorText}>{globalError}</Text>
+            </Pressable>
+          )}
+          <AuthScreen
+            initialServerUrl={serverUrl}
+            onAuthenticated={(p) => {
+              setGlobalError(null);
+              void handleAuthenticated(p);
+            }}
+          />
+        </View>
+      ) : (
+        <View style={styles.mainWrap}>
+          {offlineStartupPending && (
+            <Pressable
+              style={({ pressed }) => [styles.offlineBanner, pressed && { opacity: 0.72 }]}
               disabled={offlineRetryBusy}
               onPress={() => void bootstrapAuth()}
             >
-              {offlineRetryBusy ? (
-                <ActivityIndicator color="#111827" size="small" />
-              ) : (
-                <Text style={styles.offlineRetryBtnText}>Нет сети — Повторить</Text>
-              )}
+              <Ionicons name="cloud-offline-outline" size={14} color={colors.warningBannerText} />
+              <Text style={styles.offlineBannerText}>
+                {offlineRetryBusy ? "Подключение..." : "Нет сети — Повторить"}
+              </Text>
             </Pressable>
-            <Pressable style={styles.offlineLogoutBtn} onPress={() => void handleLogout()}>
-              <Text style={styles.offlineLogoutText}>Войти в другой аккаунт</Text>
+          )}
+          {globalError && (
+            <Pressable
+              style={({ pressed }) => [styles.errorBanner, pressed && { opacity: 0.72 }]}
+              onPress={() => setGlobalError(null)}
+            >
+              <Text style={styles.errorText}>{globalError}</Text>
             </Pressable>
-          </View>
-        ) : !token || !user ? (
-          <View style={styles.mainWrap}>
-            {globalError && (
-              <Pressable style={styles.errorBanner} onPress={() => setGlobalError(null)}>
-                <Text style={styles.errorText}>{globalError}</Text>
-              </Pressable>
-            )}
-            <AuthScreen
-              initialServerUrl={serverUrl}
-              onAuthenticated={(p) => {
-                setGlobalError(null);
-                void handleAuthenticated(p);
-              }}
-            />
-          </View>
-        ) : (
-          <View style={styles.mainWrap}>
-            {offlineStartupPending && (
-              <Pressable
-                style={styles.offlineBanner}
-                disabled={offlineRetryBusy}
-                onPress={() => void bootstrapAuth()}
-              >
-                <Ionicons name="cloud-offline-outline" size={14} color="#fef3c7" />
-                <Text style={styles.offlineBannerText}>
-                  {offlineRetryBusy ? "Подключение..." : "Нет сети — Повторить"}
-                </Text>
-              </Pressable>
-            )}
-            {globalError && (
-              <Pressable style={styles.errorBanner} onPress={() => setGlobalError(null)}>
-                <Text style={styles.errorText}>{globalError}</Text>
-              </Pressable>
-            )}
+          )}
 
             {selectedConversation ? (
               <ChatDetailScreen
@@ -1158,14 +1182,14 @@ export default function App() {
                 <View style={styles.tabBar}>
                   <Pressable
                     testID="mobile-tab-chats"
-                    style={styles.tabItem}
+                    style={({ pressed }) => [styles.tabItem, pressed && { opacity: 0.72 }]}
                     onPress={() => setActiveTab("chats")}
                   >
                     <View>
                       <Ionicons
                         name={activeTab === "chats" ? "chatbubbles" : "chatbubbles-outline"}
                         size={22}
-                        color={activeTab === "chats" ? COLORS.primary : COLORS.textMuted}
+                        color={activeTab === "chats" ? colors.primary : colors.textMuted}
                       />
                       {totalUnread > 0 && (
                         <View style={styles.tabBadge}>
@@ -1182,13 +1206,13 @@ export default function App() {
 
                   <Pressable
                     testID="mobile-tab-contacts"
-                    style={styles.tabItem}
+                    style={({ pressed }) => [styles.tabItem, pressed && { opacity: 0.72 }]}
                     onPress={() => setActiveTab("contacts")}
                   >
                     <Ionicons
                       name={activeTab === "contacts" ? "people" : "people-outline"}
                       size={22}
-                      color={activeTab === "contacts" ? COLORS.primary : COLORS.textMuted}
+                      color={activeTab === "contacts" ? colors.primary : colors.textMuted}
                     />
                     <Text
                       style={[styles.tabLabel, activeTab === "contacts" && styles.tabLabelActive]}
@@ -1199,13 +1223,13 @@ export default function App() {
 
                   <Pressable
                     testID="mobile-tab-meetings"
-                    style={styles.tabItem}
+                    style={({ pressed }) => [styles.tabItem, pressed && { opacity: 0.72 }]}
                     onPress={() => setActiveTab("meetings")}
                   >
                     <Ionicons
                       name={activeTab === "meetings" ? "videocam" : "videocam-outline"}
                       size={22}
-                      color={activeTab === "meetings" ? COLORS.primary : COLORS.textMuted}
+                      color={activeTab === "meetings" ? colors.primary : colors.textMuted}
                     />
                     <Text
                       style={[styles.tabLabel, activeTab === "meetings" && styles.tabLabelActive]}
@@ -1216,13 +1240,13 @@ export default function App() {
 
                   <Pressable
                     testID="mobile-tab-settings"
-                    style={styles.tabItem}
+                    style={({ pressed }) => [styles.tabItem, pressed && { opacity: 0.72 }]}
                     onPress={() => setActiveTab("settings")}
                   >
                     <Ionicons
                       name={activeTab === "settings" ? "settings" : "settings-outline"}
                       size={22}
-                      color={activeTab === "settings" ? COLORS.primary : COLORS.textMuted}
+                      color={activeTab === "settings" ? colors.primary : colors.textMuted}
                     />
                     <Text
                       style={[styles.tabLabel, activeTab === "settings" && styles.tabLabelActive]}
@@ -1267,70 +1291,70 @@ export default function App() {
           mandatory={Boolean(updateCheck?.mandatory)}
           onDismiss={() => setUpdateModalOpen(false)}
         />
-      </SafeAreaView>
-    </SafeAreaProvider>
+    </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: COLORS.bg },
-  bootCenter: { flex: 1, alignItems: "center", justifyContent: "center", gap: 12 },
-  bootText: { color: COLORS.textMuted, fontSize: 13 },
-  mainWrap: { flex: 1 },
-  errorBanner: {
-    backgroundColor: "rgba(244,63,94,0.2)",
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-  },
-  errorText: { color: "#fecdd3", fontSize: 12, textAlign: "center" },
-  offlineBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    backgroundColor: "#78350f",
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-  },
-  offlineBannerText: { color: "#fef3c7", fontSize: 12, fontWeight: "600" },
-  offlineCenter: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 28,
-    gap: 12,
-  },
-  offlineTitle: { color: COLORS.text, fontSize: 18, fontWeight: "700" },
-  offlineDesc: { color: COLORS.textMuted, fontSize: 13, textAlign: "center", lineHeight: 19 },
-  offlineRetryBtn: {
-    backgroundColor: COLORS.warning,
-    borderRadius: 12,
-    paddingHorizontal: 20,
-    paddingVertical: 12,
-    minWidth: 200,
-    alignItems: "center",
-  },
-  offlineRetryBtnText: { color: "#111827", fontSize: 14, fontWeight: "700" },
-  offlineLogoutBtn: { paddingVertical: 8, paddingHorizontal: 12 },
-  offlineLogoutText: { color: COLORS.textMuted, fontSize: 13 },
-  tabBar: {
-    flexDirection: "row",
-    backgroundColor: COLORS.surface,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-    paddingVertical: 6,
-  },
-  tabItem: { flex: 1, alignItems: "center", justifyContent: "center", gap: 2 },
-  tabLabel: { color: COLORS.textMuted, fontSize: 10, fontWeight: "500" },
-  tabLabelActive: { color: COLORS.primary, fontWeight: "700" },
-  tabBadge: {
-    position: "absolute",
-    top: -4,
-    right: -10,
-    backgroundColor: COLORS.primary,
-    borderRadius: 999,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-  },
-  tabBadgeText: { color: "#fff", fontSize: 9, fontWeight: "700" },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    safeArea: { flex: 1, backgroundColor: colors.bg },
+    bootCenter: { flex: 1, alignItems: "center", justifyContent: "center", gap: 12 },
+    bootText: { color: colors.textMuted, fontSize: 13 },
+    mainWrap: { flex: 1 },
+    errorBanner: {
+      backgroundColor: colors.dangerSurface,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+    },
+    errorText: { color: colors.dangerText, fontSize: 12, textAlign: "center" },
+    offlineBanner: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 6,
+      backgroundColor: colors.warningBannerBg,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+    },
+    offlineBannerText: { color: colors.warningBannerText, fontSize: 12, fontWeight: "600" },
+    offlineCenter: {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      paddingHorizontal: 28,
+      gap: 12,
+    },
+    offlineTitle: { color: colors.text, fontSize: 18, fontWeight: "700" },
+    offlineDesc: { color: colors.textMuted, fontSize: 13, textAlign: "center", lineHeight: 19 },
+    offlineRetryBtn: {
+      backgroundColor: colors.warning,
+      borderRadius: 12,
+      paddingHorizontal: 20,
+      paddingVertical: 12,
+      minWidth: 200,
+      alignItems: "center",
+    },
+    offlineRetryBtnText: { color: "#111827", fontSize: 14, fontWeight: "700" },
+    offlineLogoutBtn: { paddingVertical: 8, paddingHorizontal: 12 },
+    offlineLogoutText: { color: colors.textMuted, fontSize: 13 },
+    tabBar: {
+      flexDirection: "row",
+      backgroundColor: colors.surface,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+      paddingVertical: 6,
+    },
+    tabItem: { flex: 1, alignItems: "center", justifyContent: "center", gap: 2, minHeight: 44 },
+    tabLabel: { color: colors.textMuted, fontSize: 10, fontWeight: "500" },
+    tabLabelActive: { color: colors.primary, fontWeight: "700" },
+    tabBadge: {
+      position: "absolute",
+      top: -4,
+      right: -10,
+      backgroundColor: colors.primary,
+      borderRadius: 999,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+    },
+    tabBadgeText: { color: "#fff", fontSize: 9, fontWeight: "700" },
+  });

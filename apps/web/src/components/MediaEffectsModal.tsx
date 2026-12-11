@@ -28,6 +28,7 @@ import {
   type NoiseSuppressionMode,
   type PreJoinMediaConfig,
 } from "../lib/mediaStudio";
+import { useModalA11y } from "../lib/useModalA11y";
 
 export interface MediaEffectsModalProps {
   open: boolean;
@@ -75,6 +76,7 @@ export function MediaEffectsModal({
   );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   const {
     audioInputs,
@@ -86,19 +88,12 @@ export function MediaEffectsModal({
 
   const audioLevel = useAudioLevel(open ? micStreamTrack : null, open && micEnabled);
 
+  useModalA11y({ open, onClose, containerRef: dialogRef });
+
   useEffect(() => {
     if (!open) return;
     void refreshDevices();
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, onClose, refreshDevices]);
+  }, [open, refreshDevices]);
 
   if (!open) return null;
 
@@ -186,12 +181,18 @@ export function MediaEffectsModal({
         }
       }}
     >
-      <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 text-zinc-100 shadow-2xl">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={showLobbyControl ? "Настройки встречи и устройств" : "Эффекты фона и устройства"}
+        className="lsm-scroll animate-lsm-pop w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+      >
         {/* Header */}
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zinc-800 bg-zinc-900/95 px-5 py-4 backdrop-blur">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-white/[0.08] bg-[#17212b]/95 px-5 py-4 backdrop-blur">
           <div className="flex items-center gap-2.5">
-            <SlidersHorizontal className="h-4 w-4 text-indigo-400" />
-            <h2 className="text-base font-semibold text-zinc-100">
+            <SlidersHorizontal className="h-4 w-4 text-sky-400" />
+            <h2 className="text-base font-semibold text-white">
               {showLobbyControl ? "Настройки встречи и устройств" : "Эффекты фона и устройства"}
             </h2>
           </div>
@@ -199,7 +200,7 @@ export function MediaEffectsModal({
             type="button"
             onClick={onClose}
             aria-label="Закрыть"
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 transition cursor-pointer"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white transition cursor-pointer"
           >
             <X className="h-5 w-5" />
           </button>
@@ -208,17 +209,17 @@ export function MediaEffectsModal({
         <div className="p-5 space-y-5">
           {/* Meeting access & waiting room section (host only) */}
           {showLobbyControl && onToggleLobby && (
-            <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
-              <div className="flex items-center gap-2 text-sm font-medium text-zinc-200">
+            <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#0e1621]/75 p-4">
+              <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
                 <Shield className="h-4 w-4 text-amber-400" />
                 Безопасность встречи
               </div>
               <div className="flex items-center justify-between gap-3">
                 <div className="space-y-0.5">
-                  <div className="text-sm font-medium text-zinc-100">
+                  <div className="text-sm font-medium text-slate-100">
                     Комната ожидания (лобби)
                   </div>
-                  <div className="text-xs text-zinc-400">
+                  <div className="text-xs text-slate-400">
                     Внешние гости ожидают ручного подтверждения от организатора перед входом
                   </div>
                 </div>
@@ -230,7 +231,7 @@ export function MediaEffectsModal({
                   disabled={lobbyBusy}
                   onClick={onToggleLobby}
                   className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-50 cursor-pointer ${
-                    lobbyEnabled ? "bg-amber-500 justify-end" : "bg-zinc-700 justify-start"
+                    lobbyEnabled ? "bg-amber-500 justify-end" : "bg-[#242f3d] justify-start"
                   }`}
                 >
                   <span className="h-5 w-5 rounded-full bg-white shadow" />
@@ -239,14 +240,14 @@ export function MediaEffectsModal({
             </div>
           )}
           {/* Background effects section */}
-          <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+          <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#0e1621]/75 p-4">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm font-medium text-zinc-200">
-                <Sparkles className="h-4 w-4 text-indigo-400" />
+              <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
+                <Sparkles className="h-4 w-4 text-sky-400" />
                 Фон и размытие
               </div>
               {effectBusy && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-indigo-300">
+                <span className="inline-flex items-center gap-1.5 text-xs text-sky-300">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   Применяется...
                 </span>
@@ -267,8 +268,8 @@ export function MediaEffectsModal({
                 }
                 className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                   activeEffect.mode === "none"
-                    ? "border-indigo-500 bg-indigo-600 text-white"
-                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                    ? "border-[#3390ec] bg-[#3390ec] text-white"
+                    : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                 }`}
               >
                 Без эффекта
@@ -286,8 +287,8 @@ export function MediaEffectsModal({
                 }
                 className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                   activeEffect.mode === "blur" && activeEffect.blurRadius <= 14
-                    ? "border-indigo-500 bg-indigo-600 text-white"
-                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                    ? "border-[#3390ec] bg-[#3390ec] text-white"
+                    : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                 }`}
               >
                 Размытие
@@ -305,8 +306,8 @@ export function MediaEffectsModal({
                 }
                 className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                   activeEffect.mode === "blur" && activeEffect.blurRadius > 14
-                    ? "border-indigo-500 bg-indigo-600 text-white"
-                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                    ? "border-[#3390ec] bg-[#3390ec] text-white"
+                    : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                 }`}
               >
                 Сильное
@@ -316,8 +317,8 @@ export function MediaEffectsModal({
                 onClick={() => fileInputRef.current?.click()}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                   activeEffect.mode === "image" && activeEffect.presetId === "custom"
-                    ? "border-indigo-500 bg-indigo-600 text-white"
-                    : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                    ? "border-[#3390ec] bg-[#3390ec] text-white"
+                    : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                 }`}
               >
                 <Upload className="h-3.5 w-3.5" />
@@ -353,8 +354,8 @@ export function MediaEffectsModal({
                     }
                     className={`group relative overflow-hidden rounded-lg border text-left transition cursor-pointer ${
                       selected
-                        ? "border-indigo-500 ring-2 ring-indigo-500/40"
-                        : "border-zinc-800 hover:border-zinc-600"
+                        ? "border-[#3390ec] ring-2 ring-sky-500/40"
+                        : "border-white/10 hover:border-white/25"
                     }`}
                   >
                     <img
@@ -363,12 +364,12 @@ export function MediaEffectsModal({
                       className="aspect-video w-full object-cover"
                     />
                     <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent px-2 py-1">
-                      <span className="block truncate text-[11px] font-medium text-zinc-100">
+                      <span className="block truncate text-[11px] font-medium text-slate-100">
                         {bg.label}
                       </span>
                     </div>
                     {selected && (
-                      <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600 text-white shadow">
+                      <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#3390ec] text-white shadow">
                         <Check className="h-3 w-3" />
                       </span>
                     )}
@@ -391,8 +392,8 @@ export function MediaEffectsModal({
                   }
                   className={`relative h-10 w-16 overflow-hidden rounded-md border transition cursor-pointer ${
                     activeEffect.mode === "image" && activeEffect.presetId === "custom"
-                      ? "border-indigo-500 ring-2 ring-indigo-500/40"
-                      : "border-zinc-700"
+                      ? "border-[#3390ec] ring-2 ring-sky-500/40"
+                      : "border-white/10"
                   }`}
                 >
                   <img
@@ -401,7 +402,7 @@ export function MediaEffectsModal({
                     className="h-full w-full object-cover"
                   />
                 </button>
-                <span className="text-xs text-zinc-400">Пользовательский фон</span>
+                <span className="text-xs text-slate-400">Пользовательский фон</span>
               </div>
             )}
 
@@ -416,19 +417,19 @@ export function MediaEffectsModal({
           {/* Live Microphone Level Meter */}
           <div
             data-testid="modal-mic-meter"
-            className="flex items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-950/60 px-4 py-3"
+            className="flex items-center justify-between gap-4 rounded-xl border border-white/[0.08] bg-[#0e1621]/75 px-4 py-3"
           >
             <div className="flex items-center gap-2.5 min-w-0">
               {micEnabled ? (
                 <Mic
                   className={`h-4 w-4 shrink-0 ${
-                    audioLevel.isSpeaking ? "text-emerald-400" : "text-zinc-400"
+                    audioLevel.isSpeaking ? "text-emerald-400" : "text-slate-400"
                   }`}
                 />
               ) : (
-                <MicOff className="h-4 w-4 shrink-0 text-zinc-500" />
+                <MicOff className="h-4 w-4 shrink-0 text-slate-400" />
               )}
-              <span className={`text-xs ${micEnabled ? "text-zinc-300" : "text-zinc-500"}`}>
+              <span className={`text-xs ${micEnabled ? "text-slate-300" : "text-slate-400"}`}>
                 {micEnabled
                   ? micStreamTrack
                     ? "Уровень микрофона в реальном времени"
@@ -450,7 +451,7 @@ export function MediaEffectsModal({
                         ? val > 0.65
                           ? "bg-amber-400"
                           : "bg-emerald-400"
-                        : "bg-zinc-700"
+                        : "bg-[#242f3d]"
                     }`}
                   />
                 );
@@ -459,11 +460,11 @@ export function MediaEffectsModal({
           </div>
 
           {/* Device selectors */}
-          <div className="space-y-3.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
+          <div className="space-y-3.5 rounded-xl border border-white/[0.08] bg-[#0e1621]/75 p-4">
             <div className="space-y-1">
               <label
                 htmlFor="modal-camera-select"
-                className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+                className="flex items-center gap-1.5 text-xs font-medium text-slate-400"
               >
                 <Camera className="h-3.5 w-3.5" />
                 Камера
@@ -475,7 +476,7 @@ export function MediaEffectsModal({
                 onChange={(e) =>
                   commitConfig({ ...config, videoInputDeviceId: e.target.value })
                 }
-                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
               >
                 <option value="">По умолчанию</option>
                 {videoInputs.map((dev, idx) => (
@@ -489,7 +490,7 @@ export function MediaEffectsModal({
             <div className="space-y-1">
               <label
                 htmlFor="modal-mic-select"
-                className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+                className="flex items-center gap-1.5 text-xs font-medium text-slate-400"
               >
                 <Mic className="h-3.5 w-3.5" />
                 Микрофон
@@ -501,7 +502,7 @@ export function MediaEffectsModal({
                 onChange={(e) =>
                   commitConfig({ ...config, audioInputDeviceId: e.target.value })
                 }
-                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
               >
                 <option value="">По умолчанию</option>
                 {audioInputs.map((dev, idx) => (
@@ -515,17 +516,17 @@ export function MediaEffectsModal({
             {/* Noise suppression */}
             <div
               data-testid="modal-noise-suppression-section"
-              className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3"
+              className="space-y-2 rounded-lg border border-white/[0.08] bg-[#17212b]/80 p-3"
             >
               <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
                   <AudioLines className="h-3.5 w-3.5 text-emerald-400" />
                   Шумоподавление микрофона
                 </span>
                 {noiseBusy ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
                 ) : (
-                  <span className="text-[11px] text-zinc-400">
+                  <span className="text-[11px] text-slate-400">
                     {activeNoise.mode === "off"
                       ? "Выкл"
                       : activeNoise.mode === "standard"
@@ -553,7 +554,7 @@ export function MediaEffectsModal({
                       className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
                         selected
                           ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/50"
-                          : "bg-zinc-800/80 text-zinc-300 hover:bg-zinc-800"
+                          : "bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                       }`}
                     >
                       {item.label}
@@ -564,7 +565,7 @@ export function MediaEffectsModal({
 
               {activeNoise.mode === "enhanced" && (
                 <div className="space-y-1 pt-0.5">
-                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
                     <span>Интенсивность подавления</span>
                     <span className="font-mono text-emerald-300">{activeNoise.strength}%</span>
                   </div>
@@ -579,12 +580,12 @@ export function MediaEffectsModal({
                     onChange={(e) =>
                       updateNoiseSuppression({ strength: Number(e.target.value) })
                     }
-                    className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-zinc-700 accent-emerald-400"
+                    className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-[#242f3d] accent-emerald-400"
                   />
                 </div>
               )}
 
-              <p className="text-[11px] leading-snug text-zinc-500">
+              <p className="text-[11px] leading-snug text-slate-400">
                 {activeNoise.mode === "off"
                   ? "Без фильтрации — сохраняет исходное звучание и музыку."
                   : activeNoise.mode === "standard"
@@ -600,7 +601,7 @@ export function MediaEffectsModal({
             <div className="space-y-1.5">
               <label
                 htmlFor="modal-speaker-select"
-                className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+                className="flex items-center gap-1.5 text-xs font-medium text-slate-400"
               >
                 <Volume2 className="h-3.5 w-3.5" />
                 Динамики
@@ -614,7 +615,7 @@ export function MediaEffectsModal({
                   onChange={(e) =>
                     commitConfig({ ...config, audioOutputDeviceId: e.target.value })
                   }
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
                 >
                   <option value="">Системный выход по умолчанию</option>
                   {audioOutputs.map((dev, idx) => (
@@ -624,7 +625,7 @@ export function MediaEffectsModal({
                   ))}
                 </select>
               ) : !supportsSelectAudioOutput ? (
-                <p className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
+                <p className="rounded-lg border border-white/[0.08] bg-[#17212b]/80 px-3 py-2 text-xs text-slate-400">
                   Динамики: системный выход по умолчанию
                 </p>
               ) : null}
@@ -633,7 +634,7 @@ export function MediaEffectsModal({
                 <button
                   type="button"
                   onClick={() => void handlePickBrowserAudioOutput()}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                  className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-left text-xs text-slate-200 hover:bg-[#2c394a] transition cursor-pointer"
                 >
                   {customOutputLabel ? `Выход (браузер): ${customOutputLabel}` : "Выбрать устройство вывода..."}
                 </button>
@@ -645,9 +646,9 @@ export function MediaEffectsModal({
                   data-testid="modal-test-speaker"
                   onClick={() => void handleTestSpeaker()}
                   disabled={speakerTesting}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-60 transition cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#242f3d] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2c394a] disabled:opacity-60 transition cursor-pointer"
                 >
-                  <Volume2 className="h-3.5 w-3.5 text-indigo-400" />
+                  <Volume2 className="h-3.5 w-3.5 text-sky-400" />
                   {speakerTesting ? "Воспроизведение..." : "Проверить звук"}
                 </button>
                 {speakerError && (
@@ -661,7 +662,7 @@ export function MediaEffectsModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-500 transition cursor-pointer"
+              className="rounded-xl bg-[#3390ec] px-5 py-2 text-sm font-medium text-white hover:bg-[#2b82da] transition cursor-pointer"
             >
               Готово
             </button>

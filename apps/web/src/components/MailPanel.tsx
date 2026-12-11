@@ -52,6 +52,9 @@ import {
   type SendExchangeMailInput,
 } from "@lsm/shared";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { getOpenModalCount } from "../lib/useModalA11y";
+import { EmptyState } from "./EmptyState";
+import { MailListSkeleton } from "./Skeletons";
 import { EmailHtmlRenderer, sanitizeEmailHtml } from "./mail/EmailHtmlRenderer";
 import { MailSettingsModal } from "./mail/MailSettingsModal";
 import { ContactPickerModal, RecipientPickerInput } from "./mail/RecipientPickerInput";
@@ -530,16 +533,28 @@ export function MailSidebar({
         className="lsm-scroll flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1"
       >
         {loading && messages.length === 0 ? (
-          <div className="flex items-center justify-center gap-2 py-10 text-xs text-slate-400">
-            <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-            Загрузка писем...
-          </div>
+          <MailListSkeleton />
         ) : messages.length === 0 ? (
-          <div className="px-4 py-10 text-center text-xs text-slate-500">
-            {searchQuery
-              ? "Письма по запросу не найдены."
-              : "В этой папке пока нет писем."}
-          </div>
+          <EmptyState
+            compact
+            tone={searchQuery ? "slate" : "sky"}
+            icon={searchQuery ? <Search className="h-5 w-5" /> : <MailOpen className="h-5 w-5" />}
+            title={searchQuery ? "Письма не найдены" : "Папка пуста"}
+            description={
+              searchQuery
+                ? "Письма по запросу не найдены. Попробуйте изменить фильтры."
+                : "В этой папке пока нет писем."
+            }
+            primaryAction={
+              !searchQuery
+                ? {
+                    label: "Написать письмо",
+                    icon: <PenSquare className="h-3.5 w-3.5" />,
+                    onClick: onOpenCompose,
+                  }
+                : undefined
+            }
+          />
         ) : mailSettings.groupByConversation ? (
           threadGroups.map((group) => {
             const latest = group.latest;
@@ -704,6 +719,7 @@ export interface MailPanelProps {
   onDeleteMessage: (msg: ExchangeMailMessageDTO) => Promise<void>;
   onScheduleMeetingFromMail: (msg: ExchangeMailMessageDTO) => void;
   onOpenExchangeSettings: () => void;
+  onOpenCompose?: () => void;
 }
 
 function escapeHtmlBasic(str: string): string {
@@ -743,6 +759,7 @@ export function MailPanel({
   onDeleteMessage,
   onScheduleMeetingFromMail,
   onOpenExchangeSettings,
+  onOpenCompose,
 }: MailPanelProps) {
   const [toList, setToList] = useState<string[]>([]);
   const [ccList, setCcList] = useState<string[]>([]);
@@ -933,6 +950,22 @@ export function MailPanel({
     e.preventDefault();
     await submitCompose(false);
   }
+
+  useEffect(() => {
+    if (!composeOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (contactModalTarget !== null || getOpenModalCount() > 0) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseCompose();
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !sending) {
+        e.preventDefault();
+        void submitCompose(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   function handleContactPickerConfirm(target: "to" | "cc" | "bcc", pickedEmails: string[]) {
     const mergeUnique = (prev: string[]) => {
@@ -1564,8 +1597,22 @@ export function MailPanel({
           </div>
         </div>
       ) : (
-        <div className="flex flex-1 items-center justify-center p-6 text-center text-sm text-slate-400">
-          Выберите переписку слева или нажмите «Написать», чтобы отправить сообщение через Exchange.
+        <div className="flex flex-1 items-center justify-center p-6">
+          <EmptyState
+            tone="sky"
+            icon={<Mail className="h-6 w-6" />}
+            title="Корпоративная почта"
+            description="Выберите переписку слева или напишите новое письмо через Exchange."
+            primaryAction={
+              onOpenCompose
+                ? {
+                    label: "Написать письмо",
+                    icon: <PenSquare className="h-3.5 w-3.5" />,
+                    onClick: onOpenCompose,
+                  }
+                : undefined
+            }
+          />
         </div>
       )}
 

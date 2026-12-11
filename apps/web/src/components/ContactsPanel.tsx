@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import type { PublicUser, UserPresenceDTO } from "@lsm/shared";
 import {
   Check,
@@ -23,6 +23,9 @@ import {
   getInitials,
   getTagBadgeClass,
 } from "../lib/uiHelpers";
+import { useModalA11y } from "../lib/useModalA11y";
+import { EmptyState } from "./EmptyState";
+import { ContactsListSkeleton } from "./Skeletons";
 
 export interface ContactsPanelProps {
   users: PublicUser[];
@@ -212,32 +215,24 @@ export function ContactsPanel({
     }
   }
 
-  useEffect(() => {
-    if (!editingUser && !resetTargetUser) {
-      return;
-    }
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        if (editingUser && !savingTags) {
-          setEditingUser(null);
-          setDraftTags([]);
-          setTagInput("");
-          setSaveError(null);
-        }
-        if (resetTargetUser && !resettingPassword) {
-          setResetTargetUser(null);
-          setNewPassword("");
-          setConfirmNewPassword("");
-          setShowResetPassword(false);
-          setResetError(null);
-          setResetSuccessPassword(null);
-          setCopiedResetPassword(false);
-        }
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [editingUser, savingTags, resetTargetUser, resettingPassword]);
+  const tagsModalRef = useRef<HTMLDivElement>(null);
+  const resetModalRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open: Boolean(editingUser),
+    onClose: () => {
+      if (!savingTags) closeTagEditor();
+    },
+    containerRef: tagsModalRef,
+  });
+
+  useModalA11y({
+    open: Boolean(resetTargetUser),
+    onClose: () => {
+      if (!resettingPassword) closeResetPasswordModal();
+    },
+    containerRef: resetModalRef,
+  });
 
   function handleAddInputTag() {
     const cleaned = normalizeTag(tagInput);
@@ -377,36 +372,29 @@ export function ContactsPanel({
       {/* Contacts List / Grid */}
       <div className="lsm-scroll min-h-0 flex-1 overflow-y-auto p-5">
         {loading ? (
-          <div className="flex h-48 flex-col items-center justify-center gap-2.5 text-slate-400">
-            <Loader2 className="h-6 w-6 animate-spin text-[#3390ec]" />
-            <span className="text-sm">Загружаем контакты...</span>
-          </div>
+          <ContactsListSkeleton />
         ) : users.length === 0 ? (
-          <div className="flex h-56 flex-col items-center justify-center rounded-2xl border border-white/[0.06] bg-[#17212b]/70 px-6 text-center">
-            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-white/[0.05] text-slate-400">
-              <Users className="h-6 w-6" />
-            </div>
-            <p className="text-sm font-medium text-slate-200">
-              Контакты не найдены
-            </p>
-            <p className="mt-1 text-xs text-slate-400">
-              {searchQuery || selectedTag
+          <EmptyState
+            tone="sky"
+            icon={<Users className="h-6 w-6" />}
+            title="Контакты не найдены"
+            description={
+              searchQuery || selectedTag
                 ? "Попробуйте изменить поисковый запрос или сбросить фильтр по тегу."
-                : "Список сотрудников пока пуст."}
-            </p>
-            {(searchQuery || selectedTag) && (
-              <button
-                type="button"
-                onClick={() => {
-                  onSearchChange("");
-                  onSelectTag(null);
-                }}
-                className="mt-3 rounded-lg bg-[#242f3d] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#2e3c4e]"
-              >
-                Сбросить фильтры
-              </button>
-            )}
-          </div>
+                : "Список сотрудников пока пуст."
+            }
+            primaryAction={
+              searchQuery || selectedTag
+                ? {
+                    label: "Сбросить фильтры",
+                    onClick: () => {
+                      onSearchChange("");
+                      onSelectTag(null);
+                    },
+                  }
+                : undefined
+            }
+          />
         ) : (
           <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
             {users.map((u) => {
@@ -485,7 +473,7 @@ export function ContactsPanel({
                             </button>
                           ))
                         ) : (
-                          <span className="text-[11px] text-slate-500">
+                          <span className="text-[11px] text-slate-400">
                             Нет тегов
                           </span>
                         )}
@@ -576,6 +564,10 @@ export function ContactsPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
         >
           <div
+            ref={tagsModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Теги сотрудника ${editingUser.displayName}`}
             onClick={(e) => e.stopPropagation()}
             className="animate-lsm-pop w-full max-w-md overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] shadow-2xl"
           >
@@ -633,7 +625,7 @@ export function ContactsPanel({
                       </span>
                     ))
                   ) : (
-                    <span className="text-xs text-slate-500">
+                    <span className="text-xs text-slate-400">
                       Теги не назначены
                     </span>
                   )}
@@ -751,6 +743,10 @@ export function ContactsPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
         >
           <div
+            ref={resetModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Сброс пароля для ${resetTargetUser.displayName}`}
             onClick={(e) => e.stopPropagation()}
             className="animate-lsm-pop w-full max-w-md overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] shadow-2xl"
           >

@@ -129,7 +129,7 @@ export function DeviceSettingsPopover({
       data-testid={kind === "mic" ? "mic-settings-popover" : "camera-settings-popover"}
       role="dialog"
       aria-label={kind === "mic" ? "Настройки микрофона" : "Настройки камеры"}
-      className="animate-lsm-pop absolute bottom-full left-1/2 z-50 mb-3 w-80 max-w-[calc(100vw-2rem)] -translate-x-1/2 overflow-hidden rounded-2xl border border-white/10 bg-[#25272A]/98 text-zinc-100 shadow-2xl shadow-black/75 backdrop-blur-xl"
+      className="animate-lsm-popover absolute bottom-full left-1/2 z-50 mb-3 w-80 max-w-[calc(100vw-2rem)] -translate-x-1/2 overflow-hidden rounded-2xl border border-white/15 bg-[#25272A] text-zinc-100 shadow-2xl shadow-black/80"
     >
       {/* Header */}
       <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3">

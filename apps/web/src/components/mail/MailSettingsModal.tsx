@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, SlidersHorizontal, X } from "lucide-react";
 import type { ExchangeMailSettingsDTO } from "@lsm/shared";
+import { useModalA11y } from "../../lib/useModalA11y";
 
 export interface MailSettingsModalProps {
   open: boolean;
@@ -19,6 +20,9 @@ export function MailSettingsModal({
 }: MailSettingsModalProps) {
   const [draft, setDraft] = useState<ExchangeMailSettingsDTO>(settings);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({ open, onClose, containerRef: dialogRef });
 
   useEffect(() => {
     if (open) {
@@ -46,8 +50,12 @@ export function MailSettingsModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Настройки почты и ответов"
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] shadow-2xl"
+        className="animate-lsm-pop flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
           <div className="flex items-center gap-2.5">

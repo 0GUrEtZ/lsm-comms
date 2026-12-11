@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   AppState,
   Clipboard,
   FlatList,
@@ -51,7 +52,13 @@ import {
   pauseActiveMobileVoicePlayer,
 } from "../components/MobileVoicePlayer";
 import { joinMobileConversationRoom } from "../socket";
-import { COLORS, formatShortTime, getAvatarColor, getInitials } from "../theme";
+import {
+  formatShortTime,
+  getAvatarColor,
+  getInitials,
+  useAppTheme,
+  type ThemePalette,
+} from "../theme";
 import type {
   ChatMessageDTO,
   ConversationReadEventDTO,
@@ -89,6 +96,124 @@ const VOICE_RECORDING_OPTIONS = {
   bitRate: 64000,
   isMeteringEnabled: true,
 };
+
+const GROUP_WINDOW_MS = 2 * 60 * 1000;
+
+function getLocalDateKey(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function formatMessageDateLabel(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const yesterdayKey = `${yesterday.getFullYear()}-${yesterday.getMonth()}-${yesterday.getDate()}`;
+  const targetKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  if (targetKey === todayKey) return "Сегодня";
+  if (targetKey === yesterdayKey) return "Вчера";
+  try {
+    if (d.getFullYear() === now.getFullYear()) {
+      return d.toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
+    }
+    return d.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+  } catch {
+    return targetKey;
+  }
+}
+
+const SKELETON_ROWS = [
+  { id: "s1", mine: false, widthPct: "68%" as const, lines: 2 },
+  { id: "s2", mine: false, widthPct: "52%" as const, lines: 1 },
+  { id: "s3", mine: true, widthPct: "62%" as const, lines: 2 },
+  { id: "s4", mine: false, widthPct: "74%" as const, lines: 3 },
+  { id: "s5", mine: true, widthPct: "46%" as const, lines: 1 },
+  { id: "s6", mine: true, widthPct: "70%" as const, lines: 2 },
+  { id: "s7", mine: false, widthPct: "58%" as const, lines: 1 },
+];
+
+function ChatSkeletonLoader({ colors }: { colors: ThemePalette }) {
+  const pulse = useRef(new Animated.Value(0.55)).current;
+
+  useEffect(() => {
+    const anim = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, {
+          toValue: 1,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulse, {
+          toValue: 0.55,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    anim.start();
+    return () => anim.stop();
+  }, [pulse]);
+
+  return (
+    <View style={{ flex: 1, paddingHorizontal: 14, paddingVertical: 16, justifyContent: "flex-end", gap: 10 }}>
+      <Animated.View
+        style={{
+          alignSelf: "center",
+          width: 84,
+          height: 22,
+          borderRadius: 999,
+          backgroundColor: colors.skeleton,
+          opacity: pulse,
+          marginBottom: 6,
+        }}
+      />
+      {SKELETON_ROWS.map((row) => (
+        <Animated.View
+          key={row.id}
+          style={{
+            alignSelf: row.mine ? "flex-end" : "flex-start",
+            width: row.widthPct,
+            borderRadius: 14,
+            borderBottomRightRadius: row.mine ? 4 : 14,
+            borderBottomLeftRadius: row.mine ? 14 : 4,
+            paddingHorizontal: 12,
+            paddingVertical: 11,
+            gap: 7,
+            backgroundColor: row.mine ? colors.primarySurface : colors.surface,
+            borderWidth: 1,
+            borderColor: colors.surfaceBorder,
+            opacity: pulse,
+          }}
+        >
+          {!row.mine && (
+            <View
+              style={{
+                width: "42%",
+                height: 10,
+                borderRadius: 5,
+                backgroundColor: colors.skeletonHighlight,
+              }}
+            />
+          )}
+          {Array.from({ length: row.lines }).map((_, i) => (
+            <View
+              key={i}
+              style={{
+                width: i === row.lines - 1 && row.lines > 1 ? "72%" : "100%",
+                height: 12,
+                borderRadius: 6,
+                backgroundColor: colors.skeleton,
+              }}
+            />
+          ))}
+        </Animated.View>
+      ))}
+    </View>
+  );
+}
 
 function mergeFetchedMessages(
   fetched: ChatMessageDTO[],
@@ -136,6 +261,8 @@ export function ChatDetailScreen({
   onStartDirectCall,
 }: ChatDetailScreenProps) {
   const insets = useSafeAreaInsets();
+  const { colors, isDark } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
   const [messages, setMessages] = useState<ChatMessageDTO[]>([]);
   const [serverPinnedMessages, setServerPinnedMessages] = useState<ChatMessageDTO[]>([]);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
@@ -176,6 +303,7 @@ export function ChatDetailScreen({
     conversation.peerLastReadAt ?? null,
   );
   const [unreadBelowCount, setUnreadBelowCount] = useState(0);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -339,6 +467,7 @@ export function ChatDetailScreen({
     setTypingUsers({});
     setPeerLastReadAt(conversation.peerLastReadAt ?? null);
     setUnreadBelowCount(0);
+    setShowScrollBottom(false);
     setHighlightedId(null);
     setError(null);
     setText(getChatDraft(conversation.id));
@@ -620,6 +749,7 @@ export function ChatDetailScreen({
   const handleJumpToLatest = useCallback(async () => {
     const convId = conversation.id;
     setUnreadBelowCount(0);
+    setShowScrollBottom(false);
     if (!hasMoreNewer) {
       isNearBottomRef.current = true;
       listRef.current?.scrollToEnd({ animated: true });
@@ -1494,11 +1624,19 @@ export function ChatDetailScreen({
     >
       {/* Шапка чата */}
       <View style={styles.header}>
-        <Pressable testID="chat-back-btn" style={styles.backBtn} onPress={onBack}>
-          <Ionicons name="arrow-back" size={22} color={COLORS.text} />
+        <Pressable
+          testID="chat-back-btn"
+          hitSlop={8}
+          style={({ pressed }) => [styles.backBtn, pressed && { opacity: 0.72 }]}
+          onPress={onBack}
+        >
+          <Ionicons name="arrow-back" size={22} color={colors.text} />
         </Pressable>
 
-        <Pressable style={styles.headerProfileTouch} onPress={() => setChatInfoOpen(true)}>
+        <Pressable
+          style={({ pressed }) => [styles.headerProfileTouch, pressed && { opacity: 0.72 }]}
+          onPress={() => setChatInfoOpen(true)}
+        >
           <View style={styles.avatarWrap}>
             <View style={[styles.avatar, { backgroundColor: getAvatarColor(conversation.title) }]}>
               <Text style={styles.avatarText}>{getInitials(conversation.title)}</Text>
@@ -1525,8 +1663,8 @@ export function ChatDetailScreen({
                 headerSubtitle.accent && {
                   color:
                     peerPresence?.status === "online" && typingNames.length === 0
-                      ? COLORS.success
-                      : COLORS.primary,
+                      ? colors.success
+                      : colors.primary,
                   fontWeight: "600",
                 },
               ]}
@@ -1538,33 +1676,43 @@ export function ChatDetailScreen({
         </Pressable>
 
         <View style={styles.headerActions}>
-          <Pressable style={styles.headerIconBtn} onPress={() => setSearchOpen((prev) => !prev)}>
+          <Pressable
+            hitSlop={8}
+            style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.72 }]}
+            onPress={() => setSearchOpen((prev) => !prev)}
+          >
             <Ionicons
               name={searchOpen ? "close" : "search"}
               size={18}
-              color={searchOpen ? COLORS.primary : COLORS.textMuted}
+              color={searchOpen ? colors.primary : colors.textMuted}
             />
           </Pressable>
           {canDirectCall && (
             <>
               <Pressable
                 testID="chat-audio-call-btn"
-                style={styles.callIconBtn}
+                hitSlop={8}
+                style={({ pressed }) => [styles.callIconBtn, pressed && { opacity: 0.72 }]}
                 onPress={() => onStartDirectCall?.(conversation.id, false)}
               >
-                <Ionicons name="call" size={18} color={COLORS.primary} />
+                <Ionicons name="call" size={18} color={colors.primary} />
               </Pressable>
               <Pressable
                 testID="chat-video-call-btn"
-                style={styles.callIconBtn}
+                hitSlop={8}
+                style={({ pressed }) => [styles.callIconBtn, pressed && { opacity: 0.72 }]}
                 onPress={() => onStartDirectCall?.(conversation.id, true)}
               >
-                <Ionicons name="videocam" size={18} color={COLORS.primary} />
+                <Ionicons name="videocam" size={18} color={colors.primary} />
               </Pressable>
             </>
           )}
-          <Pressable style={styles.headerIconBtn} onPress={() => setChatInfoOpen(true)}>
-            <Ionicons name="information-circle-outline" size={19} color={COLORS.textMuted} />
+          <Pressable
+            hitSlop={8}
+            style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.72 }]}
+            onPress={() => setChatInfoOpen(true)}
+          >
+            <Ionicons name="information-circle-outline" size={19} color={colors.textMuted} />
           </Pressable>
         </View>
       </View>
@@ -1573,25 +1721,29 @@ export function ChatDetailScreen({
       {searchOpen && (
         <View style={styles.inChatSearchWrap}>
           <View style={styles.inChatSearchRow}>
-            <Ionicons name="search" size={15} color={COLORS.textMuted} />
+            <Ionicons name="search" size={15} color={colors.textMuted} />
             <TextInput
               style={styles.inChatSearchInput}
               placeholder="Поиск по сообщениям в этом чате..."
-              placeholderTextColor={COLORS.textDim}
+              placeholderTextColor={colors.textDim}
               value={searchQuery}
               onChangeText={setSearchQuery}
               autoFocus
             />
             {searchQuery.length > 0 && (
-              <Pressable onPress={() => setSearchQuery("")}>
-                <Ionicons name="close-circle" size={16} color={COLORS.textMuted} />
+              <Pressable
+                hitSlop={8}
+                style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                onPress={() => setSearchQuery("")}
+              >
+                <Ionicons name="close-circle" size={16} color={colors.textMuted} />
               </Pressable>
             )}
           </View>
           {searchQuery.trim().length > 0 && (
             <View style={styles.searchResultsBox}>
               {searching ? (
-                <ActivityIndicator size="small" color={COLORS.primary} style={{ padding: 10 }} />
+                <ActivityIndicator size="small" color={colors.primary} style={{ padding: 10 }} />
               ) : searchResults.length === 0 ? (
                 <Text style={styles.searchEmptyText}>Ничего не найдено</Text>
               ) : (
@@ -1602,7 +1754,7 @@ export function ChatDetailScreen({
                   keyboardShouldPersistTaps="handled"
                   renderItem={({ item }) => (
                     <Pressable
-                      style={styles.searchResultRow}
+                      style={({ pressed }) => [styles.searchResultRow, pressed && { opacity: 0.72 }]}
                       onPress={() => {
                         setSearchOpen(false);
                         void jumpToMessage(item.id);
@@ -1630,8 +1782,11 @@ export function ChatDetailScreen({
 
       {/* Баннер закрепленных сообщений */}
       {pinnedMessages.length > 0 && (
-        <Pressable style={styles.pinBanner} onPress={() => setPinnedModalOpen(true)}>
-          <Ionicons name="pin" size={14} color={COLORS.primary} />
+        <Pressable
+          style={({ pressed }) => [styles.pinBanner, pressed && { opacity: 0.72 }]}
+          onPress={() => setPinnedModalOpen(true)}
+        >
+          <Ionicons name="pin" size={14} color={colors.primary} />
           <Text style={styles.pinBannerText} numberOfLines={1}>
             Закреплено ({pinnedMessages.length}):{" "}
             {formatMobilePreview(
@@ -1644,15 +1799,16 @@ export function ChatDetailScreen({
       )}
 
       {error && (
-        <Pressable style={styles.errorBanner} onPress={() => setError(null)}>
+        <Pressable
+          style={({ pressed }) => [styles.errorBanner, pressed && { opacity: 0.72 }]}
+          onPress={() => setError(null)}
+        >
           <Text style={styles.errorText}>{error}</Text>
         </Pressable>
       )}
 
       {loading ? (
-        <View style={styles.center}>
-          <ActivityIndicator color={COLORS.primary} />
-        </View>
+        <ChatSkeletonLoader colors={colors} />
       ) : (
         <View style={{ flex: 1 }}>
           <FlatList
@@ -1678,7 +1834,10 @@ export function ChatDetailScreen({
                 contentSize.height - contentOffset.y - layoutMeasurement.height;
               const nowNearBottom = distanceFromBottom <= 140;
               const becameNearBottom = !isNearBottomRef.current && nowNearBottom;
-              isNearBottomRef.current = nowNearBottom;
+              if (isNearBottomRef.current !== nowNearBottom) {
+                isNearBottomRef.current = nowNearBottom;
+                setShowScrollBottom(!nowNearBottom);
+              }
 
               if (
                 becameNearBottom &&
@@ -1704,7 +1863,7 @@ export function ChatDetailScreen({
             ListHeaderComponent={
               hasMoreOlder ? (
                 <Pressable
-                  style={styles.historyBtn}
+                  style={({ pressed }) => [styles.historyBtn, pressed && { opacity: 0.72 }]}
                   disabled={loadingOlder}
                   onPress={() => void handleLoadOlder()}
                 >
@@ -1717,7 +1876,7 @@ export function ChatDetailScreen({
             ListFooterComponent={
               hasMoreNewer ? (
                 <Pressable
-                  style={styles.historyBtn}
+                  style={({ pressed }) => [styles.historyBtn, pressed && { opacity: 0.72 }]}
                   disabled={loadingNewer}
                   onPress={() => void handleLoadNewer()}
                 >
@@ -1727,15 +1886,46 @@ export function ChatDetailScreen({
                 </Pressable>
               ) : null
             }
-            renderItem={({ item }) => {
+            renderItem={({ item, index }) => {
+              const prev = index > 0 ? messages[index - 1] : null;
+              const curDateKey = getLocalDateKey(item.createdAt);
+              const prevDateKey = prev ? getLocalDateKey(prev.createdAt) : "";
+              const showDateSeparator = index === 0 || (curDateKey !== "" && curDateKey !== prevDateKey);
+              const dateLabel = showDateSeparator ? formatMessageDateLabel(item.createdAt) : "";
+
               const isSystem = item.type === "system" || item.type === "call_log";
               if (isSystem) {
                 return (
-                  <View style={styles.systemMsg}>
-                    <Text style={styles.systemMsgText}>{item.content}</Text>
+                  <View>
+                    {showDateSeparator && Boolean(dateLabel) && (
+                      <View style={styles.dateSeparatorWrap}>
+                        <View style={styles.dateSeparatorPill}>
+                          <Text style={styles.dateSeparatorText}>{dateLabel}</Text>
+                        </View>
+                      </View>
+                    )}
+                    <View style={styles.systemMsg}>
+                      <Text style={styles.systemMsgText}>{item.content}</Text>
+                    </View>
                   </View>
                 );
               }
+
+              const prevIsNormal =
+                prev !== null && prev.type !== "system" && prev.type !== "call_log";
+              const sameSender =
+                prevIsNormal &&
+                (item.senderId && prev.senderId
+                  ? item.senderId === prev.senderId
+                  : !item.senderId && !prev.senderId && prev.senderName === item.senderName);
+              const diffMs = prev ? Date.parse(item.createdAt) - Date.parse(prev.createdAt) : -1;
+              const isGroupedWithPrev =
+                !showDateSeparator &&
+                sameSender &&
+                Number.isFinite(diffMs) &&
+                diffMs >= 0 &&
+                diffMs <= GROUP_WINDOW_MS;
+
               const isMine = item.senderId === currentUserId;
               const isDeleted = Boolean(item.deletedAt);
               const isHighlighted = highlightedId === item.id;
@@ -1760,198 +1950,264 @@ export function ChatDetailScreen({
               );
 
               return (
-                <Pressable
-                  onLongPress={() => {
-                    if (!isDeleted) setMenuMessage(item);
-                  }}
-                  style={[
-                    styles.bubbleWrap,
-                    isMine ? styles.bubbleWrapMine : styles.bubbleWrapOther,
-                    isHighlighted && styles.highlightedRow,
-                  ]}
-                >
-                  <View
+                <View>
+                  {showDateSeparator && Boolean(dateLabel) && (
+                    <View style={styles.dateSeparatorWrap}>
+                      <View style={styles.dateSeparatorPill}>
+                        <Text style={styles.dateSeparatorText}>{dateLabel}</Text>
+                      </View>
+                    </View>
+                  )}
+                  <Pressable
+                    onLongPress={() => {
+                      if (!isDeleted) setMenuMessage(item);
+                    }}
                     style={[
-                      styles.bubble,
-                      isMine ? styles.bubbleMine : styles.bubbleOther,
-                      isHighlighted && styles.highlightedBubble,
+                      styles.bubbleWrap,
+                      { marginTop: isGroupedWithPrev ? 2 : 8 },
+                      isMine ? styles.bubbleWrapMine : styles.bubbleWrapOther,
+                      isHighlighted && styles.highlightedRow,
                     ]}
                   >
-                    {!isMine && (
-                      <Text style={styles.senderName}>
-                        {item.senderName}
-                        {item.senderRole === "ai_agent" ? " · ИИ" : ""}
-                      </Text>
-                    )}
-
-                    {!isDeleted && item.forwardedFrom && (
-                      <View style={styles.forwardedHeader}>
-                        <Ionicons name="arrow-redo-outline" size={12} color="#7dd3fc" />
-                        <Text style={styles.forwardedText} numberOfLines={1}>
-                          Переслано от {item.forwardedFrom.senderName}
-                          {item.forwardedFrom.chatTitle
-                            ? ` · ${item.forwardedFrom.chatTitle}`
-                            : ""}
+                    <View
+                      style={[
+                        styles.bubble,
+                        isMine ? styles.bubbleMine : styles.bubbleOther,
+                        isHighlighted && styles.highlightedBubble,
+                      ]}
+                    >
+                      {!isMine && !isGroupedWithPrev && (
+                        <Text style={styles.senderName}>
+                          {item.senderName}
+                          {item.senderRole === "ai_agent" ? " · ИИ" : ""}
                         </Text>
-                      </View>
-                    )}
+                      )}
 
-                    {!isDeleted && item.replyTo && (
-                      <Pressable
-                        style={styles.replyQuote}
-                        onPress={() => void jumpToMessage(item.replyTo!.id)}
-                      >
-                        <Text style={styles.replyQuoteAuthor} numberOfLines={1}>
-                          {item.replyTo.senderName}
-                        </Text>
-                        <Text style={styles.replyQuoteText} numberOfLines={1}>
-                          {formatMobilePreview(item.replyTo.type, item.replyTo.content)}
-                        </Text>
-                      </Pressable>
-                    )}
-
-                    {isDeleted ? (
-                      <Text style={styles.deletedMsgText}>Сообщение удалено</Text>
-                    ) : (
-                      <>
-                        {mediaItem && (
-                          <Image
-                            source={{ uri: buildAuthAssetUrl(serverUrl, mediaItem.url, token) }}
-                            style={styles.attImage}
-                            resizeMode="contain"
+                      {!isDeleted && item.forwardedFrom && (
+                        <View style={styles.forwardedHeader}>
+                          <Ionicons
+                            name="arrow-redo-outline"
+                            size={12}
+                            color={isMine ? "#e0f2fe" : colors.infoText}
                           />
-                        )}
+                          <Text
+                            style={[styles.forwardedText, isMine && styles.forwardedTextMine]}
+                            numberOfLines={1}
+                          >
+                            Переслано от {item.forwardedFrom.senderName}
+                            {item.forwardedFrom.chatTitle
+                              ? ` · ${item.forwardedFrom.chatTitle}`
+                              : ""}
+                          </Text>
+                        </View>
+                      )}
 
-                        {item.attachments?.map((att) => {
-                          const attUrl = buildAuthAssetUrl(serverUrl, att.url, token);
-                          if (att.kind === "image") {
+                      {!isDeleted && item.replyTo && (
+                        <Pressable
+                          style={({ pressed }) => [
+                            styles.replyQuote,
+                            isMine && styles.replyQuoteMine,
+                            pressed && { opacity: 0.72 },
+                          ]}
+                          onPress={() => void jumpToMessage(item.replyTo!.id)}
+                        >
+                          <Text
+                            style={[styles.replyQuoteAuthor, isMine && styles.replyQuoteAuthorMine]}
+                            numberOfLines={1}
+                          >
+                            {item.replyTo.senderName}
+                          </Text>
+                          <Text
+                            style={[styles.replyQuoteText, isMine && styles.replyQuoteTextMine]}
+                            numberOfLines={1}
+                          >
+                            {formatMobilePreview(item.replyTo.type, item.replyTo.content)}
+                          </Text>
+                        </Pressable>
+                      )}
+
+                      {isDeleted ? (
+                        <Text style={[styles.deletedMsgText, isMine && styles.deletedMsgTextMine]}>
+                          Сообщение удалено
+                        </Text>
+                      ) : (
+                        <>
+                          {mediaItem && (
+                            <Image
+                              source={{ uri: buildAuthAssetUrl(serverUrl, mediaItem.url, token) }}
+                              style={styles.attImage}
+                              resizeMode="contain"
+                            />
+                          )}
+
+                          {item.attachments?.map((att) => {
+                            const attUrl = buildAuthAssetUrl(serverUrl, att.url, token);
+                            if (att.kind === "image") {
+                              return (
+                                <Pressable
+                                  key={att.id}
+                                  style={({ pressed }) => [pressed && { opacity: 0.85 }]}
+                                  onPress={() =>
+                                    setLightboxState({ url: attUrl, fileName: att.fileName })
+                                  }
+                                >
+                                  <Image
+                                    source={{ uri: attUrl }}
+                                    style={styles.attImage}
+                                    resizeMode="cover"
+                                  />
+                                </Pressable>
+                              );
+                            }
+                            if (att.kind === "audio") {
+                              return (
+                                <MobileVoicePlayer
+                                  key={att.id}
+                                  src={attUrl}
+                                  durationSec={att.durationSec}
+                                  waveform={att.waveform}
+                                  isOutgoing={isMine}
+                                />
+                              );
+                            }
                             return (
                               <Pressable
                                 key={att.id}
-                                onPress={() =>
-                                  setLightboxState({ url: attUrl, fileName: att.fileName })
-                                }
+                                style={({ pressed }) => [
+                                  styles.attFile,
+                                  isMine && styles.attFileMine,
+                                  pressed && { opacity: 0.72 },
+                                ]}
+                                onPress={() => {
+                                  void Linking.openURL(attUrl).catch(() => {});
+                                }}
                               >
-                                <Image
-                                  source={{ uri: attUrl }}
-                                  style={styles.attImage}
-                                  resizeMode="cover"
+                                <Ionicons
+                                  name={
+                                    att.kind === "video"
+                                      ? "videocam-outline"
+                                      : "document-attach-outline"
+                                  }
+                                  size={17}
+                                  color={isMine ? "#fff" : colors.primary}
+                                />
+                                <View style={{ flex: 1, minWidth: 0 }}>
+                                  <Text
+                                    style={[styles.attFileName, isMine && styles.attFileNameMine]}
+                                    numberOfLines={1}
+                                  >
+                                    {att.fileName}
+                                  </Text>
+                                  <Text
+                                    style={[styles.attFileSize, isMine && styles.attFileSizeMine]}
+                                  >
+                                    {formatFileSize(att.sizeBytes)}
+                                  </Text>
+                                </View>
+                                <Ionicons
+                                  name="download-outline"
+                                  size={16}
+                                  color={isMine ? colors.outgoingTextMuted : colors.textMuted}
                                 />
                               </Pressable>
                             );
-                          }
-                          if (att.kind === "audio") {
-                            return (
-                              <MobileVoicePlayer
-                                key={att.id}
-                                src={attUrl}
-                                durationSec={att.durationSec}
-                                waveform={att.waveform}
-                                isOutgoing={isMine}
-                              />
-                            );
-                          }
-                          return (
-                            <Pressable
-                              key={att.id}
-                              style={styles.attFile}
-                              onPress={() => {
-                                void Linking.openURL(attUrl).catch(() => {});
-                              }}
-                            >
-                              <Ionicons
-                                name={
-                                  att.kind === "video"
-                                    ? "videocam-outline"
-                                    : "document-attach-outline"
-                                }
-                                size={17}
-                                color={COLORS.primary}
-                              />
-                              <View style={{ flex: 1, minWidth: 0 }}>
-                                <Text style={styles.attFileName} numberOfLines={1}>
-                                  {att.fileName}
-                                </Text>
-                                <Text style={styles.attFileSize}>
-                                  {formatFileSize(att.sizeBytes)}
-                                </Text>
-                              </View>
-                              <Ionicons name="download-outline" size={16} color={COLORS.textMuted} />
-                            </Pressable>
-                          );
-                        })}
+                          })}
 
-                        {isPollMessage && item.poll && (
-                          <MobilePollCard
-                            poll={item.poll}
-                            voting={votingPollId === item.poll.id}
-                            onVote={(optId, currentlyVoted) =>
-                              void handleVotePoll(item.poll!, optId, currentlyVoted)
-                            }
-                          />
-                        )}
-
-                        {!mediaItem &&
-                          !isRedundantAttText &&
-                          !isPollMessage &&
-                          Boolean(item.content) && (
-                            <MobileMarkdownText content={item.content} isOutgoing={isMine} />
+                          {isPollMessage && item.poll && (
+                            <MobilePollCard
+                              poll={item.poll}
+                              voting={votingPollId === item.poll.id}
+                              isOutgoing={isMine}
+                              onVote={(optId, currentlyVoted) =>
+                                void handleVotePoll(item.poll!, optId, currentlyVoted)
+                              }
+                            />
                           )}
 
-                        <MobileLinkPreviews previews={item.linkPreviews} />
-                      </>
-                    )}
+                          {!mediaItem &&
+                            !isRedundantAttText &&
+                            !isPollMessage &&
+                            Boolean(item.content) && (
+                              <MobileMarkdownText content={item.content} isOutgoing={isMine} />
+                            )}
 
-                    <View style={styles.msgMeta}>
-                      {!isDeleted && isPinnedAny && (
-                        <Ionicons
-                          name="pin"
-                          size={11}
-                          color={item.pinnedAt ? "#7dd3fc" : COLORS.textMuted}
-                          style={{ marginRight: 4 }}
-                        />
+                          <MobileLinkPreviews previews={item.linkPreviews} isOutgoing={isMine} />
+                        </>
                       )}
-                      {!isDeleted && Boolean(item.editedAt) && (
-                        <Text style={styles.editedTag}>изм. </Text>
-                      )}
-                      <Text style={styles.msgTime}>{formatShortTime(item.createdAt)}</Text>
-                      {isMine && !isDeleted && (
-                        <Ionicons
-                          name={isReadByPeer ? "checkmark-done" : "checkmark"}
-                          size={13}
-                          color={isReadByPeer ? "#7dd3fc" : COLORS.textMuted}
-                          style={{ marginLeft: 4 }}
-                        />
+
+                      <View style={styles.msgMeta}>
+                        {!isDeleted && isPinnedAny && (
+                          <Ionicons
+                            name="pin"
+                            size={11}
+                            color={
+                              item.pinnedAt
+                                ? isMine
+                                  ? "#bae6fd"
+                                  : colors.primary
+                                : isMine
+                                  ? colors.outgoingTextMuted
+                                  : colors.textMuted
+                            }
+                            style={{ marginRight: 4 }}
+                          />
+                        )}
+                        {!isDeleted && Boolean(item.editedAt) && (
+                          <Text style={[styles.editedTag, isMine && styles.editedTagMine]}>
+                            изм.{" "}
+                          </Text>
+                        )}
+                        <Text style={[styles.msgTime, isMine && styles.msgTimeMine]}>
+                          {formatShortTime(item.createdAt)}
+                        </Text>
+                        {isMine && !isDeleted && (
+                          <Ionicons
+                            name={isReadByPeer ? "checkmark-done" : "checkmark"}
+                            size={13}
+                            color={isReadByPeer ? "#bae6fd" : colors.outgoingTextMuted}
+                            style={{ marginLeft: 4 }}
+                          />
+                        )}
+                      </View>
+
+                      {!isDeleted && item.reactions && item.reactions.length > 0 && (
+                        <View style={styles.reactionsRow}>
+                          {item.reactions.map((r) => (
+                            <Pressable
+                              key={r.emoji}
+                              hitSlop={4}
+                              style={({ pressed }) => [
+                                styles.reactionBadge,
+                                isMine && styles.reactionBadgeMine,
+                                r.reactedByMe &&
+                                  (isMine ? styles.reactionBadgeMineActive : styles.reactionBadgeActive),
+                                pressed && { opacity: 0.72 },
+                              ]}
+                              onPress={() => void handleReact(item, r.emoji)}
+                            >
+                              <Text style={[styles.reactionText, isMine && styles.reactionTextMine]}>
+                                {r.emoji} {r.count}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
                       )}
                     </View>
-
-                    {!isDeleted && item.reactions && item.reactions.length > 0 && (
-                      <View style={styles.reactionsRow}>
-                        {item.reactions.map((r) => (
-                          <Pressable
-                            key={r.emoji}
-                            style={[
-                              styles.reactionBadge,
-                              r.reactedByMe && styles.reactionBadgeActive,
-                            ]}
-                            onPress={() => void handleReact(item, r.emoji)}
-                          >
-                            <Text style={styles.reactionText}>
-                              {r.emoji} {r.count}
-                            </Text>
-                          </Pressable>
-                        ))}
-                      </View>
-                    )}
-                  </View>
-                </Pressable>
+                  </Pressable>
+                </View>
               );
             }}
           />
 
-          {(hasMoreNewer || unreadBelowCount > 0) && (
-            <Pressable style={styles.jumpBottomBtn} onPress={() => void handleJumpToLatest()}>
-              <Ionicons name="arrow-down" size={16} color="#fff" />
+          {(showScrollBottom || hasMoreNewer || unreadBelowCount > 0) && (
+            <Pressable
+              testID="chat-scroll-bottom-btn"
+              hitSlop={8}
+              style={({ pressed }) => [styles.jumpBottomBtn, pressed && { opacity: 0.72 }]}
+              onPress={() => void handleJumpToLatest()}
+              accessibilityLabel="Прокрутить вниз"
+            >
+              <Ionicons name="arrow-down" size={18} color={colors.text} />
               {unreadBelowCount > 0 && (
                 <View style={styles.jumpBottomBadge}>
                   <Text style={styles.jumpBottomBadgeText}>{unreadBelowCount}</Text>
@@ -1972,8 +2228,12 @@ export function ChatDetailScreen({
                   {editingMessage.content}
                 </Text>
               </View>
-              <Pressable onPress={handleCancelEdit}>
-                <Ionicons name="close" size={18} color={COLORS.textMuted} />
+              <Pressable
+                hitSlop={8}
+                style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                onPress={handleCancelEdit}
+              >
+                <Ionicons name="close" size={18} color={colors.textMuted} />
               </Pressable>
             </View>
           )}
@@ -1986,8 +2246,12 @@ export function ChatDetailScreen({
                   {formatMobilePreview(replyTo.type, replyTo.content, replyTo.deletedAt)}
                 </Text>
               </View>
-              <Pressable onPress={() => setReplyTo(null)}>
-                <Ionicons name="close" size={18} color={COLORS.textMuted} />
+              <Pressable
+                hitSlop={8}
+                style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                onPress={() => setReplyTo(null)}
+              >
+                <Ionicons name="close" size={18} color={colors.textMuted} />
               </Pressable>
             </View>
           )}
@@ -1995,10 +2259,11 @@ export function ChatDetailScreen({
           {recordingVoice ? (
             <View style={styles.recordingRow}>
               <Pressable
-                style={styles.recordCancelBtn}
+                hitSlop={8}
+                style={({ pressed }) => [styles.recordCancelBtn, pressed && { opacity: 0.72 }]}
                 onPress={() => void handleCancelVoiceRecord()}
               >
-                <Ionicons name="trash-outline" size={20} color={COLORS.danger} />
+                <Ionicons name="trash-outline" size={20} color={colors.danger} />
               </Pressable>
 
               <View style={styles.recordIndicatorBox}>
@@ -2015,7 +2280,8 @@ export function ChatDetailScreen({
               </View>
 
               <Pressable
-                style={styles.sendBtn}
+                hitSlop={8}
+                style={({ pressed }) => [styles.sendBtn, pressed && { opacity: 0.72 }]}
                 disabled={sending}
                 onPress={() => void handleSendVoiceRecord()}
               >
@@ -2027,18 +2293,20 @@ export function ChatDetailScreen({
               {!editingMessage && (
                 <>
                   <Pressable
-                    style={styles.attachBtn}
+                    hitSlop={8}
+                    style={({ pressed }) => [styles.attachBtn, pressed && { opacity: 0.72 }]}
                     disabled={sending}
                     onPress={() => setAttachMenuOpen(true)}
                   >
-                    <Ionicons name="add-circle-outline" size={23} color={COLORS.textMuted} />
+                    <Ionicons name="add-circle-outline" size={23} color={colors.textMuted} />
                   </Pressable>
                   <Pressable
-                    style={styles.attachBtn}
+                    hitSlop={8}
+                    style={({ pressed }) => [styles.attachBtn, pressed && { opacity: 0.72 }]}
                     disabled={sending}
                     onPress={() => void handlePickImage()}
                   >
-                    <Ionicons name="image-outline" size={22} color={COLORS.textMuted} />
+                    <Ionicons name="image-outline" size={22} color={colors.textMuted} />
                   </Pressable>
                 </>
               )}
@@ -2047,7 +2315,7 @@ export function ChatDetailScreen({
                 testID="chat-message-input"
                 style={styles.input}
                 placeholder={editingMessage ? "Изменить сообщение..." : "Сообщение..."}
-                placeholderTextColor={COLORS.textDim}
+                placeholderTextColor={colors.textDim}
                 value={text}
                 onChangeText={handleChangeComposerText}
                 multiline
@@ -2056,7 +2324,12 @@ export function ChatDetailScreen({
               {text.trim().length > 0 || Boolean(editingMessage) ? (
                 <Pressable
                   testID="chat-send-btn"
-                  style={[styles.sendBtn, (!text.trim() || sending) && { opacity: 0.45 }]}
+                  hitSlop={8}
+                  style={({ pressed }) => [
+                    styles.sendBtn,
+                    (!text.trim() || sending) && { opacity: 0.45 },
+                    pressed && { opacity: 0.72 },
+                  ]}
                   disabled={!text.trim() || sending}
                   onPress={() => void handleSend()}
                 >
@@ -2069,7 +2342,12 @@ export function ChatDetailScreen({
               ) : (
                 <Pressable
                   testID="chat-mic-btn"
-                  style={[styles.micBtn, sending && { opacity: 0.45 }]}
+                  hitSlop={8}
+                  style={({ pressed }) => [
+                    styles.micBtn,
+                    sending && { opacity: 0.45 },
+                    pressed && { opacity: 0.72 },
+                  ]}
                   disabled={sending}
                   onPress={() => void handleStartVoiceRecord()}
                   onLongPress={() => void handleStartVoiceRecord()}
@@ -2094,29 +2372,36 @@ export function ChatDetailScreen({
       <Modal
         visible={attachMenuOpen}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setAttachMenuOpen(false)}
       >
         <Pressable style={styles.menuBackdrop} onPress={() => setAttachMenuOpen(false)}>
           <View style={styles.menuCard}>
             <Text style={styles.sheetTitle}>Прикрепить</Text>
-            <Pressable style={styles.menuAction} onPress={() => void handlePickImage()}>
-              <Ionicons name="images-outline" size={19} color={COLORS.primary} />
+            <Pressable
+              style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
+              onPress={() => void handlePickImage()}
+            >
+              <Ionicons name="images-outline" size={19} color={colors.primary} />
               <Text style={styles.menuActionText}>Фото или видео из галереи</Text>
             </Pressable>
-            <Pressable style={styles.menuAction} onPress={() => void handlePickFile()}>
-              <Ionicons name="document-attach-outline" size={19} color={COLORS.primary} />
+            <Pressable
+              style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
+              onPress={() => void handlePickFile()}
+            >
+              <Ionicons name="document-attach-outline" size={19} color={colors.primary} />
               <Text style={styles.menuActionText}>Файл / документ</Text>
             </Pressable>
             {currentUserRole !== "guest" && (
               <Pressable
-                style={styles.menuAction}
+                style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                 onPress={() => {
                   setAttachMenuOpen(false);
                   setPollCreatorOpen(true);
                 }}
               >
-                <Ionicons name="stats-chart-outline" size={19} color={COLORS.primary} />
+                <Ionicons name="stats-chart-outline" size={19} color={colors.primary} />
                 <Text style={styles.menuActionText}>Создать опрос</Text>
               </Pressable>
             )}
@@ -2128,6 +2413,7 @@ export function ChatDetailScreen({
       <Modal
         visible={Boolean(menuMessage)}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => {
           setMenuMessage(null);
@@ -2147,20 +2433,22 @@ export function ChatDetailScreen({
                 {QUICK_REACTIONS.map((emoji) => (
                   <Pressable
                     key={emoji}
-                    style={styles.quickReactionBtn}
+                    hitSlop={6}
+                    style={({ pressed }) => [styles.quickReactionBtn, pressed && { opacity: 0.72 }]}
                     onPress={() => void handleReact(menuMessage, emoji)}
                   >
                     <Text style={{ fontSize: 22 }}>{emoji}</Text>
                   </Pressable>
                 ))}
                 <Pressable
-                  style={styles.quickReactionBtn}
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.quickReactionBtn, pressed && { opacity: 0.72 }]}
                   onPress={() => setMoreReactionsOpen((prev) => !prev)}
                 >
                   <Ionicons
                     name={moreReactionsOpen ? "chevron-up" : "add-circle-outline"}
                     size={22}
-                    color={COLORS.textMuted}
+                    color={colors.textMuted}
                   />
                 </Pressable>
               </View>
@@ -2170,7 +2458,8 @@ export function ChatDetailScreen({
                   {EXTRA_REACTIONS.map((emoji) => (
                     <Pressable
                       key={emoji}
-                      style={styles.quickReactionBtn}
+                      hitSlop={6}
+                      style={({ pressed }) => [styles.quickReactionBtn, pressed && { opacity: 0.72 }]}
                       onPress={() => void handleReact(menuMessage, emoji)}
                     >
                       <Text style={{ fontSize: 20 }}>{emoji}</Text>
@@ -2181,7 +2470,7 @@ export function ChatDetailScreen({
 
               {canPost && (
                 <Pressable
-                  style={styles.menuAction}
+                  style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                   onPress={() => {
                     setEditingMessage(null);
                     setReplyTo(menuMessage);
@@ -2189,7 +2478,7 @@ export function ChatDetailScreen({
                     setMoreReactionsOpen(false);
                   }}
                 >
-                  <Ionicons name="arrow-undo-outline" size={18} color={COLORS.text} />
+                  <Ionicons name="arrow-undo-outline" size={18} color={colors.text} />
                   <Text style={styles.menuActionText}>Ответить</Text>
                 </Pressable>
               )}
@@ -2198,7 +2487,7 @@ export function ChatDetailScreen({
                 menuMessage.type !== "sticker" &&
                 menuMessage.type !== "gif" && (
                   <Pressable
-                    style={styles.menuAction}
+                    style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                     onPress={() => {
                       if (typeof Clipboard?.setString === "function") {
                         Clipboard.setString(menuMessage.content);
@@ -2207,7 +2496,7 @@ export function ChatDetailScreen({
                       setMoreReactionsOpen(false);
                     }}
                   >
-                    <Ionicons name="copy-outline" size={18} color={COLORS.text} />
+                    <Ionicons name="copy-outline" size={18} color={colors.text} />
                     <Text style={styles.menuActionText}>Копировать текст</Text>
                   </Pressable>
                 )}
@@ -2216,16 +2505,16 @@ export function ChatDetailScreen({
                 menuMessage.senderId === currentUserId &&
                 menuMessage.type === "text" && (
                   <Pressable
-                    style={styles.menuAction}
+                    style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                     onPress={() => handleStartEdit(menuMessage)}
                   >
-                    <Ionicons name="pencil-outline" size={18} color={COLORS.text} />
+                    <Ionicons name="pencil-outline" size={18} color={colors.text} />
                     <Text style={styles.menuActionText}>Редактировать</Text>
                   </Pressable>
                 )}
 
               <Pressable
-                style={styles.menuAction}
+                style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                 onPress={() => {
                   const target = menuMessage;
                   setMenuMessage(null);
@@ -2233,16 +2522,16 @@ export function ChatDetailScreen({
                   setForwardMessage(target);
                 }}
               >
-                <Ionicons name="arrow-redo-outline" size={18} color={COLORS.text} />
+                <Ionicons name="arrow-redo-outline" size={18} color={colors.text} />
                 <Text style={styles.menuActionText}>Переслать</Text>
               </Pressable>
 
               {canPost && (
                 <Pressable
-                  style={styles.menuAction}
+                  style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                   onPress={() => void handleTogglePin(menuMessage, "all")}
                 >
-                  <Ionicons name="pin-outline" size={18} color={COLORS.text} />
+                  <Ionicons name="pin-outline" size={18} color={colors.text} />
                   <Text style={styles.menuActionText}>
                     {menuMessage.pinnedAt ? "Открепить у всех" : "Закрепить для всех"}
                   </Text>
@@ -2250,10 +2539,10 @@ export function ChatDetailScreen({
               )}
 
               <Pressable
-                style={styles.menuAction}
+                style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                 onPress={() => void handleTogglePin(menuMessage, "self")}
               >
-                <Ionicons name="bookmark-outline" size={18} color={COLORS.text} />
+                <Ionicons name="bookmark-outline" size={18} color={colors.text} />
                 <Text style={styles.menuActionText}>
                   {menuMessage.personalPinnedAt ? "Открепить у себя" : "Закрепить только для меня"}
                 </Text>
@@ -2261,11 +2550,11 @@ export function ChatDetailScreen({
 
               {(menuMessage.senderId === currentUserId || canManageMessages) && (
                 <Pressable
-                  style={styles.menuAction}
+                  style={({ pressed }) => [styles.menuAction, pressed && { opacity: 0.72 }]}
                   onPress={() => handleDeleteMessage(menuMessage)}
                 >
-                  <Ionicons name="trash-outline" size={18} color={COLORS.danger} />
-                  <Text style={[styles.menuActionText, { color: COLORS.danger }]}>Удалить</Text>
+                  <Ionicons name="trash-outline" size={18} color={colors.danger} />
+                  <Text style={[styles.menuActionText, { color: colors.danger }]}>Удалить</Text>
                 </Pressable>
               )}
             </Pressable>
@@ -2277,15 +2566,20 @@ export function ChatDetailScreen({
       <Modal
         visible={pinnedModalOpen}
         transparent
+        statusBarTranslucent
         animationType="slide"
         onRequestClose={() => setPinnedModalOpen(false)}
       >
         <View style={styles.menuBackdrop}>
-          <View style={styles.pinnedModal}>
+          <View style={[styles.pinnedModal, { paddingBottom: Math.max(insets.bottom, 16) }]}>
             <View style={styles.pinnedHeader}>
               <Text style={styles.pinnedTitle}>Закреплённые сообщения</Text>
-              <Pressable onPress={() => setPinnedModalOpen(false)}>
-                <Ionicons name="close" size={22} color={COLORS.textMuted} />
+              <Pressable
+                hitSlop={8}
+                style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                onPress={() => setPinnedModalOpen(false)}
+              >
+                <Ionicons name="close" size={22} color={colors.textMuted} />
               </Pressable>
             </View>
             <FlatList
@@ -2293,7 +2587,7 @@ export function ChatDetailScreen({
               keyExtractor={(m) => m.id}
               renderItem={({ item }) => (
                 <Pressable
-                  style={styles.pinnedItem}
+                  style={({ pressed }) => [styles.pinnedItem, pressed && { opacity: 0.72 }]}
                   onPress={() => {
                     setPinnedModalOpen(false);
                     void jumpToMessage(item.id);
@@ -2368,394 +2662,444 @@ export function ChatDetailScreen({
   );
 }
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: COLORS.bg },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 10,
-    backgroundColor: COLORS.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-  },
-  backBtn: { padding: 6 },
-  headerProfileTouch: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  avatarWrap: { position: "relative" },
-  avatar: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  avatarText: { color: "#fff", fontWeight: "700", fontSize: 13 },
-  presenceDot: {
-    position: "absolute",
-    right: -1,
-    bottom: -1,
-    width: 11,
-    height: 11,
-    borderRadius: 6,
-    borderWidth: 2,
-    borderColor: COLORS.surface,
-  },
-  presenceDotOnline: { backgroundColor: COLORS.success },
-  presenceDotInCall: { backgroundColor: COLORS.primary },
-  title: { color: COLORS.text, fontSize: 15, fontWeight: "700" },
-  subtitle: { color: COLORS.textMuted, fontSize: 11 },
-  headerActions: { flexDirection: "row", alignItems: "center", gap: 4 },
-  headerIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  callIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: COLORS.surfaceAlt,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  inChatSearchWrap: {
-    backgroundColor: COLORS.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  inChatSearchRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 12,
-    paddingHorizontal: 10,
-    height: 36,
-  },
-  inChatSearchInput: { flex: 1, color: COLORS.text, fontSize: 13 },
-  searchResultsBox: {
-    marginTop: 8,
-    backgroundColor: COLORS.bg,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  searchEmptyText: {
-    color: COLORS.textMuted,
-    fontSize: 12,
-    textAlign: "center",
-    paddingVertical: 12,
-  },
-  searchResultRow: {
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-  },
-  searchResultTop: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  searchResultSender: { color: COLORS.primary, fontSize: 11.5, fontWeight: "600" },
-  searchResultTime: { color: COLORS.textDim, fontSize: 10.5 },
-  searchResultPreview: { color: COLORS.text, fontSize: 12.5, marginTop: 2 },
-  pinBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    backgroundColor: COLORS.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-  },
-  pinBannerText: { flex: 1, color: COLORS.text, fontSize: 12 },
-  errorBanner: { backgroundColor: "rgba(244,63,94,0.2)", padding: 8 },
-  errorText: { color: "#fecdd3", fontSize: 12, textAlign: "center" },
-  center: { flex: 1, alignItems: "center", justifyContent: "center" },
-  listContent: { padding: 12, gap: 8 },
-  historyBtn: {
-    alignSelf: "center",
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    marginVertical: 4,
-  },
-  historyBtnText: { color: COLORS.primary, fontSize: 12, fontWeight: "600" },
-  systemMsg: {
-    alignSelf: "center",
-    backgroundColor: "rgba(255,255,255,0.08)",
-    borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-    marginVertical: 4,
-  },
-  systemMsgText: { color: COLORS.textMuted, fontSize: 11, textAlign: "center" },
-  bubbleWrap: { flexDirection: "row", marginVertical: 2, borderRadius: 12 },
-  bubbleWrapMine: { justifyContent: "flex-end" },
-  bubbleWrapOther: { justifyContent: "flex-start" },
-  highlightedRow: { backgroundColor: "rgba(51,144,236,0.16)" },
-  bubble: { maxWidth: "84%", borderRadius: 14, paddingHorizontal: 12, paddingVertical: 8 },
-  bubbleMine: { backgroundColor: COLORS.outgoingBubble, borderBottomRightRadius: 4 },
-  bubbleOther: { backgroundColor: COLORS.incomingBubble, borderBottomLeftRadius: 4 },
-  highlightedBubble: {
-    borderWidth: 1.5,
-    borderColor: COLORS.primary,
-  },
-  senderName: { color: COLORS.primary, fontSize: 11, fontWeight: "600", marginBottom: 3 },
-  forwardedHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    marginBottom: 4,
-  },
-  forwardedText: { color: "#7dd3fc", fontSize: 11, fontStyle: "italic", flexShrink: 1 },
-  replyQuote: {
-    borderLeftWidth: 2,
-    borderLeftColor: COLORS.primary,
-    paddingLeft: 8,
-    marginBottom: 5,
-  },
-  replyQuoteAuthor: { color: COLORS.primary, fontSize: 11, fontWeight: "600" },
-  replyQuoteText: { color: COLORS.textMuted, fontSize: 11 },
-  deletedMsgText: { color: COLORS.textMuted, fontSize: 13, fontStyle: "italic" },
-  attImage: { width: 220, height: 160, borderRadius: 10, marginBottom: 6 },
-  attFile: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: "rgba(0,0,0,0.22)",
-    borderRadius: 8,
-    padding: 8,
-    marginBottom: 6,
-  },
-  attFileName: { color: COLORS.text, fontSize: 12.5, fontWeight: "500" },
-  attFileSize: { color: COLORS.textMuted, fontSize: 10.5 },
-  msgMeta: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", marginTop: 4 },
-  editedTag: { color: COLORS.textMuted, fontSize: 10, fontStyle: "italic" },
-  msgTime: { color: COLORS.textMuted, fontSize: 10 },
-  reactionsRow: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 6 },
-  reactionBadge: {
-    backgroundColor: "rgba(255,255,255,0.08)",
-    borderRadius: 999,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  reactionBadgeActive: { backgroundColor: "rgba(51,144,236,0.35)" },
-  reactionText: { color: COLORS.text, fontSize: 12 },
-  jumpBottomBtn: {
-    position: "absolute",
-    right: 14,
-    bottom: 14,
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: COLORS.surfaceAlt,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-    alignItems: "center",
-    justifyContent: "center",
-    shadowColor: "#000",
-    shadowOpacity: 0.35,
-    shadowRadius: 4,
-    elevation: 4,
-  },
-  jumpBottomBadge: {
-    position: "absolute",
-    top: -6,
-    right: -4,
-    backgroundColor: COLORS.primary,
-    borderRadius: 999,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-  },
-  jumpBottomBadgeText: { color: "#fff", fontSize: 10, fontWeight: "700" },
-  composerWrap: {
-    backgroundColor: COLORS.surface,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-    paddingHorizontal: 8,
-    paddingVertical: 8,
-  },
-  replyBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    borderLeftWidth: 3,
-    borderLeftColor: COLORS.primary,
-    paddingLeft: 8,
-    paddingBottom: 6,
-    marginBottom: 4,
-  },
-  replyBarTitle: { color: COLORS.primary, fontSize: 11, fontWeight: "600" },
-  replyBarBody: { color: COLORS.textMuted, fontSize: 12 },
-  composerRow: { flexDirection: "row", alignItems: "flex-end", gap: 6 },
-  attachBtn: { padding: 6 },
-  input: {
-    flex: 1,
-    maxHeight: 110,
-    backgroundColor: COLORS.surfaceAlt,
-    color: COLORS.text,
-    borderRadius: 20,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    fontSize: 14,
-  },
-  sendBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: COLORS.primary,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  micBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: COLORS.primaryDark,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  recordingRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    minHeight: 40,
-  },
-  recordCancelBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: "rgba(244,63,94,0.16)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  recordIndicatorBox: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 20,
-    paddingHorizontal: 12,
-    height: 38,
-  },
-  recordDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: COLORS.danger,
-  },
-  recordTimer: {
-    color: COLORS.text,
-    fontSize: 13,
-    fontWeight: "700",
-    minWidth: 36,
-  },
-  liveWaveRow: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "flex-end",
-    gap: 2,
-    height: 22,
-  },
-  liveWaveBar: {
-    width: 3,
-    borderRadius: 2,
-    backgroundColor: COLORS.primary,
-  },
-  readOnlyBar: {
-    padding: 12,
-    backgroundColor: COLORS.surface,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-    alignItems: "center",
-  },
-  readOnlyText: { color: COLORS.textMuted, fontSize: 12 },
-  menuBackdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.6)",
-    justifyContent: "center",
-    padding: 24,
-  },
-  menuCard: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 16,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  sheetTitle: { color: COLORS.text, fontSize: 15, fontWeight: "700", marginBottom: 8 },
-  quickReactions: {
-    flexDirection: "row",
-    justifyContent: "space-around",
-    alignItems: "center",
-    paddingBottom: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-    marginBottom: 8,
-  },
-  extraReactions: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "space-around",
-    gap: 6,
-    paddingBottom: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-    marginBottom: 8,
-  },
-  quickReactionBtn: { padding: 4 },
-  menuAction: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10 },
-  menuActionText: { color: COLORS.text, fontSize: 14 },
-  pinnedModal: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 16,
-    padding: 16,
-    maxHeight: "74%",
-  },
-  pinnedHeader: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 10,
-  },
-  pinnedTitle: { color: COLORS.text, fontSize: 16, fontWeight: "700" },
-  pinnedItem: {
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-  },
-  pinnedItemTop: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  pinnedAuthor: { color: COLORS.primary, fontSize: 12, fontWeight: "600" },
-  pinnedBadgesRow: { flexDirection: "row", gap: 4 },
-  pinScopeBadge: {
-    backgroundColor: "rgba(51,144,236,0.2)",
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  pinScopeSelfBadge: {
-    backgroundColor: "rgba(139,92,246,0.22)",
-  },
-  pinScopeBadgeText: { color: COLORS.text, fontSize: 10, fontWeight: "600" },
-  pinnedContent: { color: COLORS.text, fontSize: 13, marginTop: 3 },
-});
+const createStyles = (colors: ThemePalette, isDark: boolean) =>
+  StyleSheet.create({
+    container: { flex: 1, backgroundColor: colors.chatBg },
+    header: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      paddingHorizontal: 8,
+      paddingVertical: 10,
+      backgroundColor: colors.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    backBtn: { padding: 6 },
+    headerProfileTouch: {
+      flex: 1,
+      minWidth: 0,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+    },
+    avatarWrap: { position: "relative" },
+    avatar: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    avatarText: { color: "#fff", fontWeight: "700", fontSize: 13 },
+    presenceDot: {
+      position: "absolute",
+      right: -1,
+      bottom: -1,
+      width: 11,
+      height: 11,
+      borderRadius: 6,
+      borderWidth: 2,
+      borderColor: colors.surface,
+    },
+    presenceDotOnline: { backgroundColor: colors.success },
+    presenceDotInCall: { backgroundColor: colors.primary },
+    title: { color: colors.text, fontSize: 15, fontWeight: "700" },
+    subtitle: { color: colors.textMuted, fontSize: 11 },
+    headerActions: { flexDirection: "row", alignItems: "center", gap: 4 },
+    headerIconBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    callIconBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      backgroundColor: colors.surfaceAlt,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    inChatSearchWrap: {
+      backgroundColor: colors.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+    },
+    inChatSearchRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 12,
+      paddingHorizontal: 10,
+      height: 36,
+    },
+    inChatSearchInput: { flex: 1, color: colors.text, fontSize: 13 },
+    searchResultsBox: {
+      marginTop: 8,
+      backgroundColor: colors.bg,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    searchEmptyText: {
+      color: colors.textMuted,
+      fontSize: 12,
+      textAlign: "center",
+      paddingVertical: 12,
+    },
+    searchResultRow: {
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    searchResultTop: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    searchResultSender: { color: colors.primary, fontSize: 11.5, fontWeight: "600" },
+    searchResultTime: { color: colors.textDim, fontSize: 10.5 },
+    searchResultPreview: { color: colors.text, fontSize: 12.5, marginTop: 2 },
+    pinBanner: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+      backgroundColor: colors.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    pinBannerText: { flex: 1, color: colors.text, fontSize: 12 },
+    errorBanner: { backgroundColor: colors.dangerSurface, padding: 8 },
+    errorText: { color: colors.dangerText, fontSize: 12, textAlign: "center" },
+    listContent: { padding: 12, paddingBottom: 18 },
+    historyBtn: {
+      alignSelf: "center",
+      paddingVertical: 8,
+      paddingHorizontal: 14,
+      marginVertical: 4,
+    },
+    historyBtnText: { color: colors.primary, fontSize: 12, fontWeight: "600" },
+    dateSeparatorWrap: {
+      alignItems: "center",
+      marginTop: 10,
+      marginBottom: 6,
+    },
+    dateSeparatorPill: {
+      backgroundColor: colors.systemPill,
+      borderRadius: 999,
+      paddingHorizontal: 12,
+      paddingVertical: 4,
+    },
+    dateSeparatorText: {
+      color: colors.textMuted,
+      fontSize: 11.5,
+      fontWeight: "600",
+    },
+    systemMsg: {
+      alignSelf: "center",
+      backgroundColor: colors.systemPill,
+      borderRadius: 999,
+      paddingHorizontal: 12,
+      paddingVertical: 4,
+      marginVertical: 4,
+    },
+    systemMsgText: { color: colors.textMuted, fontSize: 11, textAlign: "center" },
+    bubbleWrap: { flexDirection: "row", borderRadius: 12 },
+    bubbleWrapMine: { justifyContent: "flex-end" },
+    bubbleWrapOther: { justifyContent: "flex-start" },
+    highlightedRow: { backgroundColor: colors.primarySurface },
+    bubble: {
+      maxWidth: "84%",
+      borderRadius: 14,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+    },
+    bubbleMine: { backgroundColor: colors.outgoingBubble, borderBottomRightRadius: 4 },
+    bubbleOther: {
+      backgroundColor: colors.incomingBubble,
+      borderBottomLeftRadius: 4,
+      ...(isDark
+        ? {}
+        : {
+            borderWidth: 1,
+            borderColor: colors.surfaceBorder,
+          }),
+    },
+    highlightedBubble: {
+      borderWidth: 1.5,
+      borderColor: colors.primary,
+    },
+    senderName: { color: colors.primary, fontSize: 11, fontWeight: "600", marginBottom: 3 },
+    forwardedHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      marginBottom: 4,
+    },
+    forwardedText: { color: colors.infoText, fontSize: 11, fontStyle: "italic", flexShrink: 1 },
+    forwardedTextMine: { color: "#e0f2fe" },
+    replyQuote: {
+      borderLeftWidth: 2,
+      borderLeftColor: colors.primary,
+      paddingLeft: 8,
+      marginBottom: 5,
+    },
+    replyQuoteMine: {
+      borderLeftColor: "rgba(224, 242, 254, 0.85)",
+    },
+    replyQuoteAuthor: { color: colors.primary, fontSize: 11, fontWeight: "600" },
+    replyQuoteAuthorMine: { color: "#e0f2fe" },
+    replyQuoteText: { color: colors.textMuted, fontSize: 11 },
+    replyQuoteTextMine: { color: colors.outgoingTextMuted },
+    deletedMsgText: { color: colors.textMuted, fontSize: 13, fontStyle: "italic" },
+    deletedMsgTextMine: { color: colors.outgoingTextMuted },
+    attImage: { width: 220, height: 160, borderRadius: 10, marginBottom: 6 },
+    attFile: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      backgroundColor: colors.chipBg,
+      borderRadius: 8,
+      padding: 8,
+      marginBottom: 6,
+    },
+    attFileMine: {
+      backgroundColor: "rgba(0,0,0,0.2)",
+    },
+    attFileName: { color: colors.text, fontSize: 12.5, fontWeight: "500" },
+    attFileNameMine: { color: colors.outgoingText },
+    attFileSize: { color: colors.textMuted, fontSize: 10.5 },
+    attFileSizeMine: { color: colors.outgoingTextMuted },
+    msgMeta: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", marginTop: 4 },
+    editedTag: { color: colors.textMuted, fontSize: 10, fontStyle: "italic" },
+    editedTagMine: { color: colors.outgoingTextMuted },
+    msgTime: { color: colors.textMuted, fontSize: 10 },
+    msgTimeMine: { color: colors.outgoingTextMuted },
+    reactionsRow: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 6 },
+    reactionBadge: {
+      backgroundColor: colors.chipBg,
+      borderRadius: 999,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+    },
+    reactionBadgeMine: {
+      backgroundColor: "rgba(255,255,255,0.16)",
+    },
+    reactionBadgeActive: { backgroundColor: colors.primarySurface },
+    reactionBadgeMineActive: { backgroundColor: "rgba(255,255,255,0.32)" },
+    reactionText: { color: colors.text, fontSize: 12 },
+    reactionTextMine: { color: "#ffffff" },
+    jumpBottomBtn: {
+      position: "absolute",
+      right: 14,
+      bottom: 14,
+      width: 42,
+      height: 42,
+      borderRadius: 21,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      alignItems: "center",
+      justifyContent: "center",
+      shadowColor: "#000",
+      shadowOpacity: 0.28,
+      shadowRadius: 6,
+      shadowOffset: { width: 0, height: 2 },
+      elevation: 5,
+    },
+    jumpBottomBadge: {
+      position: "absolute",
+      top: -6,
+      right: -4,
+      backgroundColor: colors.primary,
+      borderRadius: 999,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+    },
+    jumpBottomBadgeText: { color: "#fff", fontSize: 10, fontWeight: "700" },
+    composerWrap: {
+      backgroundColor: colors.surface,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+      paddingHorizontal: 8,
+      paddingVertical: 8,
+    },
+    replyBar: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      borderLeftWidth: 3,
+      borderLeftColor: colors.primary,
+      paddingLeft: 8,
+      paddingBottom: 6,
+      marginBottom: 4,
+    },
+    replyBarTitle: { color: colors.primary, fontSize: 11, fontWeight: "600" },
+    replyBarBody: { color: colors.textMuted, fontSize: 12 },
+    composerRow: { flexDirection: "row", alignItems: "flex-end", gap: 6 },
+    attachBtn: { padding: 6 },
+    input: {
+      flex: 1,
+      maxHeight: 110,
+      backgroundColor: colors.surfaceAlt,
+      color: colors.text,
+      borderRadius: 20,
+      paddingHorizontal: 14,
+      paddingVertical: 9,
+      fontSize: 14,
+    },
+    sendBtn: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      backgroundColor: colors.primary,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    micBtn: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      backgroundColor: colors.primaryDark,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    recordingRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      minHeight: 40,
+    },
+    recordCancelBtn: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      backgroundColor: colors.dangerSurface,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    recordIndicatorBox: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 20,
+      paddingHorizontal: 12,
+      height: 38,
+    },
+    recordDot: {
+      width: 8,
+      height: 8,
+      borderRadius: 4,
+      backgroundColor: colors.danger,
+    },
+    recordTimer: {
+      color: colors.text,
+      fontSize: 13,
+      fontWeight: "700",
+      minWidth: 36,
+    },
+    liveWaveRow: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "flex-end",
+      gap: 2,
+      height: 22,
+    },
+    liveWaveBar: {
+      width: 3,
+      borderRadius: 2,
+      backgroundColor: colors.primary,
+    },
+    readOnlyBar: {
+      padding: 12,
+      backgroundColor: colors.surface,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+      alignItems: "center",
+    },
+    readOnlyText: { color: colors.textMuted, fontSize: 12 },
+    menuBackdrop: {
+      flex: 1,
+      backgroundColor: colors.backdrop,
+      justifyContent: "center",
+      padding: 24,
+    },
+    menuCard: {
+      backgroundColor: colors.surface,
+      borderRadius: 16,
+      padding: 14,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    sheetTitle: { color: colors.text, fontSize: 15, fontWeight: "700", marginBottom: 8 },
+    quickReactions: {
+      flexDirection: "row",
+      justifyContent: "space-around",
+      alignItems: "center",
+      paddingBottom: 12,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+      marginBottom: 8,
+    },
+    extraReactions: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      justifyContent: "space-around",
+      gap: 6,
+      paddingBottom: 10,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+      marginBottom: 8,
+    },
+    quickReactionBtn: { padding: 4 },
+    menuAction: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10 },
+    menuActionText: { color: colors.text, fontSize: 14 },
+    pinnedModal: {
+      backgroundColor: colors.surface,
+      borderRadius: 16,
+      padding: 16,
+      maxHeight: "74%",
+    },
+    pinnedHeader: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+      alignItems: "center",
+      marginBottom: 10,
+    },
+    pinnedTitle: { color: colors.text, fontSize: 16, fontWeight: "700" },
+    pinnedItem: {
+      paddingVertical: 10,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    pinnedItemTop: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    pinnedAuthor: { color: colors.primary, fontSize: 12, fontWeight: "600" },
+    pinnedBadgesRow: { flexDirection: "row", gap: 4 },
+    pinScopeBadge: {
+      backgroundColor: colors.primarySurface,
+      borderRadius: 6,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+    },
+    pinScopeSelfBadge: {
+      backgroundColor: colors.violetSurface,
+    },
+    pinScopeBadgeText: { color: colors.text, fontSize: 10, fontWeight: "600" },
+    pinnedContent: { color: colors.text, fontSize: 13, marginTop: 3 },
+  });

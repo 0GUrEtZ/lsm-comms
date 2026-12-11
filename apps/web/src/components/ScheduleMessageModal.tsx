@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { CalendarClock, Clock, Loader2, X } from "lucide-react";
+import { useModalA11y } from "../lib/useModalA11y";
 
 interface ScheduleMessageModalProps {
   messagePreview: string;
@@ -25,16 +26,15 @@ export function ScheduleMessageModal({
     toDatetimeLocalValue(new Date(Date.now() + 10 * 60_000)),
   );
   const [localError, setLocalError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLFormElement>(null);
 
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !submitting) {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, submitting]);
+  useModalA11y({
+    open: true,
+    onClose: () => {
+      if (!submitting) onClose();
+    },
+    containerRef: dialogRef,
+  });
 
   function applyPreset(minutesFromNow: number | "tomorrow_9am") {
     setLocalError(null);
@@ -63,15 +63,19 @@ export function ScheduleMessageModal({
   return (
     <div
       data-testid="schedule-message-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Отложить отправку"
       onClick={() => {
         if (!submitting) onClose();
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
     >
       <form
+        ref={dialogRef}
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-sm overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+        className="animate-lsm-pop w-full max-w-sm overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-semibold">

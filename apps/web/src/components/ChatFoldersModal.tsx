@@ -24,6 +24,7 @@ import type {
   ConversationSummaryDTO,
 } from "@lsm/shared";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { useModalA11y } from "../lib/useModalA11y";
 
 export const FOLDER_ICON_OPTIONS: Array<{
   id: ChatFolderIcon;
@@ -122,6 +123,9 @@ export function ChatFolderModal({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({ open, onClose, containerRef: dialogRef });
 
   useEffect(() => {
     if (!open) return;
@@ -139,15 +143,6 @@ export function ChatFolderModal({
     setSearch("");
     setConfirmDelete(false);
   }, [open, initialFolder]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
 
   const availableTypeOptions = useMemo(
     () => (isExternalUser ? TYPE_OPTIONS.filter((t) => t.type !== "channel") : TYPE_OPTIONS),
@@ -209,7 +204,10 @@ export function ChatFolderModal({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#060b12]/75 p-4 backdrop-blur-sm"
     >
-      <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl">
+      <div
+        ref={dialogRef}
+        className="animate-lsm-pop flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl"
+      >
         <div className="flex items-start justify-between gap-3 border-b border-white/[0.06] bg-[#131c26] px-5 py-4">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-sky-500/30 bg-sky-500/15 text-sky-400">
@@ -492,6 +490,9 @@ export function AssignConversationFoldersModal({
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(new Set());
   const foldersRef = useRef(folders);
   foldersRef.current = folders;
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({ open: open && Boolean(conversation), onClose, containerRef: dialogRef });
 
   useEffect(() => {
     if (!open || !conversation) return;
@@ -500,15 +501,6 @@ export function AssignConversationFoldersModal({
       .map((f) => f.id);
     setSelectedFolderIds(new Set(initial));
   }, [open, conversation?.id]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
 
   if (!open || !conversation) return null;
 
@@ -535,7 +527,10 @@ export function AssignConversationFoldersModal({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#060b12]/75 p-4 backdrop-blur-sm"
     >
-      <div className="flex max-h-[80vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl">
+      <div
+        ref={dialogRef}
+        className="animate-lsm-pop flex max-h-[80vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl"
+      >
         <div className="flex items-start justify-between gap-3 border-b border-white/[0.06] bg-[#131c26] px-5 py-4">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-sky-500/30 bg-sky-500/15 text-sky-400">

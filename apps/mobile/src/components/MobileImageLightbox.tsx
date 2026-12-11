@@ -16,7 +16,6 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { File, Paths } from "expo-file-system";
 import { Ionicons } from "@expo/vector-icons";
-import { COLORS } from "../theme";
 
 interface MobileImageLightboxProps {
   visible: boolean;
@@ -82,17 +81,28 @@ export function MobileImageLightbox({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      statusBarTranslucent
+      animationType="fade"
+      onRequestClose={onClose}
+    >
       <View style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
         <View style={styles.topBar}>
-          <Pressable style={styles.iconBtn} onPress={onClose}>
+          <Pressable
+            hitSlop={8}
+            style={({ pressed }) => [styles.iconBtn, pressed && { opacity: 0.72 }]}
+            onPress={onClose}
+          >
             <Ionicons name="close" size={24} color="#fff" />
           </Pressable>
           <Text style={styles.fileName} numberOfLines={1}>
             {fileName || "Изображение"}
           </Text>
           <Pressable
-            style={styles.iconBtn}
+            hitSlop={8}
+            style={({ pressed }) => [styles.iconBtn, pressed && { opacity: 0.72 }]}
             disabled={sharing || !imageUrl}
             onPress={() => void handleShareOrSave()}
           >
@@ -134,7 +144,10 @@ export function MobileImageLightbox({
         )}
 
         <View style={styles.bottomHint}>
-          <Pressable style={styles.zoomToggleBtn} onPress={() => setZoomed((z) => !z)}>
+          <Pressable
+            style={({ pressed }) => [styles.zoomToggleBtn, pressed && { opacity: 0.72 }]}
+            onPress={() => setZoomed((z) => !z)}
+          >
             <Ionicons name={zoomed ? "contract-outline" : "expand-outline"} size={16} color="#fff" />
             <Text style={styles.zoomToggleText}>
               {zoomed ? "Сбросить масштаб" : "Увеличить"}
@@ -168,7 +181,7 @@ const styles = StyleSheet.create({
   },
   fileName: {
     flex: 1,
-    color: COLORS.text,
+    color: "#f1f5f9",
     fontSize: 14,
     fontWeight: "600",
   },

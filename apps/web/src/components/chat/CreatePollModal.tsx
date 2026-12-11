@@ -1,5 +1,6 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { BarChart2, Loader2, Plus, Trash2, X } from "lucide-react";
+import { useModalA11y } from "../../lib/useModalA11y";
 
 export interface CreatePollModalProps {
   open: boolean;
@@ -19,6 +20,15 @@ export function CreatePollModal({ open, onClose, onCreatePoll }: CreatePollModal
   const [isAnonymous, setIsAnonymous] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLFormElement>(null);
+
+  useModalA11y({
+    open,
+    onClose: () => {
+      if (!submitting) onClose();
+    },
+    containerRef: dialogRef,
+  });
 
   useEffect(() => {
     if (!open) {
@@ -30,15 +40,6 @@ export function CreatePollModal({ open, onClose, onCreatePoll }: CreatePollModal
       setError(null);
     }
   }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, submitting, onClose]);
 
   if (!open) return null;
 
@@ -91,9 +92,10 @@ export function CreatePollModal({ open, onClose, onCreatePoll }: CreatePollModal
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
     >
       <form
+        ref={dialogRef}
         onSubmit={(e) => void handleSubmit(e)}
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+        className="animate-lsm-pop flex max-h-[86vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-semibold">

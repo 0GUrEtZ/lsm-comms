@@ -16,6 +16,7 @@ import {
   Download,
   List,
   Loader2,
+  MessageCircle,
   PanelRight,
   Pin,
   PinOff,
@@ -48,8 +49,11 @@ import {
   getInitials,
   isSameCalendarDay,
 } from "../lib/uiHelpers";
+import { getOpenModalCount, useModalA11y } from "../lib/useModalA11y";
 import { AttachmentComposerModal } from "./AttachmentComposerModal";
+import { EmptyState } from "./EmptyState";
 import { ScheduleMessageModal } from "./ScheduleMessageModal";
+import { ChatMessagesSkeleton } from "./Skeletons";
 import { CreatePollModal } from "./chat/CreatePollModal";
 import { ForwardModal } from "./chat/ForwardModal";
 import {
@@ -279,6 +283,12 @@ export function ChatPanel({
   const endRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<MessageComposerHandle>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const deleteDialogRef = useRef<HTMLDivElement>(null);
+  const pinDialogRef = useRef<HTMLDivElement>(null);
+  const pinnedDrawerRef = useRef<HTMLDivElement>(null);
+  const scheduledDrawerRef = useRef<HTMLDivElement>(null);
+  const lightboxRef = useRef<HTMLDivElement>(null);
+  const animatedMessageIdsRef = useRef<Set<string>>(new Set());
   const dragDepthRef = useRef(0);
   const highlightTimerRef = useRef<number | null>(null);
 
@@ -538,6 +548,7 @@ export function ChatPanel({
     setLoadingNewer(false);
     setUnreadBelowCount(0);
     setLoadedConversationId(null);
+    animatedMessageIdsRef.current.clear();
     initialScrollDoneRef.current = false;
     isNearBottomRef.current = true;
     pendingScrollAdjustRef.current = null;
@@ -665,6 +676,7 @@ export function ChatPanel({
       if (!isNearBottomRef.current && msg.senderId !== currentUserIdRef.current) {
         setUnreadBelowCount((c) => c + 1);
       }
+      animatedMessageIdsRef.current.add(msg.id);
       setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
     };
 
@@ -1037,40 +1049,80 @@ export function ChatPanel({
     return () => document.removeEventListener("mousedown", onMouseDown);
   }, [openPickerMessageId]);
 
+  useModalA11y({
+    open: Boolean(deleteConfirmMessage),
+    onClose: () => {
+      if (!deletingMessage) setDeleteConfirmMessage(null);
+    },
+    containerRef: deleteDialogRef,
+  });
+  useModalA11y({
+    open: Boolean(pinDialogMessage),
+    onClose: () => setPinDialogMessage(null),
+    containerRef: pinDialogRef,
+  });
+  useModalA11y({
+    open: pinnedListOpen,
+    onClose: () => setPinnedListOpen(false),
+    containerRef: pinnedDrawerRef,
+  });
+  useModalA11y({
+    open: scheduledDrawerOpen,
+    onClose: () => setScheduledDrawerOpen(false),
+    containerRef: scheduledDrawerRef,
+  });
+  useModalA11y({
+    open: Boolean(lightboxAtt),
+    onClose: () => setLightboxAtt(null),
+    containerRef: lightboxRef,
+  });
+
+  useEffect(() => {
+    const onFocusSearch = () => {
+      setSearchOpen(true);
+      window.setTimeout(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }, 0);
+    };
+    window.addEventListener("lsm:focus-chat-search", onFocusSearch);
+    return () => window.removeEventListener("lsm:focus-chat-search", onFocusSearch);
+  }, []);
+
   useEffect(() => {
     if (
-      !lightboxAtt &&
       !openPickerMessageId &&
-      !pinDialogMessage &&
-      !pinnedListOpen &&
-      !scheduledDrawerOpen &&
-      !deleteConfirmMessage &&
-      !sharedMediaOpen
+      !sharedMediaOpen &&
+      !searchOpen &&
+      !activeEditingMessage &&
+      !replyTo
     ) {
       return;
     }
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        if (lightboxAtt) setLightboxAtt(null);
-        else if (deleteConfirmMessage && !deletingMessage) setDeleteConfirmMessage(null);
-        else if (pinDialogMessage) setPinDialogMessage(null);
-        else if (pinnedListOpen) setPinnedListOpen(false);
-        else if (scheduledDrawerOpen) setScheduledDrawerOpen(false);
-        else if (openPickerMessageId) setOpenPickerMessageId(null);
-        else if (sharedMediaOpen) setSharedMediaOpen(false);
+      if (e.key !== "Escape" || e.defaultPrevented || getOpenModalCount() > 0) return;
+      if (openPickerMessageId) {
+        setOpenPickerMessageId(null);
+      } else if (sharedMediaOpen) {
+        setSharedMediaOpen(false);
+      } else if (searchOpen) {
+        setSearchOpen(false);
+        setSearchQuery("");
+      } else if (activeEditingMessage) {
+        setEditingMessage(null);
+      } else if (replyTo) {
+        setReplyTo(null);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    lightboxAtt,
     openPickerMessageId,
-    pinDialogMessage,
-    pinnedListOpen,
-    scheduledDrawerOpen,
-    deleteConfirmMessage,
-    deletingMessage,
     sharedMediaOpen,
+    searchOpen,
+    activeEditingMessage,
+    replyTo,
+    setReplyTo,
   ]);
 
   const jumpToMessage = useCallback(
@@ -1168,6 +1220,7 @@ export function ChatPanel({
           await reloadLatestMessages();
         } else {
           isNearBottomRef.current = true;
+          animatedMessageIdsRef.current.add(res.message.id);
           setMessages((prev) =>
             prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
           );
@@ -1228,6 +1281,7 @@ export function ChatPanel({
           await reloadLatestMessages();
         } else {
           isNearBottomRef.current = true;
+          animatedMessageIdsRef.current.add(res.message.id);
           setMessages((prev) =>
             prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
           );
@@ -1267,6 +1321,7 @@ export function ChatPanel({
           await reloadLatestMessages();
         } else {
           isNearBottomRef.current = true;
+          animatedMessageIdsRef.current.add(res.message.id);
           setMessages((prev) =>
             prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
           );
@@ -1315,6 +1370,7 @@ export function ChatPanel({
         await reloadLatestMessages();
       } else {
         isNearBottomRef.current = true;
+        animatedMessageIdsRef.current.add(res.message.id);
         setMessages((prev) =>
           prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
         );
@@ -1547,6 +1603,7 @@ export function ChatPanel({
       await reloadLatestMessages();
     } else {
       isNearBottomRef.current = true;
+      animatedMessageIdsRef.current.add(res.message.id);
       setMessages((prev) =>
         prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message],
       );
@@ -1891,15 +1948,43 @@ export function ChatPanel({
                 </div>
               )}
 
-              {messages.length === 0 && !error && (
+              {loadedConversationId !== conversationId && !error ? (
+                <ChatMessagesSkeleton />
+              ) : messages.length === 0 && !error ? (
                 <div className="flex h-full items-center justify-center py-10">
-                  <div className="rounded-full bg-[#182533]/85 px-4 py-1.5 text-xs text-slate-300 shadow-sm backdrop-blur-xs">
-                    {searchQuery.trim()
-                      ? "Ничего не найдено по вашему запросу."
-                      : "Сообщений пока нет. Напишите первым!"}
-                  </div>
+                  <EmptyState
+                    compact
+                    tone={searchQuery.trim() ? "slate" : "sky"}
+                    icon={
+                      searchQuery.trim() ? (
+                        <Search className="h-5 w-5" />
+                      ) : (
+                        <MessageCircle className="h-5 w-5" />
+                      )
+                    }
+                    title={
+                      searchQuery.trim()
+                        ? "Совпадений не найдено"
+                        : "Сообщений пока нет"
+                    }
+                    description={
+                      searchQuery.trim()
+                        ? "Попробуйте изменить или сбросить поисковый запрос."
+                        : canPost
+                          ? "Напишите первое сообщение в этом чате."
+                          : "История сообщений пока пуста."
+                    }
+                    primaryAction={
+                      searchQuery.trim()
+                        ? {
+                            label: "Сбросить поиск",
+                            onClick: () => setSearchQuery(""),
+                          }
+                        : undefined
+                    }
+                  />
                 </div>
-              )}
+              ) : null}
 
               {messages.map((msg, index) => {
                 const prevMsg = index > 0 ? messages[index - 1] : undefined;
@@ -1927,6 +2012,7 @@ export function ChatPanel({
                     isHighlighted={highlightedId === msg.id}
                     isReactionPickerOpen={openPickerMessageId === msg.id}
                     isReadByPeer={isReadByPeer}
+                    animateEntrance={animatedMessageIdsRef.current.has(msg.id)}
                     onReply={handleStartReply}
                     onToggleReactionPicker={handleToggleReactionPicker}
                     onToggleReaction={(id, emoji) => void handleToggleReaction(id, emoji)}
@@ -2079,8 +2165,12 @@ export function ChatPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div
+            ref={deleteDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Удалить сообщение?"
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+            className="animate-lsm-pop w-full max-w-sm overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-red-300">
@@ -2134,8 +2224,12 @@ export function ChatPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div
+            ref={pinDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Закрепление сообщения"
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+            className="animate-lsm-pop w-full max-w-sm overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2 text-sm font-semibold">
@@ -2246,8 +2340,12 @@ export function ChatPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div
+            ref={pinnedDrawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Закреплённые сообщения"
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+            className="animate-lsm-pop flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2 text-sm font-semibold">
@@ -2391,8 +2489,12 @@ export function ChatPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div
+            ref={scheduledDrawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Отложенные сообщения"
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+            className="animate-lsm-pop flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2 text-sm font-semibold">
@@ -2467,8 +2569,12 @@ export function ChatPanel({
           className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4 backdrop-blur-xs"
         >
           <div
+            ref={lightboxRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={lightboxAtt.fileName}
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-full max-w-5xl flex-col items-center gap-3"
+            className="animate-lsm-pop flex max-h-full max-w-5xl flex-col items-center gap-3"
           >
             <div className="flex w-full items-center justify-between gap-4 text-sm text-slate-200">
               <span className="truncate font-medium">{lightboxAtt.fileName}</span>

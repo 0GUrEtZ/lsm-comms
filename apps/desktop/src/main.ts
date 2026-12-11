@@ -7,6 +7,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   powerMonitor,
   powerSaveBlocker,
@@ -20,10 +21,12 @@ import {
 import {
   DEFAULT_SERVER_URL,
   loadConfig,
+  normalizeDesktopTheme,
   normalizeServerUrl,
   saveConfig,
   validateBoundsForDisplays,
   type DesktopConfig,
+  type DesktopTheme,
   type WindowBounds,
 } from "./config";
 import { createDesktopUpdater, type UpdaterReleaseInfo, type UpdaterState } from "./updater";
@@ -66,12 +69,75 @@ let pendingWindowBounds: WindowBounds | null = null;
 const activeNotifications = new Set<Notification>();
 const incomingCallNotifications = new Set<Notification>();
 
+interface ScreenSourcesFetchResult {
+  sources: DesktopCapturerSource[];
+  permissionError: string | null;
+}
+
 interface PendingScreenPick {
   sources: DesktopCapturerSource[];
   permissionError: string | null;
+  initialFetchPromise: Promise<ScreenSourcesFetchResult> | null;
   resolve: (result: { video?: DesktopCapturerSource; audio?: "loopback" }) => void;
 }
 let pendingScreenPick: PendingScreenPick | null = null;
+
+function getActiveTheme(): DesktopTheme {
+  if (config?.theme === "light" || config?.theme === "dark") {
+    return config.theme;
+  }
+  return nativeTheme.themeSource === "light" ? "light" : "dark";
+}
+
+function getThemeBackgroundColor(theme: DesktopTheme = getActiveTheme()): string {
+  return theme === "light" ? "#f1f5f9" : "#0e1621";
+}
+
+/**
+ * Reveal a BrowserWindow once its first frame has painted to prevent a white flash.
+ */
+function showWhenReady(win: BrowserWindow): void {
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed()) {
+      win.show();
+    }
+  });
+}
+
+/**
+ * Sync Electron's nativeTheme, persisted config, window background colors,
+ * and any open native modal dialogs with the chosen UI theme.
+ */
+function applyDesktopTheme(rawTheme: unknown): void {
+  const nextTheme: DesktopTheme = normalizeDesktopTheme(rawTheme);
+  nativeTheme.themeSource = nextTheme;
+
+  const baseConfig = config ?? loadConfig();
+  if (baseConfig.theme !== nextTheme) {
+    config = { ...baseConfig, theme: nextTheme };
+    try {
+      saveConfig(config);
+    } catch {
+      // Ignore transient disk write errors
+    }
+  }
+
+  const bg = getThemeBackgroundColor(nextTheme);
+  for (const win of [mainWindow, settingsWindow, updaterWindow, pickerWindow]) {
+    if (win && !win.isDestroyed()) {
+      win.setBackgroundColor(bg);
+    }
+  }
+  for (const modalWin of [settingsWindow, updaterWindow, pickerWindow]) {
+    if (modalWin && !modalWin.isDestroyed()) {
+      void modalWin.webContents
+        .executeJavaScript(
+          `window.__lsmApplyTheme && window.__lsmApplyTheme(${JSON.stringify(nextTheme)})`,
+        )
+        .catch(() => {});
+    }
+  }
+}
 
 function resolveBuildAsset(fileName: string): string | null {
   const candidates = [
@@ -228,7 +294,9 @@ function showConnectErrorPage(errorDesc: string): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   lastLoadError = errorDesc;
   const htmlPath = path.join(__dirname, "ui", "connect.html");
-  void mainWindow.loadFile(htmlPath, { query: { mode: "error" } });
+  void mainWindow.loadFile(htmlPath, {
+    query: { mode: "error", theme: getActiveTheme() },
+  });
 }
 
 function openServerSettingsWindow(): void {
@@ -241,12 +309,13 @@ function openServerSettingsWindow(): void {
   settingsWindow = new BrowserWindow({
     width: 500,
     height: 460,
+    show: false,
     resizable: false,
     minimizable: false,
     maximizable: false,
     parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
     modal: Boolean(mainWindow && !mainWindow.isDestroyed()),
-    backgroundColor: "#0e1621",
+    backgroundColor: getThemeBackgroundColor(),
     title: "Подключение к серверу — LSM.Comms",
     autoHideMenuBar: true,
     webPreferences: {
@@ -257,8 +326,11 @@ function openServerSettingsWindow(): void {
     },
   });
 
+  showWhenReady(settingsWindow);
   const htmlPath = path.join(__dirname, "ui", "connect.html");
-  void settingsWindow.loadFile(htmlPath, { query: { mode: "settings" } });
+  void settingsWindow.loadFile(htmlPath, {
+    query: { mode: "settings", theme: getActiveTheme() },
+  });
   settingsWindow.on("closed", () => {
     settingsWindow = null;
   });
@@ -274,12 +346,13 @@ function openUpdaterWindow(): void {
   updaterWindow = new BrowserWindow({
     width: 520,
     height: 480,
+    show: false,
     resizable: false,
     minimizable: false,
     maximizable: false,
     parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
     modal: Boolean(mainWindow && !mainWindow.isDestroyed()),
-    backgroundColor: "#0e1621",
+    backgroundColor: getThemeBackgroundColor(),
     title: "Обновление LSM.Comms",
     autoHideMenuBar: true,
     webPreferences: {
@@ -290,8 +363,11 @@ function openUpdaterWindow(): void {
     },
   });
 
+  showWhenReady(updaterWindow);
   const htmlPath = path.join(__dirname, "ui", "updater.html");
-  void updaterWindow.loadFile(htmlPath);
+  void updaterWindow.loadFile(htmlPath, {
+    query: { theme: getActiveTheme() },
+  });
   updaterWindow.on("close", (event) => {
     if (!isQuitting && updater?.getState().mandatory) {
       event.preventDefault();
@@ -334,15 +410,10 @@ function resolvePendingPick(result: { video?: DesktopCapturerSource; audio?: "lo
   resolve(result);
 }
 
-async function openScreenPickerDialog(): Promise<{
-  video?: DesktopCapturerSource;
-  audio?: "loopback";
-}> {
-  if (pickerWindow && !pickerWindow.isDestroyed()) {
-    pickerWindow.close();
-  }
-  resolvePendingPick({});
-
+/**
+ * Enumerate available screens and application windows for the screen picker dialog.
+ */
+async function fetchScreenSources(): Promise<ScreenSourcesFetchResult> {
   let sources: DesktopCapturerSource[] = [];
   let permissionError: string | null = null;
 
@@ -368,17 +439,38 @@ async function openScreenPickerDialog(): Promise<{
     }
   }
 
+  return { sources, permissionError };
+}
+
+async function openScreenPickerDialog(): Promise<{
+  video?: DesktopCapturerSource;
+  audio?: "loopback";
+}> {
+  if (pickerWindow && !pickerWindow.isDestroyed()) {
+    pickerWindow.close();
+  }
+  resolvePendingPick({});
+
+  // Kick off enumeration in parallel with window creation so shimmer loading renders immediately
+  const initialFetchPromise = fetchScreenSources();
+
   return new Promise((resolve) => {
-    pendingScreenPick = { sources, permissionError, resolve };
+    pendingScreenPick = {
+      sources: [],
+      permissionError: null,
+      initialFetchPromise,
+      resolve,
+    };
 
     pickerWindow = new BrowserWindow({
       width: 760,
       height: 560,
       minWidth: 620,
       minHeight: 440,
+      show: false,
       parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
       modal: Boolean(mainWindow && !mainWindow.isDestroyed()),
-      backgroundColor: "#0e1621",
+      backgroundColor: getThemeBackgroundColor(),
       title: "Выбор экрана или окна для показа",
       autoHideMenuBar: true,
       webPreferences: {
@@ -389,8 +481,11 @@ async function openScreenPickerDialog(): Promise<{
       },
     });
 
+    showWhenReady(pickerWindow);
     const htmlPath = path.join(__dirname, "ui", "screen-picker.html");
-    void pickerWindow.loadFile(htmlPath);
+    void pickerWindow.loadFile(htmlPath, {
+      query: { theme: getActiveTheme() },
+    });
 
     pickerWindow.on("closed", () => {
       pickerWindow = null;
@@ -668,7 +763,8 @@ function createMainWindow(): void {
     ...(validatedBounds.y !== undefined ? { y: validatedBounds.y } : {}),
     minWidth: 960,
     minHeight: 620,
-    backgroundColor: "#0e1621",
+    show: false,
+    backgroundColor: getThemeBackgroundColor(),
     title: "LSM.Comms",
     ...(iconPath ? { icon: iconPath } : {}),
     webPreferences: {
@@ -679,6 +775,8 @@ function createMainWindow(): void {
       backgroundThrottling: !isCallActive,
     },
   });
+
+  showWhenReady(mainWindow);
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedOrigin(url)) {
@@ -791,6 +889,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.on("desktop:set-call-active", (_event, active: unknown) => {
     setCallActiveState(Boolean(active));
+  });
+
+  ipcMain.on("desktop:set-theme", (_event, theme: unknown) => {
+    applyDesktopTheme(theme);
   });
 
   ipcMain.on("desktop:dismiss-incoming-call", () => {
@@ -922,6 +1024,7 @@ function registerIpcHandlers(): void {
       platform: process.platform,
       errorMessage: lastLoadError,
       mode,
+      theme: getActiveTheme(),
     };
   });
 
@@ -975,20 +1078,42 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle("desktop:get-screen-sources", () => {
-    if (!pendingScreenPick) {
-      return { sources: [], permissionError: null, platform: process.platform };
+  ipcMain.handle("desktop:get-screen-sources", async () => {
+    const currentPick = pendingScreenPick;
+    if (!currentPick) {
+      return {
+        sources: [],
+        permissionError: null,
+        platform: process.platform,
+        theme: getActiveTheme(),
+      };
     }
+
+    let result: ScreenSourcesFetchResult;
+    if (currentPick.initialFetchPromise) {
+      const pendingFetch = currentPick.initialFetchPromise;
+      currentPick.initialFetchPromise = null;
+      result = await pendingFetch;
+    } else {
+      result = await fetchScreenSources();
+    }
+
+    if (pendingScreenPick === currentPick) {
+      currentPick.sources = result.sources;
+      currentPick.permissionError = result.permissionError;
+    }
+
     return {
-      sources: pendingScreenPick.sources.map((src) => ({
+      sources: result.sources.map((src) => ({
         id: src.id,
         name: src.name,
         kind: src.id.startsWith("screen:") ? ("screen" as const) : ("window" as const),
         thumbnailDataUrl: src.thumbnail.toDataURL(),
         appIconDataUrl: src.appIcon && !src.appIcon.isEmpty() ? src.appIcon.toDataURL() : null,
       })),
-      permissionError: pendingScreenPick.permissionError,
+      permissionError: result.permissionError,
       platform: process.platform,
+      theme: getActiveTheme(),
     };
   });
 
@@ -1087,6 +1212,7 @@ if (!hasSingleLock) {
 
   void app.whenReady().then(() => {
     config = loadConfig();
+    nativeTheme.themeSource = config.theme || "dark";
     updater = createDesktopUpdater({
       appVersion: APP_VERSION,
       getServerUrl: () => getActiveServerUrl(),

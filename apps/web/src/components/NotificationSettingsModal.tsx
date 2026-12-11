@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   BellOff,
@@ -25,6 +25,7 @@ import {
   subscribeCurrentDeviceToPush,
   unsubscribeCurrentDeviceFromPush,
 } from "../lib/pushClient";
+import { useModalA11y } from "../lib/useModalA11y";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -57,6 +58,9 @@ export function NotificationSettingsModal({
   const [testBusy, setTestBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({ open, onClose, containerRef: dialogRef });
 
   const env = detectPushEnvironment();
 
@@ -188,7 +192,11 @@ export function NotificationSettingsModal({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Уведомления и мобильное PWA"
+        className="animate-lsm-pop flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3.5">

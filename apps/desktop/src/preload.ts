@@ -52,6 +52,11 @@ contextBridge.exposeInMainWorld("lsmDesktop", {
     ipcRenderer.send("desktop:set-call-active", Boolean(active));
   },
 
+  setTheme: (theme: "dark" | "light"): void => {
+    const safeTheme = theme === "light" ? "light" : "dark";
+    ipcRenderer.send("desktop:set-theme", safeTheme);
+  },
+
   dismissIncomingCall: (): void => {
     ipcRenderer.send("desktop:dismiss-incoming-call");
   },

@@ -50,6 +50,7 @@ export interface MessageRowProps {
   isHighlighted: boolean;
   isReactionPickerOpen: boolean;
   isReadByPeer: boolean;
+  animateEntrance?: boolean;
   onReply: (msg: ChatMessageDTO) => void;
   onToggleReactionPicker: (messageId: string) => void;
   onToggleReaction: (messageId: string, emoji: string) => void;
@@ -81,6 +82,7 @@ export const MessageRow = memo(function MessageRow({
   isHighlighted,
   isReactionPickerOpen,
   isReadByPeer,
+  animateEntrance = false,
   onReply,
   onToggleReactionPicker,
   onToggleReaction,
@@ -107,7 +109,10 @@ export const MessageRow = memo(function MessageRow({
     return (
       <Fragment>
         {datePill}
-        <div data-message-id={msg.id} className="my-2 flex justify-center">
+        <div
+          data-message-id={msg.id}
+          className={`my-2 flex justify-center ${animateEntrance ? "animate-lsm-msg-in" : ""}`}
+        >
           <div className="rounded-full bg-[#182533]/80 px-3.5 py-1 text-center text-xs text-slate-300 shadow-xs backdrop-blur-xs">
             {msg.content}
           </div>
@@ -120,7 +125,10 @@ export const MessageRow = memo(function MessageRow({
     return (
       <Fragment>
         {datePill}
-        <div data-message-id={msg.id} className="my-2 flex justify-center">
+        <div
+          data-message-id={msg.id}
+          className={`my-2 flex justify-center ${animateEntrance ? "animate-lsm-msg-in" : ""}`}
+        >
           <div
             data-testid="chat-call-log"
             className="inline-flex items-center gap-2 rounded-full bg-[#182533]/80 px-3.5 py-1 text-xs text-slate-300 shadow-xs backdrop-blur-xs"
@@ -678,7 +686,9 @@ export const MessageRow = memo(function MessageRow({
         <div
           data-message-id={msg.id}
           data-bubble-side="outgoing"
-          className={`group relative flex justify-end ${spacingClass}`}
+          className={`group relative flex justify-end ${spacingClass} ${
+            animateEntrance ? "animate-lsm-msg-in" : ""
+          }`}
         >
           <div className="relative flex min-w-0 max-w-[85%] flex-col items-end sm:max-w-[78%]">
             {reactionPickerPopover}
@@ -695,7 +705,9 @@ export const MessageRow = memo(function MessageRow({
       <div
         data-message-id={msg.id}
         data-bubble-side="incoming"
-        className={`group relative flex justify-start ${spacingClass}`}
+        className={`group relative flex justify-start ${spacingClass} ${
+          animateEntrance ? "animate-lsm-msg-in" : ""
+        }`}
       >
         <div className="flex max-w-[85%] items-end gap-2 sm:max-w-[78%]">
           {!isSameNext ? (

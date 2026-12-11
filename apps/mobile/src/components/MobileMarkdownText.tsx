@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Clipboard,
   Image,
@@ -11,7 +11,7 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { COLORS } from "../theme";
+import { useAppTheme, type ThemePalette } from "../theme";
 import type { LinkPreviewDTO } from "../types";
 
 export type MarkdownInlineNode =
@@ -416,7 +416,17 @@ function openExternalUrlSafe(rawUrl: string): void {
   void Linking.openURL(rawUrl).catch(() => {});
 }
 
-function CodeBlockCard({ language, code }: { language: string | null; code: string }) {
+function CodeBlockCard({
+  language,
+  code,
+  styles,
+  colors,
+}: {
+  language: string | null;
+  code: string;
+  styles: ReturnType<typeof createStyles>;
+  colors: ThemePalette;
+}) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -439,13 +449,17 @@ function CodeBlockCard({ language, code }: { language: string | null; code: stri
     <View style={styles.codeBlock}>
       <View style={styles.codeBlockHeader}>
         <Text style={styles.codeLang}>{language || "code"}</Text>
-        <Pressable style={styles.copyBtn} onPress={handleCopy}>
+        <Pressable
+          hitSlop={8}
+          style={({ pressed }) => [styles.copyBtn, pressed && { opacity: 0.72 }]}
+          onPress={handleCopy}
+        >
           <Ionicons
             name={copied ? "checkmark" : "copy-outline"}
             size={12}
-            color={copied ? COLORS.success : COLORS.textMuted}
+            color={copied ? colors.success : colors.textMuted}
           />
-          <Text style={[styles.copyText, copied && { color: COLORS.success }]}>
+          <Text style={[styles.copyText, copied && { color: colors.success }]}>
             {copied ? "Скопировано" : "Копировать"}
           </Text>
         </Pressable>
@@ -463,6 +477,7 @@ function renderInlineNodes(
   nodes: MarkdownInlineNode[],
   isOutgoing: boolean,
   keyPrefix: string,
+  styles: ReturnType<typeof createStyles>,
 ): ReactNode[] {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
@@ -478,19 +493,19 @@ function renderInlineNodes(
       case "bold":
         return (
           <Text key={key} style={styles.bold}>
-            {renderInlineNodes(node.children, isOutgoing, key)}
+            {renderInlineNodes(node.children, isOutgoing, key, styles)}
           </Text>
         );
       case "italic":
         return (
           <Text key={key} style={styles.italic}>
-            {renderInlineNodes(node.children, isOutgoing, key)}
+            {renderInlineNodes(node.children, isOutgoing, key, styles)}
           </Text>
         );
       case "strike":
         return (
           <Text key={key} style={styles.strike}>
-            {renderInlineNodes(node.children, isOutgoing, key)}
+            {renderInlineNodes(node.children, isOutgoing, key, styles)}
           </Text>
         );
       case "link":
@@ -526,22 +541,32 @@ function renderBlocks(
   blocks: MarkdownBlockNode[],
   isOutgoing: boolean,
   keyPrefix: string,
+  styles: ReturnType<typeof createStyles>,
+  colors: ThemePalette,
 ): ReactNode[] {
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-b-${idx}`;
     if (block.type === "code_block") {
-      return <CodeBlockCard key={key} language={block.language} code={block.code} />;
+      return (
+        <CodeBlockCard
+          key={key}
+          language={block.language}
+          code={block.code}
+          styles={styles}
+          colors={colors}
+        />
+      );
     }
     if (block.type === "blockquote") {
       return (
         <View key={key} style={styles.blockquote}>
-          {renderBlocks(block.children, isOutgoing, key)}
+          {renderBlocks(block.children, isOutgoing, key, styles, colors)}
         </View>
       );
     }
     return (
       <Text key={key} selectable style={styles.paragraph}>
-        {renderInlineNodes(block.children, isOutgoing, key)}
+        {renderInlineNodes(block.children, isOutgoing, key, styles)}
       </Text>
     );
   });
@@ -554,6 +579,8 @@ export function MobileMarkdownText({
   content: string;
   isOutgoing?: boolean;
 }) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors, isOutgoing), [colors, isOutgoing]);
   const blocks = parseMobileMarkdown(content);
   if (blocks.length === 0) {
     return (
@@ -562,10 +589,22 @@ export function MobileMarkdownText({
       </Text>
     );
   }
-  return <View style={styles.blocksWrap}>{renderBlocks(blocks, isOutgoing, "md")}</View>;
+  return (
+    <View style={styles.blocksWrap}>
+      {renderBlocks(blocks, isOutgoing, "md", styles, colors)}
+    </View>
+  );
 }
 
-export function MobileLinkPreviews({ previews }: { previews?: LinkPreviewDTO[] }) {
+export function MobileLinkPreviews({
+  previews,
+  isOutgoing = false,
+}: {
+  previews?: LinkPreviewDTO[];
+  isOutgoing?: boolean;
+}) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors, isOutgoing), [colors, isOutgoing]);
   if (!previews || previews.length === 0) return null;
   const safePreviews = previews.filter((p) => /^https?:\/\//i.test(p.url)).slice(0, 3);
   if (safePreviews.length === 0) return null;
@@ -575,7 +614,7 @@ export function MobileLinkPreviews({ previews }: { previews?: LinkPreviewDTO[] }
       {safePreviews.map((p, idx) => (
         <Pressable
           key={`${p.url}-${idx}`}
-          style={styles.previewCard}
+          style={({ pressed }) => [styles.previewCard, pressed && { opacity: 0.72 }]}
           onPress={() => openExternalUrlSafe(p.url)}
         >
           <View style={styles.previewTextCol}>
@@ -612,139 +651,140 @@ const MONO_FONT = Platform.select({
   default: "monospace",
 });
 
-const styles = StyleSheet.create({
-  blocksWrap: {
-    gap: 6,
-  },
-  paragraph: {
-    color: COLORS.text,
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  bold: {
-    fontWeight: "700",
-  },
-  italic: {
-    fontStyle: "italic",
-  },
-  strike: {
-    textDecorationLine: "line-through",
-    opacity: 0.85,
-  },
-  inlineCode: {
-    fontFamily: MONO_FONT,
-    fontSize: 12.5,
-    backgroundColor: "rgba(0,0,0,0.3)",
-    color: "#e2e8f0",
-  },
-  link: {
-    color: "#60a5fa",
-    textDecorationLine: "underline",
-  },
-  linkOutgoing: {
-    color: "#bae6fd",
-  },
-  mention: {
-    color: "#7dd3fc",
-    fontWeight: "600",
-    backgroundColor: "rgba(56,189,248,0.14)",
-  },
-  mentionAi: {
-    color: "#c4b5fd",
-    backgroundColor: "rgba(139,92,246,0.22)",
-  },
-  mentionAll: {
-    color: "#fcd34d",
-    backgroundColor: "rgba(245,158,11,0.2)",
-  },
-  blockquote: {
-    borderLeftWidth: 3,
-    borderLeftColor: COLORS.primary,
-    paddingLeft: 8,
-    paddingVertical: 2,
-    backgroundColor: "rgba(0,0,0,0.16)",
-    borderRadius: 4,
-    gap: 4,
-  },
-  codeBlock: {
-    backgroundColor: "#0b1119",
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.1)",
-    overflow: "hidden",
-    marginVertical: 2,
-  },
-  codeBlockHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    backgroundColor: "rgba(255,255,255,0.05)",
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.06)",
-  },
-  codeLang: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  copyBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  copyText: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: "500",
-  },
-  codeBlockBody: {
-    fontFamily: MONO_FONT,
-    fontSize: 12,
-    lineHeight: 17,
-    color: "#e2e8f0",
-    padding: 10,
-  },
-  previewsWrap: {
-    marginTop: 6,
-    gap: 6,
-  },
-  previewCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    borderLeftWidth: 3,
-    borderLeftColor: COLORS.primary,
-    backgroundColor: "rgba(0,0,0,0.22)",
-    borderRadius: 8,
-    padding: 8,
-  },
-  previewTextCol: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  previewSite: {
-    color: COLORS.primary,
-    fontSize: 10,
-    fontWeight: "700",
-  },
-  previewTitle: {
-    color: COLORS.text,
-    fontSize: 12.5,
-    fontWeight: "600",
-  },
-  previewDesc: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-  },
-  previewThumb: {
-    width: 48,
-    height: 48,
-    borderRadius: 6,
-    backgroundColor: "rgba(255,255,255,0.06)",
-  },
-});
+const createStyles = (colors: ThemePalette, isOutgoing: boolean) =>
+  StyleSheet.create({
+    blocksWrap: {
+      gap: 6,
+    },
+    paragraph: {
+      color: isOutgoing ? colors.outgoingText : colors.text,
+      fontSize: 14,
+      lineHeight: 20,
+    },
+    bold: {
+      fontWeight: "700",
+    },
+    italic: {
+      fontStyle: "italic",
+    },
+    strike: {
+      textDecorationLine: "line-through",
+      opacity: 0.85,
+    },
+    inlineCode: {
+      fontFamily: MONO_FONT,
+      fontSize: 12.5,
+      backgroundColor: isOutgoing ? "rgba(0,0,0,0.24)" : colors.codeBg,
+      color: isOutgoing ? "#ffffff" : colors.codeText,
+    },
+    link: {
+      color: colors.primary,
+      textDecorationLine: "underline",
+    },
+    linkOutgoing: {
+      color: "#bae6fd",
+    },
+    mention: {
+      color: isOutgoing ? "#e0f2fe" : colors.infoText,
+      fontWeight: "600",
+      backgroundColor: isOutgoing ? "rgba(255,255,255,0.18)" : colors.infoSurface,
+    },
+    mentionAi: {
+      color: isOutgoing ? "#ede9fe" : colors.violetText,
+      backgroundColor: isOutgoing ? "rgba(139,92,246,0.34)" : colors.violetSurface,
+    },
+    mentionAll: {
+      color: isOutgoing ? "#fef3c7" : colors.warningText,
+      backgroundColor: isOutgoing ? "rgba(245,158,11,0.34)" : colors.warningSurface,
+    },
+    blockquote: {
+      borderLeftWidth: 3,
+      borderLeftColor: isOutgoing ? "rgba(255,255,255,0.75)" : colors.primary,
+      paddingLeft: 8,
+      paddingVertical: 2,
+      backgroundColor: isOutgoing ? "rgba(0,0,0,0.16)" : colors.chipBg,
+      borderRadius: 4,
+      gap: 4,
+    },
+    codeBlock: {
+      backgroundColor: colors.codeBg,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      overflow: "hidden",
+      marginVertical: 2,
+    },
+    codeBlockHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      backgroundColor: colors.codeHeaderBg,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    codeLang: {
+      color: colors.textMuted,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    copyBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+    },
+    copyText: {
+      color: colors.textMuted,
+      fontSize: 11,
+      fontWeight: "500",
+    },
+    codeBlockBody: {
+      fontFamily: MONO_FONT,
+      fontSize: 12,
+      lineHeight: 17,
+      color: colors.codeText,
+      padding: 10,
+    },
+    previewsWrap: {
+      marginTop: 6,
+      gap: 6,
+    },
+    previewCard: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      borderLeftWidth: 3,
+      borderLeftColor: isOutgoing ? "rgba(255,255,255,0.75)" : colors.primary,
+      backgroundColor: isOutgoing ? "rgba(0,0,0,0.2)" : colors.chipBg,
+      borderRadius: 8,
+      padding: 8,
+    },
+    previewTextCol: {
+      flex: 1,
+      minWidth: 0,
+      gap: 2,
+    },
+    previewSite: {
+      color: isOutgoing ? "#bae6fd" : colors.primary,
+      fontSize: 10,
+      fontWeight: "700",
+    },
+    previewTitle: {
+      color: isOutgoing ? colors.outgoingText : colors.text,
+      fontSize: 12.5,
+      fontWeight: "600",
+    },
+    previewDesc: {
+      color: isOutgoing ? colors.outgoingTextMuted : colors.textMuted,
+      fontSize: 11,
+    },
+    previewThumb: {
+      width: 48,
+      height: 48,
+      borderRadius: 6,
+      backgroundColor: colors.surfaceAlt,
+    },
+  });

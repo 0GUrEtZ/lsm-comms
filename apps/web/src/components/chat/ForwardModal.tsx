@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Forward, Hash, Loader2, Megaphone, Search, Users, X } from "lucide-react";
 import type { ChatMessageDTO, ConversationSummaryDTO } from "@lsm/shared";
 import { api } from "../../api";
 import { getAvatarGradient, getInitials } from "../../lib/uiHelpers";
+import { useModalA11y } from "../../lib/useModalA11y";
 import { formatMessagePreview } from "./chatUtils";
 
 export interface ForwardModalProps {
@@ -32,6 +33,15 @@ export function ForwardModal({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open: open && messagesToForward.length > 0,
+    onClose: () => {
+      if (!submitting) onClose();
+    },
+    containerRef: dialogRef,
+  });
 
   useEffect(() => {
     if (!open) {
@@ -50,15 +60,6 @@ export function ForwardModal({
         .finally(() => setLoadingConvs(false));
     }
   }, [open, propConversations, token]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, submitting, onClose]);
 
   const rawConversations = propConversations ?? loadedConversations;
 
@@ -124,8 +125,9 @@ export function ForwardModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
     >
       <div
+        ref={dialogRef}
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[84vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+        className="animate-lsm-pop flex max-h-[84vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-semibold">

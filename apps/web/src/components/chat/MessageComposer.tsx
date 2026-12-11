@@ -1015,7 +1015,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
             </button>
           </div>
         ) : (
-          <form onSubmit={(e) => void handleSubmitForm(e)} className="flex items-center gap-2 px-3 py-2.5">
+          <form onSubmit={(e) => void handleSubmitForm(e)} className="flex min-w-0 items-center gap-2 px-3 py-2.5">
             <input
               ref={fileInputRef}
               type="file"
@@ -1026,7 +1026,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
               className="hidden"
             />
 
-            <div className="flex flex-1 items-end gap-1 rounded-3xl border border-white/[0.08] bg-[#0e1621] px-2 py-1 transition focus-within:border-sky-500/60">
+            <div className="flex min-w-0 flex-1 items-end gap-1 rounded-3xl border border-white/[0.08] bg-[#0e1621] px-2 py-1 transition focus-within:border-sky-500/60">
               <button
                 type="button"
                 data-testid="chat-media-picker-btn"
@@ -1054,7 +1054,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
                 onKeyDown={handleTextareaKeyDown}
                 onPaste={handleComposerPaste}
                 placeholder="Написать в чат..."
-                className="max-h-32 min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1.5 text-sm leading-5 text-slate-100 placeholder-slate-400 focus:outline-none"
+                className="max-h-32 w-full min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1.5 text-sm leading-5 text-slate-100 placeholder-slate-400 focus:outline-none"
               />
 
               {isEmployee && !editingMessage && scheduledCount > 0 && (

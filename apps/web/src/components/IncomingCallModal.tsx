@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Loader2, Phone, PhoneOff, Video } from "lucide-react";
 import { useScreenWakeLock } from "../lib/screenWakeLock";
+import { useModalA11y } from "../lib/useModalA11y";
 
 export interface IncomingCallPayload {
   callId: string;
@@ -87,7 +88,15 @@ export function IncomingCallModal({
   onDecline,
 }: IncomingCallModalProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const acceptBtnRef = useRef<HTMLButtonElement>(null);
   useScreenWakeLock(Boolean(call));
+  useModalA11y({
+    open: Boolean(call),
+    onClose: () => {},
+    containerRef: dialogRef,
+    initialFocusRef: acceptBtnRef,
+  });
 
   useEffect(() => {
     if (!call) return;
@@ -167,30 +176,33 @@ export function IncomingCallModal({
       role="dialog"
       aria-modal="true"
       aria-label={callLabel}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/80 backdrop-blur-md p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#060b12]/80 backdrop-blur-md p-4"
     >
       <audio ref={audioRef} loop className="hidden" />
 
-      <div className="w-full max-w-sm rounded-3xl border border-zinc-800 bg-zinc-900/95 shadow-2xl p-6 text-center flex flex-col items-center">
+      <div
+        ref={dialogRef}
+        className="animate-lsm-pop w-full max-w-sm rounded-3xl border border-white/10 bg-[#17212b]/95 shadow-2xl p-6 text-center flex flex-col items-center"
+      >
         {/* Ringing avatar halo */}
         <div className="relative mb-5 mt-2 flex items-center justify-center">
-          <span className="absolute inline-flex h-28 w-28 rounded-full bg-indigo-500/20 animate-ping" />
-          <span className="absolute inline-flex h-24 w-24 rounded-full bg-indigo-500/30 animate-pulse" />
-          <div className="relative h-20 w-20 rounded-full bg-gradient-to-br from-indigo-500 to-indigo-700 border-2 border-indigo-400/60 shadow-lg flex items-center justify-center text-2xl font-bold text-white">
+          <span className="absolute inline-flex h-28 w-28 rounded-full bg-[#3390ec]/20 animate-ping" />
+          <span className="absolute inline-flex h-24 w-24 rounded-full bg-[#3390ec]/30 animate-pulse" />
+          <div className="relative h-20 w-20 rounded-full bg-gradient-to-br from-[#3390ec] to-[#1d6bb8] border-2 border-sky-400/60 shadow-lg flex items-center justify-center text-2xl font-bold text-white">
             {getInitials(call.callerName)}
           </div>
-          <div className="absolute -bottom-1 -right-1 h-8 w-8 rounded-full bg-zinc-950 border border-zinc-700 flex items-center justify-center text-indigo-400 shadow">
+          <div className="absolute -bottom-1 -right-1 h-8 w-8 rounded-full bg-[#0e1621] border border-white/15 flex items-center justify-center text-sky-400 shadow">
             {call.withVideo ? <Video className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
           </div>
         </div>
 
-        <p className="text-xs font-semibold uppercase tracking-wider text-indigo-400 mb-1">
+        <p className="text-xs font-semibold uppercase tracking-wider text-sky-400 mb-1">
           {callLabel}
         </p>
-        <h2 className="text-xl font-bold text-zinc-100 leading-tight break-words max-w-full">
+        <h2 className="text-xl font-bold text-slate-100 leading-tight break-words max-w-full">
           {call.callerName}
         </h2>
-        <p className="text-sm text-zinc-400 mt-1 break-words max-w-full">
+        <p className="text-sm text-slate-400 mt-1 break-words max-w-full">
           {call.conversationTitle}
         </p>
 
@@ -207,6 +219,7 @@ export function IncomingCallModal({
           </button>
 
           <button
+            ref={acceptBtnRef}
             type="button"
             data-testid="accept-call-btn"
             disabled={busy}

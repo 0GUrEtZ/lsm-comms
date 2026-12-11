@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -10,10 +10,11 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { mobileApi } from "../api";
 import { DEFAULT_SERVER_URL, normalizeServerUrl } from "../storage";
-import { COLORS } from "../theme";
+import { useAppTheme, type ThemePalette } from "../theme";
 import type { PublicUser } from "../types";
 
 interface AuthScreenProps {
@@ -22,6 +23,11 @@ interface AuthScreenProps {
 }
 
 export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProps) {
+  const insets = useSafeAreaInsets();
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+  const scrollRef = useRef<ScrollView>(null);
+
   const [mode, setMode] = useState<"login" | "register">("login");
   const [serverUrl, setServerUrl] = useState(initialServerUrl || DEFAULT_SERVER_URL);
   const [serverExpanded, setServerExpanded] = useState(false);
@@ -100,14 +106,26 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
     }
   };
 
+  const scrollToServerBox = () => {
+    setTimeout(() => {
+      scrollRef.current?.scrollToEnd({ animated: true });
+    }, 140);
+  };
+
   return (
     <KeyboardAvoidingView
       style={styles.flex}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      behavior={Platform.OS === "ios" ? "padding" : "height"}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
     >
       <ScrollView
-        contentContainerStyle={styles.container}
+        ref={scrollRef}
+        contentContainerStyle={[
+          styles.container,
+          { paddingBottom: Math.max(24, insets.bottom + 16) },
+        ]}
         keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
       >
         <View style={styles.card}>
           <View style={styles.brandRow}>
@@ -123,7 +141,11 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
           <View style={styles.tabRow}>
             <Pressable
               testID="auth-tab-login"
-              style={[styles.tabBtn, mode === "login" && styles.tabBtnActive]}
+              style={({ pressed }) => [
+                styles.tabBtn,
+                mode === "login" && styles.tabBtnActive,
+                pressed && { opacity: 0.72 },
+              ]}
               onPress={() => {
                 setMode("login");
                 setError(null);
@@ -133,7 +155,11 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
             </Pressable>
             <Pressable
               testID="auth-tab-register"
-              style={[styles.tabBtn, mode === "register" && styles.tabBtnActive]}
+              style={({ pressed }) => [
+                styles.tabBtn,
+                mode === "register" && styles.tabBtnActive,
+                pressed && { opacity: 0.72 },
+              ]}
               onPress={() => {
                 setMode("register");
                 setError(null);
@@ -161,7 +187,7 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
               testID="auth-name-input"
               style={styles.input}
               placeholder="Имя и фамилия"
-              placeholderTextColor={COLORS.textDim}
+              placeholderTextColor={colors.textDim}
               value={displayName}
               onChangeText={setDisplayName}
               autoCapitalize="words"
@@ -172,7 +198,7 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
             testID="auth-email-input"
             style={styles.input}
             placeholder="name@company.local"
-            placeholderTextColor={COLORS.textDim}
+            placeholderTextColor={colors.textDim}
             value={email}
             onChangeText={setEmail}
             autoCapitalize="none"
@@ -183,7 +209,7 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
             testID="auth-password-input"
             style={styles.input}
             placeholder="Пароль"
-            placeholderTextColor={COLORS.textDim}
+            placeholderTextColor={colors.textDim}
             value={password}
             onChangeText={setPassword}
             secureTextEntry
@@ -194,7 +220,7 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
               testID="auth-confirm-password-input"
               style={styles.input}
               placeholder="Повторите пароль"
-              placeholderTextColor={COLORS.textDim}
+              placeholderTextColor={colors.textDim}
               value={confirmPassword}
               onChangeText={setConfirmPassword}
               secureTextEntry
@@ -203,7 +229,11 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
 
           <Pressable
             testID="auth-submit-btn"
-            style={[styles.submitBtn, loading && styles.disabledBtn]}
+            style={({ pressed }) => [
+              styles.submitBtn,
+              loading && styles.disabledBtn,
+              pressed && { opacity: 0.72 },
+            ]}
             disabled={loading}
             onPress={() => void handleSubmit()}
           >
@@ -218,17 +248,24 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
 
           <Pressable
             testID="auth-toggle-server-btn"
-            style={styles.serverToggle}
-            onPress={() => setServerExpanded((v) => !v)}
+            hitSlop={8}
+            style={({ pressed }) => [styles.serverToggle, pressed && { opacity: 0.72 }]}
+            onPress={() => {
+              setServerExpanded((v) => {
+                const next = !v;
+                if (next) scrollToServerBox();
+                return next;
+              });
+            }}
           >
-            <Ionicons name="server-outline" size={14} color={COLORS.textMuted} />
+            <Ionicons name="server-outline" size={14} color={colors.textMuted} />
             <Text style={styles.serverToggleText} numberOfLines={1}>
               Сервер: {serverUrl}
             </Text>
             <Ionicons
               name={serverExpanded ? "chevron-up" : "chevron-down"}
               size={14}
-              color={COLORS.textMuted}
+              color={colors.textMuted}
             />
           </Pressable>
 
@@ -238,26 +275,33 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
                 testID="auth-server-url-input"
                 style={[styles.input, { marginBottom: 8 }]}
                 placeholder="https://comms.countryclub.dev"
-                placeholderTextColor={COLORS.textDim}
+                placeholderTextColor={colors.textDim}
                 value={serverUrl}
                 onChangeText={setServerUrl}
+                onFocus={scrollToServerBox}
                 autoCapitalize="none"
                 autoCorrect={false}
               />
               <View style={styles.presetRow}>
                 <Pressable
-                  style={styles.presetChip}
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.presetChip, pressed && { opacity: 0.72 }]}
                   onPress={() => setServerUrl(DEFAULT_SERVER_URL)}
                 >
                   <Text style={styles.presetText}>Пилот</Text>
                 </Pressable>
                 <Pressable
-                  style={styles.presetChip}
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.presetChip, pressed && { opacity: 0.72 }]}
                   onPress={() => setServerUrl("http://10.0.2.2:4000")}
                 >
                   <Text style={styles.presetText}>Эмулятор (10.0.2.2)</Text>
                 </Pressable>
-                <Pressable style={styles.presetChip} onPress={() => void handleProbeServer()}>
+                <Pressable
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.presetChip, pressed && { opacity: 0.72 }]}
+                  onPress={() => void handleProbeServer()}
+                >
                   <Text style={styles.presetText}>Проверить</Text>
                 </Pressable>
               </View>
@@ -269,112 +313,113 @@ export function AuthScreen({ initialServerUrl, onAuthenticated }: AuthScreenProp
   );
 }
 
-const styles = StyleSheet.create({
-  flex: { flex: 1, backgroundColor: COLORS.bg },
-  container: {
-    flexGrow: 1,
-    justifyContent: "center",
-    padding: 20,
-    backgroundColor: COLORS.bg,
-  },
-  card: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 18,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  brandRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    marginBottom: 18,
-  },
-  logoBox: {
-    width: 44,
-    height: 44,
-    borderRadius: 12,
-    backgroundColor: COLORS.primary,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  title: { color: COLORS.text, fontSize: 20, fontWeight: "700" },
-  subtitle: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
-  tabRow: {
-    flexDirection: "row",
-    backgroundColor: COLORS.bg,
-    borderRadius: 10,
-    padding: 4,
-    marginBottom: 14,
-  },
-  tabBtn: {
-    flex: 1,
-    paddingVertical: 8,
-    alignItems: "center",
-    borderRadius: 8,
-  },
-  tabBtnActive: {
-    backgroundColor: COLORS.surfaceAlt,
-  },
-  tabText: { color: COLORS.textMuted, fontSize: 13, fontWeight: "500" },
-  tabTextActive: { color: COLORS.text, fontWeight: "600" },
-  errorBox: {
-    backgroundColor: "rgba(244,63,94,0.16)",
-    borderRadius: 10,
-    padding: 10,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: "rgba(244,63,94,0.35)",
-  },
-  errorText: { color: "#fecdd3", fontSize: 12 },
-  okBox: {
-    backgroundColor: "rgba(16,185,129,0.16)",
-    borderRadius: 10,
-    padding: 10,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: "rgba(16,185,129,0.35)",
-  },
-  okText: { color: "#a7f3d0", fontSize: 12 },
-  input: {
-    backgroundColor: COLORS.surfaceAlt,
-    color: COLORS.text,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 11,
-    fontSize: 14,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  submitBtn: {
-    backgroundColor: COLORS.primary,
-    borderRadius: 10,
-    paddingVertical: 12,
-    alignItems: "center",
-    marginTop: 4,
-  },
-  disabledBtn: { opacity: 0.6 },
-  submitText: { color: "#fff", fontSize: 15, fontWeight: "600" },
-  serverToggle: {
-    marginTop: 14,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  serverToggleText: { flex: 1, color: COLORS.textMuted, fontSize: 12 },
-  serverBox: { marginTop: 10 },
-  presetRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  presetChip: {
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  presetText: { color: COLORS.text, fontSize: 11 },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    flex: { flex: 1, backgroundColor: colors.bg },
+    container: {
+      flexGrow: 1,
+      justifyContent: "center",
+      padding: 20,
+      backgroundColor: colors.bg,
+    },
+    card: {
+      backgroundColor: colors.surface,
+      borderRadius: 18,
+      padding: 20,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    brandRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 12,
+      marginBottom: 18,
+    },
+    logoBox: {
+      width: 44,
+      height: 44,
+      borderRadius: 12,
+      backgroundColor: colors.primary,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    title: { color: colors.text, fontSize: 20, fontWeight: "700" },
+    subtitle: { color: colors.textMuted, fontSize: 12, marginTop: 2 },
+    tabRow: {
+      flexDirection: "row",
+      backgroundColor: colors.bg,
+      borderRadius: 10,
+      padding: 4,
+      marginBottom: 14,
+    },
+    tabBtn: {
+      flex: 1,
+      paddingVertical: 8,
+      alignItems: "center",
+      borderRadius: 8,
+    },
+    tabBtnActive: {
+      backgroundColor: colors.surfaceAlt,
+    },
+    tabText: { color: colors.textMuted, fontSize: 13, fontWeight: "500" },
+    tabTextActive: { color: colors.text, fontWeight: "600" },
+    errorBox: {
+      backgroundColor: colors.dangerSurface,
+      borderRadius: 10,
+      padding: 10,
+      marginBottom: 12,
+      borderWidth: 1,
+      borderColor: colors.dangerBorder,
+    },
+    errorText: { color: colors.dangerText, fontSize: 12 },
+    okBox: {
+      backgroundColor: colors.successSurface,
+      borderRadius: 10,
+      padding: 10,
+      marginBottom: 12,
+      borderWidth: 1,
+      borderColor: colors.success,
+    },
+    okText: { color: colors.successText, fontSize: 12 },
+    input: {
+      backgroundColor: colors.surfaceAlt,
+      color: colors.text,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 11,
+      fontSize: 14,
+      marginBottom: 10,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    submitBtn: {
+      backgroundColor: colors.primary,
+      borderRadius: 10,
+      paddingVertical: 12,
+      alignItems: "center",
+      marginTop: 4,
+    },
+    disabledBtn: { opacity: 0.6 },
+    submitText: { color: "#fff", fontSize: 15, fontWeight: "600" },
+    serverToggle: {
+      marginTop: 14,
+      paddingTop: 12,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+    },
+    serverToggleText: { flex: 1, color: colors.textMuted, fontSize: 12 },
+    serverBox: { marginTop: 10 },
+    presetRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+    presetChip: {
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 999,
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    presetText: { color: colors.text, fontSize: 11, fontWeight: "500" },
+  });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Loader2,
@@ -13,6 +13,7 @@ import {
 import type { CallInviteDTO, PublicUser } from "@lsm/shared";
 import { api } from "../api";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { useModalA11y } from "../lib/useModalA11y";
 
 export interface CallInviteModalProps {
   open: boolean;
@@ -46,6 +47,15 @@ export function CallInviteModal({
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [cancellingInviteId, setCancellingInviteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useModalA11y({
+    open,
+    onClose,
+    containerRef: dialogRef,
+    initialFocusRef: searchInputRef,
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -137,7 +147,10 @@ export function CallInviteModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[84vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/12 bg-[#1E2023] text-zinc-100 shadow-2xl">
+      <div
+        ref={dialogRef}
+        className="animate-lsm-pop flex max-h-[84vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+      >
         {/* Шапка */}
         <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -148,7 +161,7 @@ export function CallInviteModal({
               <h2 className="text-sm font-semibold text-white truncate">
                 Позвонить коллеге в созвон
               </h2>
-              <p className="text-[11px] text-zinc-400 truncate">
+              <p className="text-[11px] text-slate-400 truncate">
                 {callTitle} • придёт дозвон в приложении и push-уведомление
               </p>
             </div>
@@ -158,7 +171,7 @@ export function CallInviteModal({
             data-testid="close-call-invite-modal"
             onClick={onClose}
             aria-label="Закрыть"
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white transition cursor-pointer"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white transition cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -167,29 +180,30 @@ export function CallInviteModal({
         {/* Поиск и режим звонка */}
         <div className="space-y-2.5 border-b border-white/[0.08] px-5 py-3">
           <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
+              ref={searchInputRef}
               type="text"
               data-testid="call-invite-search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Поиск коллеги по имени, почте или тегу..."
               autoFocus
-              className="w-full rounded-xl border border-white/10 bg-[#141618] py-2 pl-9 pr-3 text-sm text-zinc-100 placeholder-zinc-500 focus:border-sky-500/60 focus:outline-none"
+              className="w-full rounded-xl border border-white/10 bg-[#242f3d] py-2 pl-9 pr-3 text-sm text-slate-100 placeholder-slate-400 focus:border-sky-500/60 focus:outline-none"
             />
           </div>
 
           <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="text-zinc-400">Тип входящего вызова:</span>
-            <div className="inline-flex rounded-lg bg-[#141618] p-0.5 border border-white/[0.08]">
+            <span className="text-slate-400">Тип входящего вызова:</span>
+            <div className="inline-flex rounded-lg bg-[#0e1621] p-0.5 border border-white/[0.08]">
               <button
                 type="button"
                 data-testid="call-invite-mode-video"
                 onClick={() => setWithVideo(true)}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
                   withVideo
-                    ? "bg-sky-500/20 text-sky-300"
-                    : "text-zinc-400 hover:text-zinc-200"
+                    ? "bg-[#3390ec]/25 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <Video className="h-3.5 w-3.5" />
@@ -201,8 +215,8 @@ export function CallInviteModal({
                 onClick={() => setWithVideo(false)}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition cursor-pointer ${
                   !withVideo
-                    ? "bg-sky-500/20 text-sky-300"
-                    : "text-zinc-400 hover:text-zinc-200"
+                    ? "bg-[#3390ec]/25 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <Phone className="h-3.5 w-3.5" />
@@ -259,12 +273,12 @@ export function CallInviteModal({
         {/* Список сотрудников */}
         <div className="lsm-scroll flex-1 overflow-y-auto px-5 py-3 space-y-1.5">
           {loading ? (
-            <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
+            <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-400">
               <Loader2 className="h-4 w-4 animate-spin" />
               Загрузка сотрудников...
             </div>
           ) : visibleUsers.length === 0 ? (
-            <div className="py-8 text-center text-xs text-zinc-500">
+            <div className="py-8 text-center text-xs text-slate-400">
               Сотрудники не найдены
             </div>
           ) : (
@@ -292,7 +306,7 @@ export function CallInviteModal({
                       <div className="truncate text-xs font-medium text-white">
                         {u.displayName}
                       </div>
-                      <div className="truncate text-[11px] text-zinc-400">
+                      <div className="truncate text-[11px] text-slate-400">
                         {u.email || "Сотрудник"}
                       </div>
                       {!inRoom && invite && invite.status !== "ringing" && (
@@ -302,7 +316,7 @@ export function CallInviteModal({
                               ? "text-rose-400"
                               : invite.status === "missed"
                                 ? "text-amber-400"
-                                : "text-zinc-400"
+                                : "text-slate-400"
                           }`}
                         >
                           {invite.status === "declined"

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -12,10 +12,17 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import { buildAuthAssetUrl, mobileApi } from "../api";
 import { formatFileSize, isConversationMuted } from "../chatUtils";
-import { COLORS, formatShortDateTime, getAvatarColor, getInitials } from "../theme";
+import {
+  formatShortDateTime,
+  getAvatarColor,
+  getInitials,
+  useAppTheme,
+  type ThemePalette,
+} from "../theme";
 import type {
   ConversationAttachmentItemDTO,
   ConversationLinkItemDTO,
@@ -52,6 +59,9 @@ export function MobileChatInfoModal({
   onOpenImageLightbox,
   onJumpToMessage,
 }: MobileChatInfoModalProps) {
+  const insets = useSafeAreaInsets();
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [tab, setTab] = useState<InfoTab>("info");
   const [titleInput, setTitleInput] = useState(conversation.title);
   const [descInput, setDescInput] = useState(conversation.description ?? "");
@@ -204,13 +214,23 @@ export function MobileChatInfoModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      statusBarTranslucent
+      animationType="slide"
+      onRequestClose={onClose}
+    >
       <View style={styles.backdrop}>
-        <View style={styles.card}>
+        <View style={[styles.card, { paddingBottom: Math.max(insets.bottom, 16) + 4 }]}>
           <View style={styles.header}>
             <Text style={styles.headerTitle}>Информация о чате</Text>
-            <Pressable onPress={onClose}>
-              <Ionicons name="close" size={22} color={COLORS.textMuted} />
+            <Pressable
+              hitSlop={8}
+              style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+              onPress={onClose}
+            >
+              <Ionicons name="close" size={22} color={colors.textMuted} />
             </Pressable>
           </View>
 
@@ -225,7 +245,11 @@ export function MobileChatInfoModal({
             ).map((item) => (
               <Pressable
                 key={item.key}
-                style={[styles.tabBtn, tab === item.key && styles.tabBtnActive]}
+                style={({ pressed }) => [
+                  styles.tabBtn,
+                  tab === item.key && styles.tabBtnActive,
+                  pressed && { opacity: 0.72 },
+                ]}
                 onPress={() => setTab(item.key)}
               >
                 <Text style={[styles.tabText, tab === item.key && styles.tabTextActive]}>
@@ -268,7 +292,7 @@ export function MobileChatInfoModal({
                     value={titleInput}
                     onChangeText={setTitleInput}
                     placeholder="Название"
-                    placeholderTextColor={COLORS.textDim}
+                    placeholderTextColor={colors.textDim}
                   />
                   <Text style={styles.label}>Описание</Text>
                   <TextInput
@@ -276,11 +300,15 @@ export function MobileChatInfoModal({
                     value={descInput}
                     onChangeText={setDescInput}
                     placeholder="Описание (необязательно)"
-                    placeholderTextColor={COLORS.textDim}
+                    placeholderTextColor={colors.textDim}
                     multiline
                   />
                   <Pressable
-                    style={[styles.saveBtn, (!titleInput.trim() || savingInfo) && { opacity: 0.5 }]}
+                    style={({ pressed }) => [
+                      styles.saveBtn,
+                      (!titleInput.trim() || savingInfo) && { opacity: 0.5 },
+                      pressed && { opacity: 0.72 },
+                    ]}
                     disabled={!titleInput.trim() || savingInfo}
                     onPress={() => void handleSaveConversation()}
                   >
@@ -293,14 +321,14 @@ export function MobileChatInfoModal({
 
               <View style={styles.actionsSection}>
                 <Pressable
-                  style={styles.actionRow}
+                  style={({ pressed }) => [styles.actionRow, pressed && { opacity: 0.72 }]}
                   disabled={prefBusy}
                   onPress={() => void handleToggleMute()}
                 >
                   <Ionicons
                     name={muted ? "notifications-outline" : "notifications-off-outline"}
                     size={19}
-                    color={COLORS.text}
+                    color={colors.text}
                   />
                   <Text style={styles.actionText}>
                     {muted ? "Включить уведомления" : "Отключить уведомления на 8 ч"}
@@ -309,11 +337,11 @@ export function MobileChatInfoModal({
 
                 {conversation.type !== "meeting" && (
                   <Pressable
-                    style={styles.actionRow}
+                    style={({ pressed }) => [styles.actionRow, pressed && { opacity: 0.72 }]}
                     disabled={prefBusy}
                     onPress={() => void handleToggleArchive()}
                   >
-                    <Ionicons name="archive-outline" size={19} color={COLORS.text} />
+                    <Ionicons name="archive-outline" size={19} color={colors.text} />
                     <Text style={styles.actionText}>
                       {conversation.isArchived ? "Убрать из архива" : "Переместить в архив"}
                     </Text>
@@ -322,12 +350,12 @@ export function MobileChatInfoModal({
 
                 {canLeave && (
                   <Pressable
-                    style={styles.actionRow}
+                    style={({ pressed }) => [styles.actionRow, pressed && { opacity: 0.72 }]}
                     disabled={leaving}
                     onPress={handleLeave}
                   >
-                    <Ionicons name="exit-outline" size={19} color={COLORS.danger} />
-                    <Text style={[styles.actionText, { color: COLORS.danger }]}>
+                    <Ionicons name="exit-outline" size={19} color={colors.danger} />
+                    <Text style={[styles.actionText, { color: colors.danger }]}>
                       {leaving
                         ? "Выход..."
                         : conversation.type === "channel"
@@ -340,7 +368,7 @@ export function MobileChatInfoModal({
             </View>
           ) : loadingTab ? (
             <View style={styles.center}>
-              <ActivityIndicator color={COLORS.primary} />
+              <ActivityIndicator color={colors.primary} />
             </View>
           ) : tab === "media" ? (
             <FlatList
@@ -353,7 +381,7 @@ export function MobileChatInfoModal({
                 const url = buildAuthAssetUrl(serverUrl, item.url, token);
                 return (
                   <Pressable
-                    style={styles.mediaTile}
+                    style={({ pressed }) => [styles.mediaTile, pressed && { opacity: 0.72 }]}
                     onPress={() => {
                       if (item.kind === "image") {
                         onOpenImageLightbox(url, item.fileName);
@@ -366,7 +394,7 @@ export function MobileChatInfoModal({
                       <Image source={{ uri: url }} style={styles.mediaImg} resizeMode="cover" />
                     ) : (
                       <View style={styles.videoTile}>
-                        <Ionicons name="videocam" size={24} color="#fff" />
+                        <Ionicons name="videocam" size={24} color={colors.text} />
                       </View>
                     )}
                   </Pressable>
@@ -381,7 +409,7 @@ export function MobileChatInfoModal({
               ListEmptyComponent={<Text style={styles.emptyText}>Файлов пока нет</Text>}
               renderItem={({ item }) => (
                 <Pressable
-                  style={styles.itemRow}
+                  style={({ pressed }) => [styles.itemRow, pressed && { opacity: 0.72 }]}
                   onPress={() => {
                     const url = buildAuthAssetUrl(serverUrl, item.url, token);
                     void Linking.openURL(url).catch(() => {});
@@ -390,7 +418,7 @@ export function MobileChatInfoModal({
                   <Ionicons
                     name={item.kind === "audio" ? "mic-outline" : "document-outline"}
                     size={20}
-                    color={COLORS.primary}
+                    color={colors.primary}
                   />
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text style={styles.itemTitle} numberOfLines={1}>
@@ -402,7 +430,8 @@ export function MobileChatInfoModal({
                     </Text>
                   </View>
                   <Pressable
-                    style={styles.jumpChip}
+                    hitSlop={8}
+                    style={({ pressed }) => [styles.jumpChip, pressed && { opacity: 0.72 }]}
                     onPress={() => {
                       onClose();
                       onJumpToMessage(item.messageId);
@@ -424,14 +453,14 @@ export function MobileChatInfoModal({
                 const previewTitle = item.linkPreviews[0]?.title;
                 return (
                   <Pressable
-                    style={styles.itemRow}
+                    style={({ pressed }) => [styles.itemRow, pressed && { opacity: 0.72 }]}
                     onPress={() => {
                       if (/^https?:\/\//i.test(primaryUrl)) {
                         void Linking.openURL(primaryUrl).catch(() => {});
                       }
                     }}
                   >
-                    <Ionicons name="link-outline" size={20} color={COLORS.primary} />
+                    <Ionicons name="link-outline" size={20} color={colors.primary} />
                     <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={styles.itemTitle} numberOfLines={1}>
                         {previewTitle || primaryUrl}
@@ -444,7 +473,8 @@ export function MobileChatInfoModal({
                       </Text>
                     </View>
                     <Pressable
-                      style={styles.jumpChip}
+                      hitSlop={8}
+                      style={({ pressed }) => [styles.jumpChip, pressed && { opacity: 0.72 }]}
                       onPress={() => {
                         onClose();
                         onJumpToMessage(item.messageId);
@@ -463,128 +493,129 @@ export function MobileChatInfoModal({
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.65)",
-    justifyContent: "flex-end",
-  },
-  card: {
-    backgroundColor: COLORS.surface,
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    padding: 16,
-    maxHeight: "86%",
-  },
-  header: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 10,
-  },
-  headerTitle: { color: COLORS.text, fontSize: 17, fontWeight: "700" },
-  tabsRow: {
-    flexDirection: "row",
-    backgroundColor: COLORS.bg,
-    borderRadius: 10,
-    padding: 3,
-    marginBottom: 12,
-  },
-  tabBtn: { flex: 1, alignItems: "center", paddingVertical: 7, borderRadius: 8 },
-  tabBtnActive: { backgroundColor: COLORS.surfaceAlt },
-  tabText: { color: COLORS.textMuted, fontSize: 12, fontWeight: "500" },
-  tabTextActive: { color: COLORS.text, fontWeight: "700" },
-  errBanner: {
-    backgroundColor: "rgba(244,63,94,0.2)",
-    borderRadius: 8,
-    padding: 8,
-    marginBottom: 8,
-  },
-  errText: { color: "#fecdd3", fontSize: 12 },
-  infoBody: { gap: 14 },
-  profileRow: { flexDirection: "row", alignItems: "center", gap: 12 },
-  avatar: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  avatarText: { color: "#fff", fontSize: 18, fontWeight: "700" },
-  convTitle: { color: COLORS.text, fontSize: 16, fontWeight: "700" },
-  convSub: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
-  convDesc: { color: COLORS.text, fontSize: 12.5, marginTop: 4 },
-  editSection: {
-    gap: 8,
-    paddingTop: 8,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-  },
-  label: { color: COLORS.textMuted, fontSize: 11, fontWeight: "600" },
-  input: {
-    backgroundColor: COLORS.surfaceAlt,
-    color: COLORS.text,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    fontSize: 13.5,
-  },
-  saveBtn: {
-    backgroundColor: COLORS.primary,
-    borderRadius: 10,
-    paddingVertical: 10,
-    alignItems: "center",
-    marginTop: 2,
-  },
-  saveBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
-  actionsSection: {
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-    paddingTop: 6,
-  },
-  actionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingVertical: 11,
-  },
-  actionText: { color: COLORS.text, fontSize: 14, fontWeight: "500" },
-  center: { paddingVertical: 40, alignItems: "center" },
-  emptyText: {
-    color: COLORS.textMuted,
-    fontSize: 13,
-    textAlign: "center",
-    paddingVertical: 32,
-  },
-  mediaTile: {
-    width: "32%",
-    aspectRatio: 1,
-    margin: "0.66%",
-    borderRadius: 8,
-    overflow: "hidden",
-    backgroundColor: COLORS.surfaceAlt,
-  },
-  mediaImg: { width: "100%", height: "100%" },
-  videoTile: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  itemRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-  },
-  itemTitle: { color: COLORS.text, fontSize: 13.5, fontWeight: "600" },
-  itemSub: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
-  jumpChip: {
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-  },
-  jumpChipText: { color: COLORS.primary, fontSize: 11, fontWeight: "600" },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    backdrop: {
+      flex: 1,
+      backgroundColor: colors.backdrop,
+      justifyContent: "flex-end",
+    },
+    card: {
+      backgroundColor: colors.surface,
+      borderTopLeftRadius: 20,
+      borderTopRightRadius: 20,
+      padding: 16,
+      maxHeight: "86%",
+    },
+    header: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+      alignItems: "center",
+      marginBottom: 10,
+    },
+    headerTitle: { color: colors.text, fontSize: 17, fontWeight: "700" },
+    tabsRow: {
+      flexDirection: "row",
+      backgroundColor: colors.bg,
+      borderRadius: 10,
+      padding: 3,
+      marginBottom: 12,
+    },
+    tabBtn: { flex: 1, alignItems: "center", paddingVertical: 7, borderRadius: 8 },
+    tabBtnActive: { backgroundColor: colors.surfaceAlt },
+    tabText: { color: colors.textMuted, fontSize: 12, fontWeight: "500" },
+    tabTextActive: { color: colors.text, fontWeight: "700" },
+    errBanner: {
+      backgroundColor: colors.dangerSurface,
+      borderRadius: 8,
+      padding: 8,
+      marginBottom: 8,
+    },
+    errText: { color: colors.dangerText, fontSize: 12 },
+    infoBody: { gap: 14 },
+    profileRow: { flexDirection: "row", alignItems: "center", gap: 12 },
+    avatar: {
+      width: 52,
+      height: 52,
+      borderRadius: 26,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    avatarText: { color: "#fff", fontSize: 18, fontWeight: "700" },
+    convTitle: { color: colors.text, fontSize: 16, fontWeight: "700" },
+    convSub: { color: colors.textMuted, fontSize: 12, marginTop: 2 },
+    convDesc: { color: colors.text, fontSize: 12.5, marginTop: 4 },
+    editSection: {
+      gap: 8,
+      paddingTop: 8,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+    },
+    label: { color: colors.textMuted, fontSize: 11, fontWeight: "600" },
+    input: {
+      backgroundColor: colors.surfaceAlt,
+      color: colors.text,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      fontSize: 13.5,
+    },
+    saveBtn: {
+      backgroundColor: colors.primary,
+      borderRadius: 10,
+      paddingVertical: 10,
+      alignItems: "center",
+      marginTop: 2,
+    },
+    saveBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
+    actionsSection: {
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+      paddingTop: 6,
+    },
+    actionRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      paddingVertical: 11,
+    },
+    actionText: { color: colors.text, fontSize: 14, fontWeight: "500" },
+    center: { paddingVertical: 40, alignItems: "center" },
+    emptyText: {
+      color: colors.textMuted,
+      fontSize: 13,
+      textAlign: "center",
+      paddingVertical: 32,
+    },
+    mediaTile: {
+      width: "32%",
+      aspectRatio: 1,
+      margin: "0.66%",
+      borderRadius: 8,
+      overflow: "hidden",
+      backgroundColor: colors.surfaceAlt,
+    },
+    mediaImg: { width: "100%", height: "100%" },
+    videoTile: {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    itemRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      paddingVertical: 10,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    itemTitle: { color: colors.text, fontSize: 13.5, fontWeight: "600" },
+    itemSub: { color: colors.textMuted, fontSize: 11, marginTop: 2 },
+    jumpChip: {
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 8,
+      paddingHorizontal: 8,
+      paddingVertical: 5,
+    },
+    jumpChipText: { color: colors.primary, fontSize: 11, fontWeight: "600" },
+  });

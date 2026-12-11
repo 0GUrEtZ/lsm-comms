@@ -41,7 +41,9 @@ import type {
 } from "@lsm/shared";
 import { api } from "../api";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { useModalA11y } from "../lib/useModalA11y";
 import { AdminAiConfigTab } from "./AdminAiConfigTab";
+import { AdminTableSkeleton } from "./Skeletons";
 
 type AdminTab = "users" | "quotas" | "audit" | "webhooks" | "ai" | "releases";
 
@@ -177,7 +179,29 @@ export function AdminPanel({
   const [busyReleaseId, setBusyReleaseId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const blockModalRef = useRef<HTMLDivElement>(null);
+  const resetModalRef = useRef<HTMLDivElement>(null);
   const noticeTimerRef = useRef<number | null>(null);
+
+  useModalA11y({
+    open: Boolean(blockModalUser),
+    onClose: () => {
+      if (!blockModalUser || busyUserId !== blockModalUser.id) {
+        setBlockModalUser(null);
+      }
+    },
+    containerRef: blockModalRef,
+  });
+
+  useModalA11y({
+    open: Boolean(resetModalUser),
+    onClose: () => {
+      if (!resetModalUser || busyUserId !== resetModalUser.id) {
+        setResetModalUser(null);
+      }
+    },
+    containerRef: resetModalRef,
+  });
   const inFlightCountRef = useRef(0);
   const overviewSeqRef = useRef(0);
   const usersSeqRef = useRef(0);
@@ -957,7 +981,10 @@ export function AdminPanel({
             </div>
 
             <div className="space-y-2">
-              {usersList.map((u) => {
+              {loading && usersList.length === 0 ? (
+                <AdminTableSkeleton rows={5} />
+              ) : (
+                usersList.map((u) => {
                 const isSelf = u.id === currentUser.id;
                 const isBusy = busyUserId === u.id;
                 const quotaBytes = u.effectiveQuotaMb * 1024 * 1024;
@@ -1126,7 +1153,8 @@ export function AdminPanel({
                     </div>
                   </div>
                 );
-              })}
+              })
+              )}
 
               {usersList.length === 0 && !loading && (
                 <div className="rounded-xl border border-white/[0.06] bg-[#17212b] p-6 text-center text-xs text-slate-400">
@@ -1298,6 +1326,9 @@ export function AdminPanel({
               </select>
             </div>
 
+            {loading && auditLogs.length === 0 ? (
+              <AdminTableSkeleton rows={6} />
+            ) : (
             <div className="overflow-x-auto rounded-xl border border-white/[0.06] bg-[#17212b]">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-white/[0.06] bg-[#131c26] text-[11px] uppercase tracking-wider text-slate-400">
@@ -1317,7 +1348,7 @@ export function AdminPanel({
                       </td>
                       <td className="whitespace-nowrap px-3 py-2 font-medium text-slate-200">
                         {log.actorName}{" "}
-                        <span className="text-[10px] text-slate-500">({log.actorRole})</span>
+                        <span className="text-[10px] text-slate-400">({log.actorRole})</span>
                       </td>
                       <td className="whitespace-nowrap px-3 py-2">
                         <code className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-violet-300">
@@ -1325,7 +1356,7 @@ export function AdminPanel({
                         </code>
                       </td>
                       <td className="px-3 py-2 text-slate-200">{log.summary}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-slate-500">
+                      <td className="whitespace-nowrap px-3 py-2 text-slate-400">
                         {log.ipAddress ?? "—"}
                       </td>
                     </tr>
@@ -1340,6 +1371,7 @@ export function AdminPanel({
                 </tbody>
               </table>
             </div>
+            )}
           </div>
         )}
 
@@ -1513,6 +1545,9 @@ export function AdminPanel({
                 </div>
               </div>
 
+              {loading && deliveries.length === 0 ? (
+                <AdminTableSkeleton rows={5} />
+              ) : (
               <div className="overflow-x-auto rounded-xl border border-white/[0.06] bg-[#17212b]">
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-white/[0.06] bg-[#131c26] text-[11px] uppercase tracking-wider text-slate-400">
@@ -1587,6 +1622,7 @@ export function AdminPanel({
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
           </div>
         )}
@@ -1881,8 +1917,20 @@ export function AdminPanel({
 
       {/* Модалка блокировки пользователя */}
       {blockModalUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#17212b] p-5 shadow-2xl space-y-4">
+        <div
+          onClick={() => {
+            if (busyUserId !== blockModalUser.id) setBlockModalUser(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+        >
+          <div
+            ref={blockModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Заблокировать ${blockModalUser.displayName}`}
+            onClick={(e) => e.stopPropagation()}
+            className="animate-lsm-pop w-full max-w-md rounded-2xl border border-white/10 bg-[#17212b] p-5 shadow-2xl space-y-4"
+          >
             <div className="flex items-center gap-2.5">
               <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-rose-500/20 text-rose-300">
                 <Lock className="h-4 w-4" />
@@ -1928,8 +1976,20 @@ export function AdminPanel({
 
       {/* Модалка сброса пароля */}
       {resetModalUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#17212b] p-5 shadow-2xl space-y-4">
+        <div
+          onClick={() => {
+            if (busyUserId !== resetModalUser.id) setResetModalUser(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+        >
+          <div
+            ref={resetModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Сброс пароля для ${resetModalUser.displayName}`}
+            onClick={(e) => e.stopPropagation()}
+            className="animate-lsm-pop w-full max-w-md rounded-2xl border border-white/10 bg-[#17212b] p-5 shadow-2xl space-y-4"
+          >
             <h3 className="text-sm font-semibold text-white">
               Сброс пароля для {resetModalUser.displayName}
             </h3>

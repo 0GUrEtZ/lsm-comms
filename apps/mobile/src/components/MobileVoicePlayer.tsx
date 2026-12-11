@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-nati
 import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
 import { Ionicons } from "@expo/vector-icons";
 import { formatDurationClock } from "../chatUtils";
-import { COLORS } from "../theme";
+import { useAppTheme, type ThemePalette } from "../theme";
 
 const DEFAULT_WAVEFORM = [
   24, 42, 68, 52, 34, 78, 92, 60, 44, 30, 56, 84, 72, 48, 36, 66, 88, 54, 40, 28, 62, 76, 50, 38,
@@ -36,6 +36,8 @@ export function MobileVoicePlayer({
   waveform,
   isOutgoing = false,
 }: MobileVoicePlayerProps) {
+  const { colors, isDark } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
   const [activated, setActivated] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<1 | 1.5 | 2>(1);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
@@ -204,19 +206,21 @@ export function MobileVoicePlayer({
   return (
     <View style={styles.container}>
       <Pressable
-        style={[
+        hitSlop={8}
+        style={({ pressed }) => [
           styles.playBtn,
           isOutgoing ? styles.playBtnOutgoing : styles.playBtnIncoming,
+          pressed && { opacity: 0.72 },
         ]}
         onPress={() => void handleTogglePlay()}
       >
         {buffering ? (
-          <ActivityIndicator size="small" color={isOutgoing ? COLORS.outgoingBubble : "#fff"} />
+          <ActivityIndicator size="small" color={isOutgoing ? colors.outgoingBubble : "#fff"} />
         ) : (
           <Ionicons
             name={playing ? "pause" : "play"}
             size={18}
-            color={isOutgoing ? COLORS.outgoingBubble : "#fff"}
+            color={isOutgoing ? colors.outgoingBubble : "#fff"}
             style={!playing ? { marginLeft: 2 } : undefined}
           />
         )}
@@ -260,10 +264,17 @@ export function MobileVoicePlayer({
                 : formatDurationClock(effectiveDuration)}
           </Text>
           <Pressable
-            style={[styles.speedBtn, isOutgoing && styles.speedBtnOutgoing]}
+            hitSlop={8}
+            style={({ pressed }) => [
+              styles.speedBtn,
+              isOutgoing && styles.speedBtnOutgoing,
+              pressed && { opacity: 0.72 },
+            ]}
             onPress={handleCycleSpeed}
           >
-            <Text style={styles.speedText}>{playbackRate}x</Text>
+            <Text style={[styles.speedText, isOutgoing && styles.speedTextOutgoing]}>
+              {playbackRate}x
+            </Text>
           </Pressable>
         </View>
       </View>
@@ -271,86 +282,90 @@ export function MobileVoicePlayer({
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    minWidth: 210,
-    maxWidth: 280,
-    paddingVertical: 2,
-    marginBottom: 4,
-  },
-  playBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  playBtnOutgoing: {
-    backgroundColor: "#ffffff",
-  },
-  playBtnIncoming: {
-    backgroundColor: COLORS.primary,
-  },
-  waveColumn: {
-    flex: 1,
-    minWidth: 0,
-    gap: 4,
-  },
-  waveRow: {
-    flexDirection: "row",
-    alignItems: "flex-end",
-    height: 24,
-    gap: 2,
-  },
-  waveBarHit: {
-    flex: 1,
-    height: "100%",
-    justifyContent: "flex-end",
-  },
-  waveBar: {
-    width: "100%",
-    borderRadius: 999,
-  },
-  waveBarPlayedOutgoing: {
-    backgroundColor: "#ffffff",
-  },
-  waveBarPlayedIncoming: {
-    backgroundColor: "#38bdf8",
-  },
-  waveBarIdleOutgoing: {
-    backgroundColor: "rgba(255,255,255,0.38)",
-  },
-  waveBarIdleIncoming: {
-    backgroundColor: "rgba(148,163,184,0.45)",
-  },
-  footerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  durationText: {
-    fontSize: 10,
-    color: COLORS.textMuted,
-  },
-  durationTextOutgoing: {
-    color: "rgba(224,242,254,0.9)",
-  },
-  speedBtn: {
-    borderRadius: 999,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    backgroundColor: "rgba(255,255,255,0.12)",
-  },
-  speedBtnOutgoing: {
-    backgroundColor: "rgba(255,255,255,0.18)",
-  },
-  speedText: {
-    color: "#ffffff",
-    fontSize: 10,
-    fontWeight: "700",
-  },
-});
+const createStyles = (colors: ThemePalette, isDark: boolean) =>
+  StyleSheet.create({
+    container: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      minWidth: 210,
+      maxWidth: 280,
+      paddingVertical: 2,
+      marginBottom: 4,
+    },
+    playBtn: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    playBtnOutgoing: {
+      backgroundColor: "#ffffff",
+    },
+    playBtnIncoming: {
+      backgroundColor: colors.primary,
+    },
+    waveColumn: {
+      flex: 1,
+      minWidth: 0,
+      gap: 4,
+    },
+    waveRow: {
+      flexDirection: "row",
+      alignItems: "flex-end",
+      height: 24,
+      gap: 2,
+    },
+    waveBarHit: {
+      flex: 1,
+      height: "100%",
+      justifyContent: "flex-end",
+    },
+    waveBar: {
+      width: "100%",
+      borderRadius: 999,
+    },
+    waveBarPlayedOutgoing: {
+      backgroundColor: "#ffffff",
+    },
+    waveBarPlayedIncoming: {
+      backgroundColor: colors.primary,
+    },
+    waveBarIdleOutgoing: {
+      backgroundColor: "rgba(255,255,255,0.38)",
+    },
+    waveBarIdleIncoming: {
+      backgroundColor: isDark ? "rgba(148,163,184,0.45)" : "rgba(100,116,139,0.35)",
+    },
+    footerRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    durationText: {
+      fontSize: 10,
+      color: colors.textMuted,
+    },
+    durationTextOutgoing: {
+      color: colors.outgoingTextMuted,
+    },
+    speedBtn: {
+      borderRadius: 999,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      backgroundColor: colors.chipBg,
+    },
+    speedBtnOutgoing: {
+      backgroundColor: "rgba(255,255,255,0.18)",
+    },
+    speedText: {
+      color: colors.text,
+      fontSize: 10,
+      fontWeight: "700",
+    },
+    speedTextOutgoing: {
+      color: "#ffffff",
+    },
+  });

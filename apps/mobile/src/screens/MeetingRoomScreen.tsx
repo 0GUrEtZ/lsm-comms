@@ -13,6 +13,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   AndroidAudioTypePresets,
   AudioSession,
@@ -53,7 +54,7 @@ import {
   saveNoiseSuppressionMode,
   type MobileNoiseSuppressionMode,
 } from "../storage";
-import { COLORS, getAvatarColor, getInitials } from "../theme";
+import { getAvatarColor, getInitials, useAppTheme, type ThemePalette } from "../theme";
 import type {
   ActiveAgentSessionDTO,
   ActiveCallState,
@@ -152,6 +153,7 @@ interface ParticipantTileProps {
   displayName: string;
   isLocal: boolean;
   isAiAgent: boolean;
+  styles: ReturnType<typeof createStyles>;
 }
 
 const ParticipantTile = memo(function ParticipantTile({
@@ -164,6 +166,7 @@ const ParticipantTile = memo(function ParticipantTile({
   displayName,
   isLocal,
   isAiAgent,
+  styles,
 }: ParticipantTileProps) {
   return (
     <View
@@ -264,6 +267,9 @@ function RoomContent({
   noiseMode: MobileNoiseSuppressionMode;
   onChangeNoiseMode: (mode: MobileNoiseSuppressionMode) => void;
 }) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();
   const room = useRoomContext();
   const participants = useParticipants();
   const tracks = useTracks(
@@ -600,7 +606,7 @@ function RoomContent({
       <View testID="minimized-call-overlay" style={styles.minimizedBar}>
         <Pressable
           testID="minimized-call-expand-btn"
-          style={styles.minimizedMain}
+          style={({ pressed }) => [styles.minimizedMain, pressed && { opacity: 0.72 }]}
           onPress={onExpand}
         >
           <View style={styles.minimizedThumb}>
@@ -634,7 +640,7 @@ function RoomContent({
               <View
                 style={[
                   styles.minimizedDot,
-                  { backgroundColor: reconnecting ? COLORS.warning : COLORS.success },
+                  { backgroundColor: reconnecting ? colors.warning : colors.success },
                 ]}
               />
               <CallDurationText startedAt={startedAt} style={styles.minimizedMeta} />
@@ -645,23 +651,34 @@ function RoomContent({
 
         <Pressable
           testID="minimized-call-mic-btn"
-          style={[styles.miniBtn, !isMicrophoneEnabled && styles.ctrlBtnMuted]}
+          hitSlop={8}
+          style={({ pressed }) => [
+            styles.miniBtn,
+            !isMicrophoneEnabled && styles.ctrlBtnMuted,
+            pressed && { opacity: 0.72 },
+          ]}
           onPress={() => void toggleMic()}
         >
-          <Ionicons name={isMicrophoneEnabled ? "mic" : "mic-off"} size={18} color="#fff" />
+          <Ionicons
+            name={isMicrophoneEnabled ? "mic" : "mic-off"}
+            size={18}
+            color={isMicrophoneEnabled ? colors.text : colors.danger}
+          />
         </Pressable>
 
         <Pressable
           testID="minimized-call-restore-btn"
-          style={styles.miniBtn}
+          hitSlop={8}
+          style={({ pressed }) => [styles.miniBtn, pressed && { opacity: 0.72 }]}
           onPress={onExpand}
         >
-          <Ionicons name="expand-outline" size={18} color="#fff" />
+          <Ionicons name="expand-outline" size={18} color={colors.text} />
         </Pressable>
 
         <Pressable
           testID="minimized-call-hangup-btn"
-          style={[styles.miniBtn, styles.hangupBtn]}
+          hitSlop={8}
+          style={({ pressed }) => [styles.miniBtn, styles.hangupBtn, pressed && { opacity: 0.72 }]}
           onPress={onLeave}
         >
           <Ionicons
@@ -717,10 +734,11 @@ function RoomContent({
           displayName={displayName}
           isLocal={participant.isLocal}
           isAiAgent={isAiAgent}
+          styles={styles}
         />
       );
     },
-    [trackByParticipantSid, computedTileHeight, isLandscape],
+    [trackByParticipantSid, computedTileHeight, isLandscape, styles],
   );
 
   return (
@@ -728,10 +746,11 @@ function RoomContent({
       <View style={styles.roomHeader}>
         <Pressable
           testID="call-minimize-btn"
-          style={styles.headerIconBtn}
+          hitSlop={8}
+          style={({ pressed }) => [styles.headerIconBtn, pressed && { opacity: 0.72 }]}
           onPress={onMinimize}
         >
-          <Ionicons name="chevron-down" size={20} color="#fff" />
+          <Ionicons name="chevron-down" size={20} color={colors.text} />
         </Pressable>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={styles.roomTitle} numberOfLines={1}>
@@ -739,7 +758,7 @@ function RoomContent({
           </Text>
           <View style={styles.roomSubtitleRow}>
             {reconnecting ? (
-              <Text style={[styles.roomSubtitle, { color: COLORS.warning }]}>
+              <Text style={[styles.roomSubtitle, { color: colors.warning }]}>
                 Переподключение...
               </Text>
             ) : directCallRinging && participants.length < 2 ? (
@@ -749,7 +768,7 @@ function RoomContent({
                 <CallDurationText startedAt={startedAt} style={styles.roomSubtitle} />
                 <Text style={styles.roomSubtitle}>• Участников: {participants.length}</Text>
                 {recordingActive && (
-                  <Text style={[styles.roomSubtitle, { color: "#f87171", fontWeight: "700" }]}>
+                  <Text style={[styles.roomSubtitle, { color: colors.danger, fontWeight: "700" }]}>
                     • REC
                   </Text>
                 )}
@@ -757,8 +776,13 @@ function RoomContent({
             )}
           </View>
         </View>
-        <Pressable testID="call-invite-open-btn" style={styles.headerChatBtn} onPress={onOpenInvite}>
-          <Ionicons name="person-add-outline" size={18} color="#fff" />
+        <Pressable
+          testID="call-invite-open-btn"
+          hitSlop={8}
+          style={({ pressed }) => [styles.headerChatBtn, pressed && { opacity: 0.72 }]}
+          onPress={onOpenInvite}
+        >
+          <Ionicons name="person-add-outline" size={18} color={colors.text} />
           {ringingInvites.length > 0 && (
             <View style={styles.ringingCountBadge}>
               <Text style={styles.ringingCountText}>{ringingInvites.length}</Text>
@@ -767,16 +791,30 @@ function RoomContent({
         </Pressable>
         <Pressable
           testID="call-plushkin-open-btn"
-          style={[
+          hitSlop={8}
+          style={({ pressed }) => [
             styles.headerChatBtn,
-            hasActiveAgent && { backgroundColor: "rgba(139, 92, 246, 0.4)" },
+            hasActiveAgent && {
+              backgroundColor: colors.violetSurface,
+              borderWidth: 1,
+              borderColor: colors.violetBorder,
+            },
+            pressed && { opacity: 0.72 },
           ]}
           onPress={onOpenPlushkin}
         >
-          <Ionicons name="sparkles-outline" size={18} color={hasActiveAgent ? "#ddd6fe" : "#fff"} />
+          <Ionicons
+            name="sparkles-outline"
+            size={18}
+            color={hasActiveAgent ? colors.violetText : colors.text}
+          />
         </Pressable>
-        <Pressable style={styles.headerChatBtn} onPress={onOpenChat}>
-          <Ionicons name="chatbubble-ellipses-outline" size={18} color="#fff" />
+        <Pressable
+          hitSlop={8}
+          style={({ pressed }) => [styles.headerChatBtn, pressed && { opacity: 0.72 }]}
+          onPress={onOpenChat}
+        >
+          <Ionicons name="chatbubble-ellipses-outline" size={18} color={colors.text} />
           <Text style={styles.headerChatText}>Чат</Text>
         </Pressable>
       </View>
@@ -795,9 +833,9 @@ function RoomContent({
                 Дозвон: {inv.inviteeName}
               </Text>
               <Pressable
-                hitSlop={6}
+                hitSlop={8}
                 onPress={() => onCancelInvite(inv.id)}
-                style={styles.ringingChipCancel}
+                style={({ pressed }) => [styles.ringingChipCancel, pressed && { opacity: 0.72 }]}
               >
                 <Ionicons name="close" size={13} color="#fecdd3" />
               </Pressable>
@@ -819,87 +857,132 @@ function RoomContent({
       <View style={styles.controlsBar}>
         <Pressable
           testID="call-toggle-mic-btn"
-          style={[styles.ctrlBtn, !isMicrophoneEnabled && styles.ctrlBtnMuted]}
+          style={({ pressed }) => [styles.ctrlCol, pressed && { opacity: 0.72 }]}
           onPress={() => void toggleMic()}
         >
-          <Ionicons
-            name={isMicrophoneEnabled ? "mic" : "mic-off"}
-            size={22}
-            color="#fff"
-          />
+          <View style={[styles.ctrlBtn, !isMicrophoneEnabled && styles.ctrlBtnMuted]}>
+            <Ionicons
+              name={isMicrophoneEnabled ? "mic" : "mic-off"}
+              size={20}
+              color={isMicrophoneEnabled ? colors.text : colors.danger}
+            />
+          </View>
+          <Text
+            style={[styles.ctrlLabel, !isMicrophoneEnabled && styles.ctrlLabelMuted]}
+            numberOfLines={1}
+          >
+            Микро
+          </Text>
         </Pressable>
 
         <Pressable
           testID="call-toggle-cam-btn"
-          style={[styles.ctrlBtn, !isCameraEnabled && styles.ctrlBtnMuted]}
+          style={({ pressed }) => [styles.ctrlCol, pressed && { opacity: 0.72 }]}
           onPress={() => void toggleCam()}
         >
-          <Ionicons
-            name={isCameraEnabled ? "videocam" : "videocam-off"}
-            size={22}
-            color="#fff"
-          />
-        </Pressable>
-
-        <Pressable style={styles.ctrlBtn} onPress={flipCamera}>
-          <Ionicons name="camera-reverse-outline" size={22} color="#fff" />
+          <View style={[styles.ctrlBtn, !isCameraEnabled && styles.ctrlBtnMuted]}>
+            <Ionicons
+              name={isCameraEnabled ? "videocam" : "videocam-off"}
+              size={20}
+              color={isCameraEnabled ? colors.text : colors.danger}
+            />
+          </View>
+          <Text
+            style={[styles.ctrlLabel, !isCameraEnabled && styles.ctrlLabelMuted]}
+            numberOfLines={1}
+          >
+            Камера
+          </Text>
         </Pressable>
 
         <Pressable
-          style={[styles.ctrlBtn, speakerEnabled && styles.ctrlBtnActive]}
+          style={({ pressed }) => [styles.ctrlCol, pressed && { opacity: 0.72 }]}
+          onPress={flipCamera}
+        >
+          <View style={styles.ctrlBtn}>
+            <Ionicons name="camera-reverse-outline" size={20} color={colors.text} />
+          </View>
+          <Text style={styles.ctrlLabel} numberOfLines={1}>
+            Поворот
+          </Text>
+        </Pressable>
+
+        <Pressable
+          style={({ pressed }) => [styles.ctrlCol, pressed && { opacity: 0.72 }]}
           onPress={() => void toggleSpeaker()}
         >
-          <Ionicons
-            name={speakerEnabled ? "volume-high" : "ear-outline"}
-            size={22}
-            color="#fff"
-          />
+          <View style={[styles.ctrlBtn, speakerEnabled && styles.ctrlBtnActive]}>
+            <Ionicons
+              name={speakerEnabled ? "volume-high" : "ear-outline"}
+              size={20}
+              color={speakerEnabled ? "#fff" : colors.text}
+            />
+          </View>
+          <Text style={styles.ctrlLabel} numberOfLines={1}>
+            {speakerEnabled ? "Динамик" : "Трубка"}
+          </Text>
         </Pressable>
 
         <Pressable
           testID="call-mic-settings-btn"
-          style={[styles.ctrlBtn, noiseMode === "enhanced" && styles.ctrlBtnActive]}
+          style={({ pressed }) => [styles.ctrlCol, pressed && { opacity: 0.72 }]}
           onPress={() => setMicSettingsOpen(true)}
         >
-          <Ionicons name="options-outline" size={22} color="#fff" />
+          <View style={[styles.ctrlBtn, noiseMode === "enhanced" && styles.ctrlBtnActive]}>
+            <Ionicons
+              name="options-outline"
+              size={20}
+              color={noiseMode === "enhanced" ? "#fff" : colors.text}
+            />
+          </View>
+          <Text style={styles.ctrlLabel} numberOfLines={1}>
+            Опции
+          </Text>
         </Pressable>
 
         <Pressable
           testID="call-hangup-btn"
-          style={[styles.ctrlBtn, styles.hangupBtn]}
+          style={({ pressed }) => [styles.ctrlCol, pressed && { opacity: 0.72 }]}
           onPress={onLeave}
         >
-          <Ionicons
-            name="call"
-            size={22}
-            color="#fff"
-            style={{ transform: [{ rotate: "135deg" }] }}
-          />
+          <View style={[styles.ctrlBtn, styles.hangupBtn]}>
+            <Ionicons
+              name="call"
+              size={20}
+              color="#fff"
+              style={{ transform: [{ rotate: "135deg" }] }}
+            />
+          </View>
+          <Text style={[styles.ctrlLabel, styles.ctrlLabelMuted]} numberOfLines={1}>
+            Выйти
+          </Text>
         </Pressable>
       </View>
 
       <Modal
         visible={micSettingsOpen}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setMicSettingsOpen(false)}
       >
         <Pressable
           style={{
             flex: 1,
-            backgroundColor: "rgba(0,0,0,0.6)",
+            backgroundColor: colors.backdrop,
             justifyContent: "flex-end",
           }}
           onPress={() => setMicSettingsOpen(false)}
         >
           <Pressable
             style={{
-              backgroundColor: COLORS.surface,
+              backgroundColor: colors.surface,
               borderTopLeftRadius: 20,
               borderTopRightRadius: 20,
               padding: 18,
+              paddingBottom: Math.max(insets.bottom, 16) + 6,
               borderTopWidth: 1,
-              borderColor: COLORS.surfaceBorder,
+              borderColor: colors.surfaceBorder,
               gap: 14,
             }}
             onPress={() => {}}
@@ -912,13 +995,17 @@ function RoomContent({
               }}
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Ionicons name="mic-outline" size={18} color="#6ee7b7" />
-                <Text style={{ color: COLORS.text, fontSize: 16, fontWeight: "700" }}>
+                <Ionicons name="mic-outline" size={18} color={colors.successText} />
+                <Text style={{ color: colors.text, fontSize: 16, fontWeight: "700" }}>
                   Настройки микрофона
                 </Text>
               </View>
-              <Pressable onPress={() => setMicSettingsOpen(false)} hitSlop={8}>
-                <Ionicons name="close" size={22} color={COLORS.textMuted} />
+              <Pressable
+                onPress={() => setMicSettingsOpen(false)}
+                hitSlop={8}
+                style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+              >
+                <Ionicons name="close" size={22} color={colors.textMuted} />
               </Pressable>
             </View>
 
@@ -930,13 +1017,13 @@ function RoomContent({
                   justifyContent: "space-between",
                 }}
               >
-                <Text style={{ color: COLORS.textMuted, fontSize: 12, fontWeight: "600" }}>
+                <Text style={{ color: colors.textMuted, fontSize: 12, fontWeight: "600" }}>
                   Шумоподавление
                 </Text>
                 {noiseApplying ? (
-                  <ActivityIndicator size="small" color="#6ee7b7" />
+                  <ActivityIndicator size="small" color={colors.successText} />
                 ) : (
-                  <Text style={{ color: "#6ee7b7", fontSize: 12, fontWeight: "600" }}>
+                  <Text style={{ color: colors.successText, fontSize: 12, fontWeight: "600" }}>
                     {noiseMode === "off"
                       ? "Выкл"
                       : noiseMode === "standard"
@@ -961,19 +1048,22 @@ function RoomContent({
                       testID={`call-ns-${item.id}`}
                       disabled={noiseApplying}
                       onPress={() => void handleSelectNoiseMode(item.id)}
-                      style={{
-                        flex: 1,
-                        paddingVertical: 10,
-                        borderRadius: 12,
-                        alignItems: "center",
-                        backgroundColor: selected ? "rgba(16,185,129,0.22)" : COLORS.bg,
-                        borderWidth: 1,
-                        borderColor: selected ? "rgba(52,211,153,0.7)" : COLORS.surfaceBorder,
-                      }}
+                      style={({ pressed }) => [
+                        {
+                          flex: 1,
+                          paddingVertical: 10,
+                          borderRadius: 12,
+                          alignItems: "center",
+                          backgroundColor: selected ? colors.successSurface : colors.bg,
+                          borderWidth: 1,
+                          borderColor: selected ? colors.success : colors.surfaceBorder,
+                        },
+                        pressed && { opacity: 0.72 },
+                      ]}
                     >
                       <Text
                         style={{
-                          color: selected ? "#6ee7b7" : COLORS.text,
+                          color: selected ? colors.successText : colors.text,
                           fontSize: 13,
                           fontWeight: "600",
                         }}
@@ -985,7 +1075,7 @@ function RoomContent({
                 })}
               </View>
 
-              <Text style={{ color: COLORS.textMuted, fontSize: 12, lineHeight: 17 }}>
+              <Text style={{ color: colors.textMuted, fontSize: 12, lineHeight: 17 }}>
                 {noiseMode === "off"
                   ? "Без фильтрации — подходит для музыки и тихих помещений."
                   : noiseMode === "standard"
@@ -996,28 +1086,31 @@ function RoomContent({
 
             <Pressable
               onPress={() => void toggleSpeaker()}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: 12,
-                borderRadius: 12,
-                backgroundColor: COLORS.bg,
-                borderWidth: 1,
-                borderColor: COLORS.surfaceBorder,
-              }}
+              style={({ pressed }) => [
+                {
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: 12,
+                  borderRadius: 12,
+                  backgroundColor: colors.bg,
+                  borderWidth: 1,
+                  borderColor: colors.surfaceBorder,
+                },
+                pressed && { opacity: 0.72 },
+              ]}
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                 <Ionicons
                   name={speakerEnabled ? "volume-high" : "ear-outline"}
                   size={18}
-                  color={COLORS.text}
+                  color={colors.text}
                 />
-                <Text style={{ color: COLORS.text, fontSize: 14, fontWeight: "600" }}>
+                <Text style={{ color: colors.text, fontSize: 14, fontWeight: "600" }}>
                   Вывод звука: {speakerEnabled ? "Громкая связь" : "Разговорный динамик"}
                 </Text>
               </View>
-              <Text style={{ color: COLORS.primary, fontSize: 12, fontWeight: "600" }}>
+              <Text style={{ color: colors.primary, fontSize: 12, fontWeight: "600" }}>
                 Переключить
               </Text>
             </Pressable>
@@ -1041,6 +1134,9 @@ export function MeetingRoomScreen({
   onLeave,
   onCallEndedRemotely,
 }: MeetingRoomScreenProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();
   const [permissionsReady, setPermissionsReady] = useState(false);
   const [noiseMode, setNoiseMode] = useState<MobileNoiseSuppressionMode>(
     DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
@@ -1964,7 +2060,7 @@ export function MeetingRoomScreen({
         {!minimized && lkErrorBanner && (
           <View
             style={{
-              backgroundColor: "#78350f",
+              backgroundColor: colors.warningBannerBg,
               paddingHorizontal: 14,
               paddingVertical: 8,
               flexDirection: "row",
@@ -1973,16 +2069,21 @@ export function MeetingRoomScreen({
               gap: 8,
             }}
           >
-            <Text style={{ color: "#fef3c7", fontSize: 12, flex: 1 }}>{lkErrorBanner}</Text>
+            <Text style={{ color: colors.warningBannerText, fontSize: 12, flex: 1 }}>
+              {lkErrorBanner}
+            </Text>
             <Pressable
               onPress={() => void triggerExternalReconnect(true)}
               disabled={lkReconnectingExternal}
-              style={{
-                backgroundColor: "#f59e0b",
-                borderRadius: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 5,
-              }}
+              style={({ pressed }) => [
+                {
+                  backgroundColor: colors.warning,
+                  borderRadius: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                },
+                pressed && { opacity: 0.72 },
+              ]}
             >
               <Text style={{ color: "#111827", fontSize: 12, fontWeight: "700" }}>
                 Переподключиться
@@ -2021,17 +2122,20 @@ export function MeetingRoomScreen({
       {!minimized && lastSpeechBanner && (
         <Pressable
           onPress={() => setPlushkinOpen(true)}
-          style={{
-            position: "absolute",
-            left: 14,
-            right: 14,
-            bottom: 96,
-            borderRadius: 14,
-            padding: 12,
-            backgroundColor: "rgba(91, 33, 182, 0.92)",
-            borderWidth: 1,
-            borderColor: "rgba(196, 181, 253, 0.45)",
-          }}
+          style={({ pressed }) => [
+            {
+              position: "absolute",
+              left: 14,
+              right: 14,
+              bottom: 108,
+              borderRadius: 14,
+              padding: 12,
+              backgroundColor: "rgba(91, 33, 182, 0.92)",
+              borderWidth: 1,
+              borderColor: "rgba(196, 181, 253, 0.45)",
+            },
+            pressed && { opacity: 0.72 },
+          ]}
         >
           <Text style={{ color: "#ede9fe", fontSize: 11, fontWeight: "700" }}>
             {lastSpeechBanner.agentName}
@@ -2084,12 +2188,21 @@ export function MeetingRoomScreen({
         onChangeVoice={handleChangePlushkinVoice}
       />
 
-      <Modal visible={!minimized && inviteOpen} animationType="slide">
+      <Modal
+        visible={!minimized && inviteOpen}
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setInviteOpen(false)}
+      >
         <View style={styles.inviteModal}>
-          <View style={styles.roomHeader}>
+          <View style={[styles.roomHeader, { paddingTop: Math.max(insets.top, 10) + 6 }]}>
             <Text style={[styles.roomTitle, { flex: 1 }]}>Позвонить коллеге в созвон</Text>
-            <Pressable style={styles.headerChatBtn} onPress={() => setInviteOpen(false)}>
-              <Ionicons name="close" size={18} color="#fff" />
+            <Pressable
+              hitSlop={8}
+              style={({ pressed }) => [styles.headerChatBtn, pressed && { opacity: 0.72 }]}
+              onPress={() => setInviteOpen(false)}
+            >
+              <Ionicons name="close" size={18} color={colors.text} />
               <Text style={styles.headerChatText}>Закрыть</Text>
             </Pressable>
           </View>
@@ -2098,19 +2211,23 @@ export function MeetingRoomScreen({
               value={inviteQuery}
               onChangeText={setInviteQuery}
               placeholder="Поиск коллеги..."
-              placeholderTextColor={COLORS.textMuted}
+              placeholderTextColor={colors.textMuted}
               style={styles.inviteSearchInput}
             />
           </View>
           {inviteLoading ? (
-            <View style={styles.loadingBox}>
-              <ActivityIndicator color={COLORS.primary} />
+            <View style={[styles.loadingBox, { backgroundColor: colors.bg }]}>
+              <ActivityIndicator color={colors.primary} />
             </View>
           ) : (
             <FlatList
               data={inviteUsers}
               keyExtractor={(u) => u.id}
-              contentContainerStyle={{ padding: 14, gap: 8 }}
+              contentContainerStyle={{
+                padding: 14,
+                paddingBottom: Math.max(insets.bottom, 14) + 12,
+                gap: 8,
+              }}
               renderItem={({ item }) => {
                 const isInCall = activeParticipantSet.has(`user:${item.id}`);
                 const latestInvite = latestInviteByUser.get(item.id);
@@ -2139,9 +2256,9 @@ export function MeetingRoomScreen({
                         <Text
                           style={[
                             styles.inviteStatusText,
-                            latestInvite.status === "ringing" && { color: "#6ee7b7" },
-                            latestInvite.status === "declined" && { color: "#fda4af" },
-                            latestInvite.status === "missed" && { color: "#fcd34d" },
+                            latestInvite.status === "ringing" && { color: colors.successText },
+                            latestInvite.status === "declined" && { color: colors.dangerText },
+                            latestInvite.status === "missed" && { color: colors.warningText },
                           ]}
                         >
                           {INVITE_STATUS_LABELS[latestInvite.status]}
@@ -2149,19 +2266,31 @@ export function MeetingRoomScreen({
                       )}
                     </View>
                     {isInCall ? (
-                      <View style={[styles.inviteActionBtn, { backgroundColor: COLORS.surfaceAlt }]}>
-                        <Text style={styles.inviteActionText}>В созвоне</Text>
+                      <View style={[styles.inviteActionBtn, { backgroundColor: colors.surfaceAlt }]}>
+                        <Text style={[styles.inviteActionText, { color: colors.textMuted }]}>
+                          В созвоне
+                        </Text>
                       </View>
                     ) : isRinging && latestInvite ? (
                       <Pressable
-                        style={[styles.inviteActionBtn, { backgroundColor: COLORS.danger }]}
+                        hitSlop={8}
+                        style={({ pressed }) => [
+                          styles.inviteActionBtn,
+                          { backgroundColor: colors.danger },
+                          pressed && { opacity: 0.72 },
+                        ]}
                         onPress={() => void handleCancelInvite(latestInvite.id)}
                       >
                         <Text style={styles.inviteActionText}>Отменить</Text>
                       </Pressable>
                     ) : (
                       <Pressable
-                        style={[styles.inviteActionBtn, { backgroundColor: COLORS.success }]}
+                        hitSlop={8}
+                        style={({ pressed }) => [
+                          styles.inviteActionBtn,
+                          { backgroundColor: colors.success },
+                          pressed && { opacity: 0.72 },
+                        ]}
                         onPress={() => void handleCallColleague(item.id)}
                       >
                         <Ionicons name="call" size={14} color="#fff" />
@@ -2179,9 +2308,17 @@ export function MeetingRoomScreen({
       <Modal
         visible={!minimized && chatOpen}
         animationType="slide"
+        statusBarTranslucent
         onRequestClose={() => setChatOpen(false)}
       >
-        <View style={{ flex: 1, backgroundColor: COLORS.bg }}>
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: colors.bg,
+            paddingTop: insets.top,
+            paddingBottom: insets.bottom,
+          }}
+        >
           <ChatDetailScreen
             serverUrl={serverUrl}
             token={token}
@@ -2197,279 +2334,300 @@ export function MeetingRoomScreen({
   );
 }
 
-const styles = StyleSheet.create({
-  fullscreenWrap: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    zIndex: 40,
-    backgroundColor: "#080d14",
-  },
-  minimizedAnchor: {
-    position: "absolute",
-    left: 10,
-    right: 10,
-    bottom: 66,
-    zIndex: 45,
-  },
-  minimizedBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: "rgba(17, 25, 39, 0.96)",
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: "rgba(56, 189, 248, 0.35)",
-    padding: 8,
-    shadowColor: "#000",
-    shadowOpacity: 0.35,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 10,
-  },
-  minimizedMain: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    minWidth: 0,
-  },
-  minimizedThumb: {
-    width: 44,
-    height: 44,
-    borderRadius: 10,
-    overflow: "hidden",
-    backgroundColor: COLORS.surface,
-  },
-  minimizedThumbVideo: {
-    width: "100%",
-    height: "100%",
-  },
-  minimizedThumbAvatar: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  minimizedTitle: {
-    color: "#fff",
-    fontSize: 13,
-    fontWeight: "700",
-  },
-  minimizedMetaRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    marginTop: 2,
-  },
-  minimizedDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-  },
-  minimizedMeta: {
-    color: COLORS.textMuted,
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  miniBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: COLORS.surfaceAlt,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  roomContainer: { flex: 1, backgroundColor: "#080d14" },
-  loadingBox: {
-    flex: 1,
-    backgroundColor: "#080d14",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  loadingText: { color: COLORS.textMuted, fontSize: 14 },
-  roomHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    backgroundColor: COLORS.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-    gap: 8,
-  },
-  headerIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: COLORS.surfaceAlt,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  roomTitle: { color: COLORS.text, fontSize: 15, fontWeight: "700" },
-  roomSubtitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    marginTop: 2,
-  },
-  roomSubtitle: { color: COLORS.textMuted, fontSize: 11 },
-  headerChatBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 999,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-  },
-  headerChatText: { color: "#fff", fontSize: 12, fontWeight: "600" },
-  ringingCountBadge: {
-    backgroundColor: COLORS.success,
-    borderRadius: 999,
-    minWidth: 16,
-    height: 16,
-    paddingHorizontal: 4,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  ringingCountText: { color: "#052e16", fontSize: 10, fontWeight: "800" },
-  ringingStrip: {
-    maxHeight: 42,
-    backgroundColor: "rgba(16, 185, 129, 0.1)",
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(16, 185, 129, 0.25)",
-  },
-  ringingStripContent: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    gap: 8,
-    alignItems: "center",
-  },
-  ringingChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: "rgba(110, 231, 183, 0.35)",
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-  },
-  ringingChipText: { color: "#d1fae5", fontSize: 12, fontWeight: "600", maxWidth: 160 },
-  ringingChipCancel: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    backgroundColor: "rgba(244, 63, 94, 0.35)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  gridContent: { padding: 10, gap: 10 },
-  tile: {
-    flex: 1,
-    margin: 4,
-    borderRadius: 16,
-    overflow: "hidden",
-    backgroundColor: COLORS.surface,
-    borderWidth: 2,
-    borderColor: COLORS.surfaceBorder,
-  },
-  tileSpeaking: { borderColor: COLORS.success },
-  videoView: { flex: 1, width: "100%", height: "100%", backgroundColor: "#050910" },
-  tilePlaceholder: { flex: 1, alignItems: "center", justifyContent: "center" },
-  tileAvatar: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  tileAvatarText: { color: "#fff", fontSize: 22, fontWeight: "700" },
-  tileLabel: {
-    position: "absolute",
-    bottom: 8,
-    left: 8,
-    right: 8,
-    backgroundColor: "rgba(0,0,0,0.65)",
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
-  tileName: { flex: 1, color: "#fff", fontSize: 12, fontWeight: "600" },
-  aiPill: {
-    backgroundColor: COLORS.violet,
-    borderRadius: 5,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-  },
-  aiPillText: { color: "#fff", fontSize: 9, fontWeight: "700" },
-  controlsBar: {
-    flexDirection: "row",
-    justifyContent: "space-evenly",
-    alignItems: "center",
-    paddingVertical: 14,
-    paddingHorizontal: 12,
-    backgroundColor: COLORS.surface,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-  },
-  ctrlBtn: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: COLORS.surfaceAlt,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  ctrlBtnActive: { backgroundColor: COLORS.primary },
-  ctrlBtnMuted: { backgroundColor: "#475569" },
-  hangupBtn: { backgroundColor: COLORS.danger },
-  inviteModal: { flex: 1, backgroundColor: COLORS.bg },
-  inviteSearchWrap: { padding: 14, paddingBottom: 6 },
-  inviteSearchInput: {
-    backgroundColor: COLORS.surface,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    color: COLORS.text,
-    fontSize: 14,
-  },
-  inviteRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    backgroundColor: COLORS.surface,
-    borderRadius: 12,
-    padding: 10,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  inviteAvatar: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  inviteAvatarText: { color: "#fff", fontSize: 14, fontWeight: "700" },
-  inviteName: { color: COLORS.text, fontSize: 14, fontWeight: "600" },
-  inviteEmail: { color: COLORS.textMuted, fontSize: 11, marginTop: 1 },
-  inviteStatusText: { color: COLORS.textMuted, fontSize: 11, fontWeight: "600", marginTop: 2 },
-  inviteActionBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
-  },
-  inviteActionText: { color: "#fff", fontSize: 12, fontWeight: "700" },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    fullscreenWrap: {
+      position: "absolute",
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      zIndex: 40,
+      backgroundColor: colors.cinemaBg,
+    },
+    minimizedAnchor: {
+      position: "absolute",
+      left: 10,
+      right: 10,
+      bottom: 66,
+      zIndex: 45,
+    },
+    minimizedBar: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      backgroundColor: colors.surface,
+      borderRadius: 16,
+      borderWidth: 1,
+      borderColor: colors.infoBorder,
+      padding: 8,
+      shadowColor: "#000",
+      shadowOpacity: 0.28,
+      shadowRadius: 10,
+      shadowOffset: { width: 0, height: 4 },
+      elevation: 10,
+    },
+    minimizedMain: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      minWidth: 0,
+    },
+    minimizedThumb: {
+      width: 44,
+      height: 44,
+      borderRadius: 10,
+      overflow: "hidden",
+      backgroundColor: colors.cinemaSurface,
+    },
+    minimizedThumbVideo: {
+      width: "100%",
+      height: "100%",
+    },
+    minimizedThumbAvatar: {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    minimizedTitle: {
+      color: colors.text,
+      fontSize: 13,
+      fontWeight: "700",
+    },
+    minimizedMetaRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+      marginTop: 2,
+    },
+    minimizedDot: {
+      width: 7,
+      height: 7,
+      borderRadius: 4,
+    },
+    minimizedMeta: {
+      color: colors.textMuted,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    miniBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      backgroundColor: colors.surfaceAlt,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    roomContainer: { flex: 1, backgroundColor: colors.cinemaBg },
+    loadingBox: {
+      flex: 1,
+      backgroundColor: colors.cinemaBg,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    loadingText: { color: "#94a3b8", fontSize: 14 },
+    roomHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      backgroundColor: colors.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+      gap: 8,
+    },
+    headerIconBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      backgroundColor: colors.surfaceAlt,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    roomTitle: { color: colors.text, fontSize: 15, fontWeight: "700" },
+    roomSubtitleRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      marginTop: 2,
+    },
+    roomSubtitle: { color: colors.textMuted, fontSize: 11 },
+    headerChatBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 999,
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+    },
+    headerChatText: { color: colors.text, fontSize: 12, fontWeight: "600" },
+    ringingCountBadge: {
+      backgroundColor: colors.success,
+      borderRadius: 999,
+      minWidth: 16,
+      height: 16,
+      paddingHorizontal: 4,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    ringingCountText: { color: "#fff", fontSize: 10, fontWeight: "800" },
+    ringingStrip: {
+      maxHeight: 42,
+      backgroundColor: "rgba(16, 185, 129, 0.14)",
+      borderBottomWidth: 1,
+      borderBottomColor: "rgba(16, 185, 129, 0.25)",
+    },
+    ringingStripContent: {
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+      gap: 8,
+      alignItems: "center",
+    },
+    ringingChip: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "rgba(15, 23, 42, 0.88)",
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: "rgba(110, 231, 183, 0.35)",
+      paddingHorizontal: 10,
+      paddingVertical: 4,
+    },
+    ringingChipText: { color: "#d1fae5", fontSize: 12, fontWeight: "600", maxWidth: 160 },
+    ringingChipCancel: {
+      width: 18,
+      height: 18,
+      borderRadius: 9,
+      backgroundColor: "rgba(244, 63, 94, 0.35)",
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    gridContent: { padding: 10, gap: 10 },
+    tile: {
+      flex: 1,
+      margin: 4,
+      borderRadius: 16,
+      overflow: "hidden",
+      backgroundColor: colors.cinemaSurface,
+      borderWidth: 2,
+      borderColor: colors.cinemaBorder,
+    },
+    tileSpeaking: { borderColor: colors.success },
+    videoView: { flex: 1, width: "100%", height: "100%", backgroundColor: "#050910" },
+    tilePlaceholder: { flex: 1, alignItems: "center", justifyContent: "center" },
+    tileAvatar: {
+      width: 64,
+      height: 64,
+      borderRadius: 32,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    tileAvatarText: { color: "#fff", fontSize: 22, fontWeight: "700" },
+    tileLabel: {
+      position: "absolute",
+      bottom: 8,
+      left: 8,
+      right: 8,
+      backgroundColor: "rgba(0,0,0,0.68)",
+      borderRadius: 10,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+    },
+    tileName: { flex: 1, color: "#fff", fontSize: 12, fontWeight: "600" },
+    aiPill: {
+      backgroundColor: colors.violet,
+      borderRadius: 5,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+    },
+    aiPillText: { color: "#fff", fontSize: 9, fontWeight: "700" },
+    controlsBar: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+      alignItems: "center",
+      paddingVertical: 10,
+      paddingHorizontal: 6,
+      backgroundColor: colors.surface,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+    },
+    ctrlCol: {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 4,
+      minHeight: 60,
+    },
+    ctrlBtn: {
+      width: 44,
+      height: 44,
+      borderRadius: 22,
+      backgroundColor: colors.surfaceAlt,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    ctrlBtnActive: { backgroundColor: colors.primary },
+    ctrlBtnMuted: {
+      backgroundColor: "rgba(244,63,94,0.22)",
+      borderWidth: 1,
+      borderColor: "rgba(244,63,94,0.55)",
+    },
+    hangupBtn: { backgroundColor: colors.danger },
+    ctrlLabel: {
+      color: colors.textMuted,
+      fontSize: 10,
+      fontWeight: "600",
+      textAlign: "center",
+    },
+    ctrlLabelMuted: {
+      color: colors.dangerText,
+    },
+    inviteModal: { flex: 1, backgroundColor: colors.bg },
+    inviteSearchWrap: { padding: 14, paddingBottom: 6 },
+    inviteSearchInput: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      borderRadius: 12,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      color: colors.text,
+      fontSize: 14,
+    },
+    inviteRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      backgroundColor: colors.surface,
+      borderRadius: 12,
+      padding: 10,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    inviteAvatar: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    inviteAvatarText: { color: "#fff", fontSize: 14, fontWeight: "700" },
+    inviteName: { color: colors.text, fontSize: 14, fontWeight: "600" },
+    inviteEmail: { color: colors.textMuted, fontSize: 11, marginTop: 1 },
+    inviteStatusText: { color: colors.textMuted, fontSize: 11, fontWeight: "600", marginTop: 2 },
+    inviteActionBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 10,
+    },
+    inviteActionText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+  });

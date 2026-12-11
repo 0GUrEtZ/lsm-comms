@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -10,7 +10,7 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { COLORS, formatShortDateTime } from "../theme";
+import { formatShortDateTime, useAppTheme, type ThemePalette } from "../theme";
 import type { CalendarEventDTO, MeetingSummary } from "../types";
 
 interface MeetingsScreenProps {
@@ -66,6 +66,8 @@ export function MeetingsScreen({
   onJoinMeeting,
   onOpenMeetingChat,
 }: MeetingsScreenProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [customTitle, setCustomTitle] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [startingInstant, setStartingInstant] = useState(false);
@@ -110,13 +112,17 @@ export function MeetingsScreen({
           testID="meetings-title-input"
           style={styles.input}
           placeholder="Название новой встречи (необязательно)"
-          placeholderTextColor={COLORS.textDim}
+          placeholderTextColor={colors.textDim}
           value={customTitle}
           onChangeText={setCustomTitle}
         />
         <Pressable
           testID="meetings-instant-btn"
-          style={[styles.instantBtn, startingInstant && { opacity: 0.6 }]}
+          style={({ pressed }) => [
+            styles.instantBtn,
+            startingInstant && { opacity: 0.6 },
+            pressed && { opacity: 0.72 },
+          ]}
           disabled={startingInstant}
           onPress={() => void handleInstant()}
         >
@@ -156,7 +162,7 @@ export function MeetingsScreen({
 
                 return (
                   <View key={eventKey} style={styles.calRow}>
-                    <Ionicons name="calendar-outline" size={16} color={COLORS.primary} />
+                    <Ionicons name="calendar-outline" size={16} color={colors.primary} />
                     <View style={{ flex: 1 }}>
                       <Text style={styles.calTitle} numberOfLines={1}>
                         {eventTitle}
@@ -167,7 +173,8 @@ export function MeetingsScreen({
                     </View>
                     {meetingId && status !== "ended" && status !== "cancelled" && (
                       <Pressable
-                        style={styles.calJoinBtn}
+                        hitSlop={8}
+                        style={({ pressed }) => [styles.calJoinBtn, pressed && { opacity: 0.72 }]}
                         onPress={() => void handleJoin(meetingId)}
                       >
                         <Text style={styles.calJoinText}>Войти</Text>
@@ -180,9 +187,14 @@ export function MeetingsScreen({
           ) : null
         }
         ListEmptyComponent={
-          <View style={styles.emptyBox}>
-            <Ionicons name="videocam-outline" size={38} color={COLORS.textDim} />
-            <Text style={styles.emptyText}>Встреч пока нет. Нажмите «Встреча сейчас».</Text>
+          <View style={styles.emptyCard}>
+            <View style={styles.emptyIconCircle}>
+              <Ionicons name="videocam-outline" size={28} color={colors.primary} />
+            </View>
+            <Text style={styles.emptyTitle}>Встреч пока нет</Text>
+            <Text style={styles.emptyText}>
+              Нажмите «Встреча сейчас» выше, чтобы создать видеокомнату и поделиться ссылкой.
+            </Text>
           </View>
         }
         renderItem={({ item }) => {
@@ -211,7 +223,11 @@ export function MeetingsScreen({
                 {!isEnded && (
                   <Pressable
                     testID={`meeting-join-${item.id}`}
-                    style={[styles.joinBtn, isBusy && { opacity: 0.6 }]}
+                    style={({ pressed }) => [
+                      styles.joinBtn,
+                      isBusy && { opacity: 0.6 },
+                      pressed && { opacity: 0.72 },
+                    ]}
                     disabled={isBusy}
                     onPress={() => void handleJoin(item.id)}
                   >
@@ -222,17 +238,17 @@ export function MeetingsScreen({
                   </Pressable>
                 )}
                 <Pressable
-                  style={styles.secondaryBtn}
+                  style={({ pressed }) => [styles.secondaryBtn, pressed && { opacity: 0.72 }]}
                   onPress={() => onOpenMeetingChat(item)}
                 >
-                  <Ionicons name="chatbubble-outline" size={15} color={COLORS.text} />
+                  <Ionicons name="chatbubble-outline" size={15} color={colors.text} />
                   <Text style={styles.secondaryBtnText}>Чат</Text>
                 </Pressable>
                 <Pressable
-                  style={styles.secondaryBtn}
+                  style={({ pressed }) => [styles.secondaryBtn, pressed && { opacity: 0.72 }]}
                   onPress={() => void handleShare(item)}
                 >
-                  <Ionicons name="share-outline" size={15} color={COLORS.text} />
+                  <Ionicons name="share-outline" size={15} color={colors.text} />
                   <Text style={styles.secondaryBtnText}>Ссылка</Text>
                 </Pressable>
               </View>
@@ -244,96 +260,121 @@ export function MeetingsScreen({
   );
 }
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: COLORS.bg },
-  topCard: {
-    padding: 12,
-    backgroundColor: COLORS.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-    gap: 8,
-  },
-  input: {
-    backgroundColor: COLORS.surfaceAlt,
-    color: COLORS.text,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 13,
-  },
-  instantBtn: {
-    backgroundColor: COLORS.primary,
-    borderRadius: 10,
-    paddingVertical: 11,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-  },
-  instantBtnText: { color: "#fff", fontWeight: "700", fontSize: 14 },
-  listContent: { padding: 12, gap: 10 },
-  calSection: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 14,
-    padding: 12,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-    gap: 8,
-  },
-  sectionTitle: { color: COLORS.textMuted, fontSize: 12, fontWeight: "600" },
-  calRow: { flexDirection: "row", alignItems: "center", gap: 10 },
-  calTitle: { color: COLORS.text, fontSize: 13, fontWeight: "600" },
-  calTime: { color: COLORS.textMuted, fontSize: 11 },
-  calJoinBtn: {
-    backgroundColor: COLORS.primary,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-  },
-  calJoinText: { color: "#fff", fontSize: 11, fontWeight: "600" },
-  card: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 14,
-    padding: 13,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-    gap: 10,
-  },
-  cardTop: { flexDirection: "row", alignItems: "center", gap: 8 },
-  cardTitle: { color: COLORS.text, fontSize: 15, fontWeight: "700" },
-  cardSub: { color: COLORS.textMuted, fontSize: 11, marginTop: 2 },
-  statusPill: {
-    backgroundColor: "rgba(16,185,129,0.16)",
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-  },
-  statusPillEnded: { backgroundColor: "rgba(148,163,184,0.16)" },
-  statusText: { color: "#6ee7b7", fontSize: 10, fontWeight: "600" },
-  statusTextEnded: { color: COLORS.textMuted },
-  cardActions: { flexDirection: "row", gap: 8 },
-  joinBtn: {
-    flex: 1,
-    backgroundColor: COLORS.primary,
-    borderRadius: 9,
-    paddingVertical: 8,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  joinBtnText: { color: "#fff", fontSize: 13, fontWeight: "600" },
-  secondaryBtn: {
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 9,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  secondaryBtnText: { color: COLORS.text, fontSize: 12, fontWeight: "500" },
-  emptyBox: { alignItems: "center", paddingTop: 60, gap: 10 },
-  emptyText: { color: COLORS.textMuted, fontSize: 13 },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    container: { flex: 1, backgroundColor: colors.bg },
+    topCard: {
+      padding: 12,
+      backgroundColor: colors.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+      gap: 8,
+    },
+    input: {
+      backgroundColor: colors.surfaceAlt,
+      color: colors.text,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 9,
+      fontSize: 13,
+    },
+    instantBtn: {
+      backgroundColor: colors.primary,
+      borderRadius: 10,
+      paddingVertical: 11,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+    },
+    instantBtnText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+    listContent: { padding: 12, gap: 10 },
+    calSection: {
+      backgroundColor: colors.surface,
+      borderRadius: 14,
+      padding: 12,
+      marginBottom: 8,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 8,
+    },
+    sectionTitle: { color: colors.textMuted, fontSize: 12, fontWeight: "600" },
+    calRow: { flexDirection: "row", alignItems: "center", gap: 10 },
+    calTitle: { color: colors.text, fontSize: 13, fontWeight: "600" },
+    calTime: { color: colors.textMuted, fontSize: 11 },
+    calJoinBtn: {
+      backgroundColor: colors.primary,
+      borderRadius: 8,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+    },
+    calJoinText: { color: "#fff", fontSize: 11, fontWeight: "600" },
+    card: {
+      backgroundColor: colors.surface,
+      borderRadius: 14,
+      padding: 13,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 10,
+    },
+    cardTop: { flexDirection: "row", alignItems: "center", gap: 8 },
+    cardTitle: { color: colors.text, fontSize: 15, fontWeight: "700" },
+    cardSub: { color: colors.textMuted, fontSize: 11, marginTop: 2 },
+    statusPill: {
+      backgroundColor: colors.successSurface,
+      borderRadius: 999,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+    },
+    statusPillEnded: { backgroundColor: colors.chipBg },
+    statusText: { color: colors.successText, fontSize: 10, fontWeight: "600" },
+    statusTextEnded: { color: colors.textMuted },
+    cardActions: { flexDirection: "row", gap: 8 },
+    joinBtn: {
+      flex: 1,
+      backgroundColor: colors.primary,
+      borderRadius: 9,
+      paddingVertical: 8,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 6,
+    },
+    joinBtnText: { color: "#fff", fontSize: 13, fontWeight: "600" },
+    secondaryBtn: {
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 9,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+    },
+    secondaryBtnText: { color: colors.text, fontSize: 12, fontWeight: "500" },
+    emptyCard: {
+      marginTop: 40,
+      backgroundColor: colors.surface,
+      borderRadius: 18,
+      padding: 24,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      alignItems: "center",
+      gap: 10,
+    },
+    emptyIconCircle: {
+      width: 56,
+      height: 56,
+      borderRadius: 28,
+      backgroundColor: colors.primarySurface,
+      alignItems: "center",
+      justifyContent: "center",
+      marginBottom: 2,
+    },
+    emptyTitle: { color: colors.text, fontSize: 16, fontWeight: "700", textAlign: "center" },
+    emptyText: {
+      color: colors.textMuted,
+      fontSize: 13,
+      textAlign: "center",
+      lineHeight: 18,
+    },
+  });

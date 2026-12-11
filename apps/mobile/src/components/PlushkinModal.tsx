@@ -14,6 +14,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   RecordingPresets,
   requestRecordingPermissionsAsync,
@@ -21,7 +22,7 @@ import {
 } from "expo-audio";
 import { File } from "expo-file-system";
 import { Ionicons } from "@expo/vector-icons";
-import { COLORS } from "../theme";
+import { useAppTheme, type ThemePalette } from "../theme";
 import {
   findMobileTtsVoicePreset,
   MOBILE_TTS_VOICES,
@@ -319,6 +320,10 @@ export function PlushkinModal({
   voiceChanging = false,
   onChangeVoice,
 }: PlushkinModalProps) {
+  const insets = useSafeAreaInsets();
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+
   const [activeTab, setActiveTab] = useState<PlushkinTabKey>("overview");
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [inputText, setInputText] = useState("");
@@ -584,16 +589,16 @@ export function PlushkinModal({
   const insightsBadgeCount = openActionCount > 0 ? openActionCount : decisions.length + openQuestions.length;
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onClose}>
       <KeyboardAvoidingView
         style={styles.container}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
       >
         {/* Header */}
-        <View style={styles.header}>
+        <View style={[styles.header, { paddingTop: Math.max(insets.top, 12) + 8 }]}>
           <View style={styles.headerLeft}>
             <View style={styles.headerIconCircle}>
-              <Ionicons name="sparkles" size={18} color="#c4b5fd" />
+              <Ionicons name="sparkles" size={18} color={colors.violetText} />
             </View>
             <View style={{ flex: 1, minWidth: 0 }}>
               <View style={styles.headerTitleRow}>
@@ -618,8 +623,13 @@ export function PlushkinModal({
               </Text>
             </View>
           </View>
-          <Pressable style={styles.closeBtn} onPress={onClose} accessibilityLabel="Закрыть панель Плюшкина">
-            <Ionicons name="close" size={20} color="#fff" />
+          <Pressable
+            style={({ pressed }) => [styles.closeBtn, pressed && { opacity: 0.72 }]}
+            hitSlop={8}
+            onPress={onClose}
+            accessibilityLabel="Закрыть панель Плюшкина"
+          >
+            <Ionicons name="close" size={20} color={colors.text} />
           </Pressable>
         </View>
 
@@ -627,7 +637,11 @@ export function PlushkinModal({
         <View style={styles.tabBar}>
           <Pressable
             testID="plushkin-tab-overview"
-            style={[styles.tabBtn, activeTab === "overview" && styles.tabBtnActive]}
+            style={({ pressed }) => [
+              styles.tabBtn,
+              activeTab === "overview" && styles.tabBtnActive,
+              pressed && { opacity: 0.72 },
+            ]}
             onPress={() => handleSelectTab("overview")}
           >
             <Text style={[styles.tabText, activeTab === "overview" && styles.tabTextActive]}>
@@ -638,7 +652,11 @@ export function PlushkinModal({
 
           <Pressable
             testID="plushkin-tab-insights"
-            style={[styles.tabBtn, activeTab === "insights" && styles.tabBtnActive]}
+            style={({ pressed }) => [
+              styles.tabBtn,
+              activeTab === "insights" && styles.tabBtnActive,
+              pressed && { opacity: 0.72 },
+            ]}
             onPress={() => handleSelectTab("insights")}
           >
             <Text
@@ -648,23 +666,51 @@ export function PlushkinModal({
               Задачи и решения
             </Text>
             {insightsBadgeCount > 0 && (
-              <View style={styles.tabCountBadge}>
-                <Text style={styles.tabCountText}>{insightsBadgeCount}</Text>
+              <View
+                style={[
+                  styles.tabCountBadge,
+                  activeTab === "insights" && styles.tabCountBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.tabCountText,
+                    activeTab === "insights" && styles.tabCountTextActive,
+                  ]}
+                >
+                  {insightsBadgeCount}
+                </Text>
               </View>
             )}
           </Pressable>
 
           <Pressable
             testID="plushkin-tab-transcript"
-            style={[styles.tabBtn, activeTab === "transcript" && styles.tabBtnActive]}
+            style={({ pressed }) => [
+              styles.tabBtn,
+              activeTab === "transcript" && styles.tabBtnActive,
+              pressed && { opacity: 0.72 },
+            ]}
             onPress={() => handleSelectTab("transcript")}
           >
             <Text style={[styles.tabText, activeTab === "transcript" && styles.tabTextActive]}>
               Транскрипт
             </Text>
             {segments.length > 0 && (
-              <View style={styles.tabCountBadge}>
-                <Text style={styles.tabCountText}>{segments.length}</Text>
+              <View
+                style={[
+                  styles.tabCountBadge,
+                  activeTab === "transcript" && styles.tabCountBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.tabCountText,
+                    activeTab === "transcript" && styles.tabCountTextActive,
+                  ]}
+                >
+                  {segments.length}
+                </Text>
               </View>
             )}
           </Pressable>
@@ -693,10 +739,17 @@ export function PlushkinModal({
                           return (
                             <Pressable
                               key={a.id}
-                              style={[styles.chipBtn, selected && styles.chipBtnActive]}
+                              style={({ pressed }) => [
+                                styles.chipBtn,
+                                selected && styles.chipBtnActive,
+                                pressed && { opacity: 0.72 },
+                              ]}
+                              hitSlop={8}
                               onPress={() => setSelectedAgentId(a.id)}
                             >
-                              <Text style={styles.chipText}>{a.displayName}</Text>
+                              <Text style={[styles.chipText, selected && styles.chipTextActive]}>
+                                {a.displayName}
+                              </Text>
                             </Pressable>
                           );
                         })}
@@ -704,7 +757,11 @@ export function PlushkinModal({
                     )}
                     <View style={styles.modeRow}>
                       <Pressable
-                        style={[styles.modeBtn, styles.modeBtnPrimary]}
+                        style={({ pressed }) => [
+                          styles.modeBtn,
+                          styles.modeBtnPrimary,
+                          pressed && { opacity: 0.72 },
+                        ]}
                         disabled={busy || !effectiveAgentId}
                         onPress={() => onInvite("active_voice", effectiveAgentId)}
                       >
@@ -712,7 +769,7 @@ export function PlushkinModal({
                         <Text style={styles.modeBtnDesc}>Серверный STT, Heartbeat, Jira</Text>
                       </Pressable>
                       <Pressable
-                        style={styles.modeBtn}
+                        style={({ pressed }) => [styles.modeBtn, pressed && { opacity: 0.72 }]}
                         disabled={busy || !effectiveAgentId}
                         onPress={() => onInvite("passive_notetaker", effectiveAgentId)}
                       >
@@ -728,45 +785,77 @@ export function PlushkinModal({
                     {isHost && (
                       <>
                         <Pressable
-                          style={[
+                          style={({ pressed }) => [
                             styles.chipBtn,
                             activeAgent.mode === "active_voice" && styles.chipBtnActive,
+                            pressed && { opacity: 0.72 },
                           ]}
+                          hitSlop={8}
                           disabled={busy}
                           onPress={() => onSwitchMode("active_voice")}
                         >
-                          <Text style={styles.chipText}>Активный</Text>
+                          <Text
+                            style={[
+                              styles.chipText,
+                              activeAgent.mode === "active_voice" && styles.chipTextActive,
+                            ]}
+                          >
+                            Активный
+                          </Text>
                         </Pressable>
                         <Pressable
-                          style={[
+                          style={({ pressed }) => [
                             styles.chipBtn,
                             activeAgent.mode === "passive_notetaker" && styles.chipBtnActive,
+                            pressed && { opacity: 0.72 },
                           ]}
+                          hitSlop={8}
                           disabled={busy}
                           onPress={() => onSwitchMode("passive_notetaker")}
                         >
-                          <Text style={styles.chipText}>Постобработка</Text>
+                          <Text
+                            style={[
+                              styles.chipText,
+                              activeAgent.mode === "passive_notetaker" && styles.chipTextActive,
+                            ]}
+                          >
+                            Постобработка
+                          </Text>
                         </Pressable>
                       </>
                     )}
                     {activeAgent.status === "speaking" && (
-                      <Pressable style={styles.warnChip} onPress={onStopSpeech}>
-                        <Text style={styles.chipText}>Прервать</Text>
+                      <Pressable
+                        style={({ pressed }) => [styles.warnChip, pressed && { opacity: 0.72 }]}
+                        hitSlop={8}
+                        onPress={onStopSpeech}
+                      >
+                        <Text style={styles.chipTextActive}>Прервать</Text>
                       </Pressable>
                     )}
                     {onToggleVoiceMuted && (
                       <Pressable
-                        style={[styles.chipBtn, voiceMuted && styles.warnChip]}
+                        style={({ pressed }) => [
+                          styles.chipBtn,
+                          voiceMuted && styles.warnChip,
+                          pressed && { opacity: 0.72 },
+                        ]}
+                        hitSlop={8}
                         onPress={onToggleVoiceMuted}
                       >
-                        <Text style={styles.chipText}>
+                        <Text style={[styles.chipText, voiceMuted && styles.chipTextActive]}>
                           {voiceMuted ? "Без звука" : "Голос вкл"}
                         </Text>
                       </Pressable>
                     )}
                     {isHost && (
-                      <Pressable style={styles.dangerChip} disabled={busy} onPress={onDisconnect}>
-                        <Text style={styles.chipText}>Отключить</Text>
+                      <Pressable
+                        style={({ pressed }) => [styles.dangerChip, pressed && { opacity: 0.72 }]}
+                        hitSlop={8}
+                        disabled={busy}
+                        onPress={onDisconnect}
+                      >
+                        <Text style={styles.chipTextActive}>Отключить</Text>
                       </Pressable>
                     )}
                   </View>
@@ -779,10 +868,10 @@ export function PlushkinModal({
                     size={15}
                     color={
                       recordingVoice
-                        ? "#fb7185"
+                        ? colors.danger
                         : serverSttAvailable
-                          ? "#34d399"
-                          : "#94a3b8"
+                          ? colors.success
+                          : colors.textMuted
                     }
                   />
                   <Text style={styles.sttBannerText} numberOfLines={2}>
@@ -794,7 +883,7 @@ export function PlushkinModal({
                 <View style={styles.voiceBox}>
                   <View style={styles.voiceHeaderRow}>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                      <Ionicons name="volume-medium-outline" size={15} color="#c4b5fd" />
+                      <Ionicons name="volume-medium-outline" size={15} color={colors.violetText} />
                       <Text style={styles.sttBannerText} numberOfLines={1}>
                         Голос:{" "}
                         {findMobileTtsVoicePreset(ttsVoice)?.shortLabel ||
@@ -805,7 +894,8 @@ export function PlushkinModal({
                     </View>
                     {canChangeVoice && onChangeVoice && (
                       <Pressable
-                        style={styles.chipBtn}
+                        style={({ pressed }) => [styles.chipBtn, pressed && { opacity: 0.72 }]}
+                        hitSlop={8}
                         disabled={voiceChanging}
                         onPress={() => setVoicePickerOpen((prev) => !prev)}
                       >
@@ -826,7 +916,12 @@ export function PlushkinModal({
                         return (
                           <Pressable
                             key={v.id}
-                            style={[styles.chipBtn, selected && styles.chipBtnActive]}
+                            style={({ pressed }) => [
+                              styles.chipBtn,
+                              selected && styles.chipBtnActive,
+                              pressed && { opacity: 0.72 },
+                            ]}
+                            hitSlop={8}
                             disabled={voiceChanging}
                             onPress={() => {
                               void onChangeVoice(v.engine, v.id).then(() =>
@@ -834,7 +929,9 @@ export function PlushkinModal({
                               );
                             }}
                           >
-                            <Text style={styles.chipText}>{v.shortLabel}</Text>
+                            <Text style={[styles.chipText, selected && styles.chipTextActive]}>
+                              {v.shortLabel}
+                            </Text>
                           </Pressable>
                         );
                       })}
@@ -853,12 +950,12 @@ export function PlushkinModal({
                   ]}
                 >
                   {toolProgress.status === "running" ? (
-                    <ActivityIndicator size="small" color="#c4b5fd" />
+                    <ActivityIndicator size="small" color={colors.violetText} />
                   ) : (
                     <Ionicons
                       name={toolProgress.status === "done" ? "checkmark-circle" : "alert-circle"}
                       size={18}
-                      color={toolProgress.status === "done" ? "#34d399" : "#fda4af"}
+                      color={toolProgress.status === "done" ? colors.success : colors.danger}
                     />
                   )}
                   <View style={{ flex: 1, minWidth: 0 }}>
@@ -885,9 +982,10 @@ export function PlushkinModal({
                   <View style={styles.catchUpButtonsRow}>
                     <Pressable
                       testID="plushkin-catchup-btn"
-                      style={[
+                      style={({ pressed }) => [
                         styles.catchUpBtn,
                         (!canManageInsights || catchUpLoading) && { opacity: 0.45 },
+                        pressed && { opacity: 0.72 },
                       ]}
                       disabled={!canManageInsights || catchUpLoading}
                       onPress={() => onRequestCatchUp()}
@@ -900,9 +998,10 @@ export function PlushkinModal({
                       <Text style={styles.catchUpBtnText}>Что я пропустил?</Text>
                     </Pressable>
                     <Pressable
-                      style={[
+                      style={({ pressed }) => [
                         styles.catchUpQuickBtn,
                         (!canManageInsights || catchUpLoading) && { opacity: 0.45 },
+                        pressed && { opacity: 0.72 },
                       ]}
                       disabled={!canManageInsights || catchUpLoading}
                       onPress={() => onRequestCatchUp(10)}
@@ -916,7 +1015,7 @@ export function PlushkinModal({
 
                   {catchUpError && (
                     <View style={styles.errorBanner}>
-                      <Ionicons name="alert-circle-outline" size={15} color="#fda4af" />
+                      <Ionicons name="alert-circle-outline" size={15} color={colors.dangerText} />
                       <Text style={styles.errorBannerText}>{catchUpError}</Text>
                     </View>
                   )}
@@ -925,12 +1024,16 @@ export function PlushkinModal({
                     <View style={styles.catchUpCard}>
                       <View style={styles.catchUpCardHeader}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                          <Ionicons name="eye-off-outline" size={14} color="#7dd3fc" />
+                          <Ionicons name="eye-off-outline" size={14} color={colors.infoText} />
                           <Text style={styles.catchUpCardTitle}>
                             Личная сводка · {formatUtteranceTime(catchUp.generatedAt)}
                           </Text>
                         </View>
-                        <Pressable onPress={() => setCatchUpCollapsed((p) => !p)}>
+                        <Pressable
+                          hitSlop={8}
+                          style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                          onPress={() => setCatchUpCollapsed((p) => !p)}
+                        >
                           <Text style={styles.expandToggleText}>
                             {catchUpCollapsed ? "Развернуть" : "Свернуть"}
                           </Text>
@@ -986,7 +1089,11 @@ export function PlushkinModal({
                       {Math.round(latestHeartbeat.confidence * 100)}%
                     </Text>
                     {latestHeartbeat.summary.length > 180 && (
-                      <Pressable onPress={() => setHeartbeatExpanded((prev) => !prev)}>
+                      <Pressable
+                        hitSlop={8}
+                        style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                        onPress={() => setHeartbeatExpanded((prev) => !prev)}
+                      >
                         <Text style={styles.expandToggleText}>
                           {heartbeatExpanded ? "Свернуть" : "Развернуть"}
                         </Text>
@@ -1019,7 +1126,7 @@ export function PlushkinModal({
                         <Text
                           style={[
                             styles.toolProvider,
-                            { color: PROVIDER_COLOR[log.provider] ?? "#38bdf8" },
+                            { color: PROVIDER_COLOR[log.provider] ?? colors.primary },
                           ]}
                         >
                           {PROVIDER_LABEL[log.provider] ?? log.provider.toUpperCase()} •{" "}
@@ -1028,7 +1135,7 @@ export function PlushkinModal({
                         <Text
                           style={[
                             styles.toolStatusText,
-                            { color: log.status === "ok" ? "#34d399" : "#fda4af" },
+                            { color: log.status === "ok" ? colors.successText : colors.dangerText },
                           ]}
                         >
                           {log.status === "ok" ? "OK" : "ERR"}
@@ -1036,7 +1143,11 @@ export function PlushkinModal({
                       </View>
                       <Text style={styles.cardText}>{log.summary}</Text>
                       {isSafeHttpUrl(log.url) && (
-                        <Pressable onPress={() => void Linking.openURL(log.url!)}>
+                        <Pressable
+                          hitSlop={8}
+                          style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                          onPress={() => void Linking.openURL(log.url!)}
+                        >
                           <Text style={styles.linkText}>Открыть ссылку</Text>
                         </Pressable>
                       )}
@@ -1056,14 +1167,16 @@ export function PlushkinModal({
             </ScrollView>
 
             {/* Push-to-record + manual command input */}
-            <View style={styles.inputRow}>
+            <View style={[styles.inputRow, { paddingBottom: Math.max(insets.bottom, 12) + 6 }]}>
               {onSendAudioChunk && (
                 <Pressable
-                  style={[
+                  style={({ pressed }) => [
                     styles.voiceBtn,
                     recordingVoice && styles.voiceBtnRecording,
                     (!serverSttAvailable || transcribingVoice) && { opacity: 0.45 },
+                    pressed && { opacity: 0.72 },
                   ]}
+                  hitSlop={8}
                   disabled={!serverSttAvailable || transcribingVoice}
                   onPress={() => void handleToggleVoiceCapture()}
                   accessibilityLabel={
@@ -1084,7 +1197,7 @@ export function PlushkinModal({
                 value={inputText}
                 onChangeText={setInputText}
                 placeholder="Плюшкин, запусти запись / поставь задачу..."
-                placeholderTextColor={COLORS.textMuted}
+                placeholderTextColor={colors.textDim}
                 multiline
                 maxLength={500}
                 style={styles.textInput}
@@ -1092,7 +1205,12 @@ export function PlushkinModal({
               />
               <Pressable
                 testID="plushkin-command-send"
-                style={[styles.sendBtn, (!inputText.trim() || sending) && { opacity: 0.45 }]}
+                style={({ pressed }) => [
+                  styles.sendBtn,
+                  (!inputText.trim() || sending) && { opacity: 0.45 },
+                  pressed && { opacity: 0.72 },
+                ]}
+                hitSlop={8}
                 disabled={!inputText.trim() || sending}
                 onPress={() => void handleSend()}
               >
@@ -1106,21 +1224,22 @@ export function PlushkinModal({
         {activeTab === "insights" && (
           <ScrollView
             style={styles.body}
-            contentContainerStyle={{ paddingBottom: 28, gap: 12 }}
+            contentContainerStyle={{ paddingBottom: Math.max(insets.bottom + 20, 28), gap: 12 }}
           >
             {/* Actions Toolbar: Refresh, Copy, Share */}
             <View style={styles.insightsToolbar}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
                 {onRefreshInsights && (
                   <Pressable
-                    style={styles.toolbarBtn}
+                    style={({ pressed }) => [styles.toolbarBtn, pressed && { opacity: 0.72 }]}
+                    hitSlop={8}
                     disabled={insightsLoading}
                     onPress={onRefreshInsights}
                   >
                     {insightsLoading ? (
-                      <ActivityIndicator size="small" color="#c4b5fd" />
+                      <ActivityIndicator size="small" color={colors.violetText} />
                     ) : (
-                      <Ionicons name="refresh" size={14} color="#c4b5fd" />
+                      <Ionicons name="refresh" size={14} color={colors.violetText} />
                     )}
                     <Text style={styles.toolbarBtnText}>Обновить</Text>
                   </Pressable>
@@ -1134,17 +1253,22 @@ export function PlushkinModal({
 
               <Pressable
                 testID="plushkin-copy-summary-btn"
-                style={[styles.toolbarBtn, !hasInsightsContent && { opacity: 0.45 }]}
+                style={({ pressed }) => [
+                  styles.toolbarBtn,
+                  !hasInsightsContent && { opacity: 0.45 },
+                  pressed && { opacity: 0.72 },
+                ]}
+                hitSlop={8}
                 disabled={!hasInsightsContent}
                 onPress={() => void handleCopySummary()}
               >
                 <Ionicons
                   name={copiedSummary ? "checkmark" : "copy-outline"}
                   size={14}
-                  color={copiedSummary ? "#34d399" : "#cbd5e1"}
+                  color={copiedSummary ? colors.successText : colors.textMuted}
                 />
                 <Text
-                  style={[styles.toolbarBtnText, copiedSummary && { color: "#34d399" }]}
+                  style={[styles.toolbarBtnText, copiedSummary && { color: colors.successText }]}
                 >
                   {copiedSummary ? "Скопировано" : "Копировать"}
                 </Text>
@@ -1152,30 +1276,35 @@ export function PlushkinModal({
 
               <Pressable
                 testID="plushkin-share-summary-btn"
-                style={[styles.toolbarBtn, !hasInsightsContent && { opacity: 0.45 }]}
+                style={({ pressed }) => [
+                  styles.toolbarBtn,
+                  !hasInsightsContent && { opacity: 0.45 },
+                  pressed && { opacity: 0.72 },
+                ]}
+                hitSlop={8}
                 disabled={!hasInsightsContent}
                 onPress={() => void handleShareSummary()}
               >
-                <Ionicons name="share-outline" size={14} color="#cbd5e1" />
+                <Ionicons name="share-outline" size={14} color={colors.textMuted} />
                 <Text style={styles.toolbarBtnText}>Поделиться</Text>
               </Pressable>
             </View>
 
             {insightsActionError && (
               <View style={styles.errorBanner}>
-                <Ionicons name="alert-circle-outline" size={15} color="#fda4af" />
+                <Ionicons name="alert-circle-outline" size={15} color={colors.dangerText} />
                 <Text style={styles.errorBannerText}>{insightsActionError}</Text>
               </View>
             )}
 
             {insightsLoading && !hasInsightsContent ? (
               <View style={styles.loadingStateBox}>
-                <ActivityIndicator color="#c4b5fd" />
+                <ActivityIndicator color={colors.violetText} />
                 <Text style={styles.mutedText}>Загрузка итогов встречи...</Text>
               </View>
             ) : !hasInsightsContent ? (
               <View style={styles.emptyBox}>
-                <Ionicons name="document-text-outline" size={28} color="#64748b" />
+                <Ionicons name="document-text-outline" size={28} color={colors.textDim} />
                 <Text style={styles.emptyTitle}>Решения и задачи пока не сформированы</Text>
                 <Text style={styles.mutedText}>
                   Плюшкин автоматически выделяет ключевые решения, поручения и открытые вопросы по
@@ -1219,11 +1348,13 @@ export function PlushkinModal({
                         >
                           <View style={styles.actionItemMainRow}>
                             <Pressable
-                              style={[
+                              style={({ pressed }) => [
                                 styles.checkboxBtn,
                                 isDone && styles.checkboxBtnDone,
                                 (!canManageInsights || isToggling) && { opacity: 0.6 },
+                                pressed && { opacity: 0.72 },
                               ]}
+                              hitSlop={8}
                               disabled={!canManageInsights || isToggling || !onToggleActionItem}
                               onPress={() => onToggleActionItem?.(item)}
                               accessibilityLabel={
@@ -1231,12 +1362,12 @@ export function PlushkinModal({
                               }
                             >
                               {isToggling ? (
-                                <ActivityIndicator size="small" color="#c4b5fd" />
+                                <ActivityIndicator size="small" color={colors.violetText} />
                               ) : (
                                 <Ionicons
                                   name={isDone ? "checkmark" : "ellipse-outline"}
                                   size={14}
-                                  color={isDone ? "#fff" : "#64748b"}
+                                  color={isDone ? "#fff" : colors.textDim}
                                 />
                               )}
                             </Pressable>
@@ -1254,21 +1385,25 @@ export function PlushkinModal({
                               <View style={styles.actionItemMetaRow}>
                                 {item.assigneeName ? (
                                   <View style={styles.metaChip}>
-                                    <Ionicons name="person-outline" size={11} color="#cbd5e1" />
+                                    <Ionicons name="person-outline" size={11} color={colors.textMuted} />
                                     <Text style={styles.metaChipText}>{item.assigneeName}</Text>
                                   </View>
                                 ) : null}
 
                                 {item.dueDate ? (
                                   <View style={styles.metaChip}>
-                                    <Ionicons name="calendar-outline" size={11} color="#cbd5e1" />
+                                    <Ionicons name="calendar-outline" size={11} color={colors.textMuted} />
                                     <Text style={styles.metaChipText}>{item.dueDate}</Text>
                                   </View>
                                 ) : null}
 
                                 {item.jiraKey ? (
                                   <Pressable
-                                    style={styles.jiraLinkedBadge}
+                                    style={({ pressed }) => [
+                                      styles.jiraLinkedBadge,
+                                      pressed && { opacity: 0.72 },
+                                    ]}
+                                    hitSlop={8}
                                     disabled={!isSafeHttpUrl(item.jiraUrl)}
                                     onPress={() => {
                                       if (isSafeHttpUrl(item.jiraUrl)) {
@@ -1276,27 +1411,29 @@ export function PlushkinModal({
                                       }
                                     }}
                                   >
-                                    <Ionicons name="pricetag" size={11} color="#93c5fd" />
+                                    <Ionicons name="pricetag" size={11} color={colors.infoText} />
                                     <Text style={styles.jiraLinkedText}>{item.jiraKey}</Text>
                                     {isSafeHttpUrl(item.jiraUrl) && (
-                                      <Ionicons name="open-outline" size={11} color="#93c5fd" />
+                                      <Ionicons name="open-outline" size={11} color={colors.infoText} />
                                     )}
                                   </Pressable>
                                 ) : (
                                   canManageInsights &&
                                   onCreateJiraFromActionItem && (
                                     <Pressable
-                                      style={[
+                                      style={({ pressed }) => [
                                         styles.createJiraBtn,
                                         isCreatingJira && { opacity: 0.6 },
+                                        pressed && { opacity: 0.72 },
                                       ]}
+                                      hitSlop={8}
                                       disabled={isCreatingJira}
                                       onPress={() => onCreateJiraFromActionItem(item)}
                                     >
                                       {isCreatingJira ? (
-                                        <ActivityIndicator size="small" color="#93c5fd" />
+                                        <ActivityIndicator size="small" color={colors.infoText} />
                                       ) : (
-                                        <Ionicons name="add-circle-outline" size={13} color="#93c5fd" />
+                                        <Ionicons name="add-circle-outline" size={13} color={colors.infoText} />
                                       )}
                                       <Text style={styles.createJiraBtnText}>
                                         {isCreatingJira ? "Создаю..." : "В Jira"}
@@ -1321,7 +1458,7 @@ export function PlushkinModal({
                   ) : (
                     decisions.map((decision, idx) => (
                       <View key={`${idx}-${decision.slice(0, 20)}`} style={styles.decisionItem}>
-                        <Ionicons name="checkmark-circle" size={16} color="#34d399" />
+                        <Ionicons name="checkmark-circle" size={16} color={colors.successText} />
                         <Text style={[styles.cardText, { flex: 1 }]}>{decision}</Text>
                       </View>
                     ))
@@ -1336,7 +1473,7 @@ export function PlushkinModal({
                   ) : (
                     openQuestions.map((question, idx) => (
                       <View key={`${idx}-${question.slice(0, 20)}`} style={styles.questionItem}>
-                        <Ionicons name="help-circle" size={16} color="#fbbf24" />
+                        <Ionicons name="help-circle" size={16} color={colors.warningText} />
                         <Text style={[styles.cardText, { flex: 1 }]}>{question}</Text>
                       </View>
                     ))
@@ -1353,18 +1490,22 @@ export function PlushkinModal({
             {/* Keyword filter */}
             <View style={styles.searchBarWrap}>
               <View style={styles.searchInputBox}>
-                <Ionicons name="search" size={15} color={COLORS.textMuted} />
+                <Ionicons name="search" size={15} color={colors.textMuted} />
                 <TextInput
                   testID="plushkin-transcript-search-input"
                   value={transcriptQuery}
                   onChangeText={setTranscriptQuery}
                   placeholder="Фильтр по ключевому слову или спикеру..."
-                  placeholderTextColor={COLORS.textMuted}
+                  placeholderTextColor={colors.textDim}
                   style={styles.searchInput}
                 />
                 {transcriptQuery.length > 0 && (
-                  <Pressable hitSlop={6} onPress={() => setTranscriptQuery("")}>
-                    <Ionicons name="close-circle" size={16} color={COLORS.textMuted} />
+                  <Pressable
+                    hitSlop={8}
+                    style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                    onPress={() => setTranscriptQuery("")}
+                  >
+                    <Ionicons name="close-circle" size={16} color={colors.textMuted} />
                   </Pressable>
                 )}
               </View>
@@ -1372,7 +1513,7 @@ export function PlushkinModal({
 
             <ScrollView
               style={styles.body}
-              contentContainerStyle={{ paddingBottom: 28, gap: 12 }}
+              contentContainerStyle={{ paddingBottom: Math.max(insets.bottom + 20, 28), gap: 12 }}
               keyboardShouldPersistTaps="handled"
             >
               {/* Speaker Talk-Time Bars */}
@@ -1381,8 +1522,12 @@ export function PlushkinModal({
                   <View style={styles.sectionHeaderRow}>
                     <Text style={styles.sectionTitle}>Время речи спикеров</Text>
                     {onRefreshInsights && (
-                      <Pressable onPress={onRefreshInsights} hitSlop={6}>
-                        <Ionicons name="refresh" size={14} color="#c4b5fd" />
+                      <Pressable
+                        onPress={onRefreshInsights}
+                        hitSlop={8}
+                        style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                      >
+                        <Ionicons name="refresh" size={14} color={colors.violetText} />
                       </Pressable>
                     )}
                   </View>
@@ -1468,528 +1613,538 @@ export function PlushkinModal({
   );
 }
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#0f172a" },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 16,
-    paddingTop: 50,
-    paddingBottom: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.08)",
-  },
-  headerLeft: { flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 },
-  headerIconCircle: {
-    width: 34,
-    height: 34,
-    borderRadius: 12,
-    backgroundColor: "rgba(139, 92, 246, 0.22)",
-    borderWidth: 1,
-    borderColor: "rgba(167, 139, 250, 0.35)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  headerTitleRow: { flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 },
-  title: { color: "#fff", fontSize: 16, fontWeight: "700", flexShrink: 1 },
-  statusPill: {
-    backgroundColor: "rgba(139, 92, 246, 0.28)",
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-  },
-  statusPillText: { color: "#ddd6fe", fontSize: 10.5, fontWeight: "700" },
-  subtitle: { color: "#94a3b8", fontSize: 11.5, marginTop: 2 },
-  closeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: "rgba(255,255,255,0.1)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  tabBar: {
-    flexDirection: "row",
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    gap: 6,
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.08)",
-    backgroundColor: "rgba(255,255,255,0.02)",
-  },
-  tabBtn: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 5,
-    paddingVertical: 8,
-    paddingHorizontal: 8,
-    borderRadius: 10,
-    backgroundColor: "rgba(255,255,255,0.04)",
-  },
-  tabBtnActive: {
-    backgroundColor: "#7c3aed",
-  },
-  tabText: { color: "#94a3b8", fontSize: 12, fontWeight: "700" },
-  tabTextActive: { color: "#fff" },
-  tabCountBadge: {
-    backgroundColor: "rgba(15, 23, 42, 0.55)",
-    borderRadius: 999,
-    minWidth: 18,
-    height: 18,
-    paddingHorizontal: 5,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  tabCountText: { color: "#e2e8f0", fontSize: 10, fontWeight: "700" },
-  tabLiveDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    backgroundColor: "#34d399",
-  },
-  controlsCard: {
-    borderRadius: 14,
-    padding: 12,
-    gap: 10,
-    backgroundColor: "rgba(255,255,255,0.03)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.08)",
-  },
-  modeRow: { flexDirection: "row", gap: 10 },
-  modeBtn: {
-    flex: 1,
-    borderRadius: 12,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.14)",
-    backgroundColor: "rgba(255,255,255,0.05)",
-  },
-  modeBtnPrimary: {
-    borderColor: "rgba(167,139,250,0.45)",
-    backgroundColor: "rgba(139,92,246,0.22)",
-  },
-  modeBtnTitle: { color: "#fff", fontSize: 13, fontWeight: "700" },
-  modeBtnDesc: { color: "#cbd5e1", fontSize: 11, marginTop: 2 },
-  activeRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  chipBtn: {
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    backgroundColor: "rgba(255,255,255,0.08)",
-  },
-  chipBtnActive: { backgroundColor: "#7c3aed" },
-  warnChip: {
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    backgroundColor: "#d97706",
-  },
-  dangerChip: {
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    backgroundColor: "#be123c",
-  },
-  chipText: { color: "#fff", fontSize: 12, fontWeight: "600" },
-  sttBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    backgroundColor: "rgba(255,255,255,0.04)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.08)",
-  },
-  sttBannerText: { color: "#cbd5e1", fontSize: 11.5, flex: 1 },
-  voiceBox: {
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    backgroundColor: "rgba(255,255,255,0.04)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.08)",
-  },
-  voiceHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  body: { flex: 1, paddingHorizontal: 14, paddingTop: 12 },
-  toolProgressCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    borderRadius: 12,
-    padding: 11,
-    borderWidth: 1,
-    borderColor: "rgba(167,139,250,0.45)",
-    backgroundColor: "rgba(139,92,246,0.16)",
-  },
-  toolProgressDone: {
-    borderColor: "rgba(52,211,153,0.45)",
-    backgroundColor: "rgba(16,185,129,0.14)",
-  },
-  toolProgressError: {
-    borderColor: "rgba(251,113,133,0.45)",
-    backgroundColor: "rgba(244,63,94,0.14)",
-  },
-  toolProgressHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-    marginBottom: 2,
-  },
-  toolProgressProvider: {
-    color: "#ddd6fe",
-    fontSize: 10.5,
-    fontWeight: "700",
-  },
-  toolProgressStatus: {
-    color: "#cbd5e1",
-    fontSize: 10.5,
-    fontWeight: "600",
-  },
-  catchUpContainer: { gap: 6 },
-  catchUpButtonsRow: { flexDirection: "row", gap: 8 },
-  catchUpBtn: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-    borderRadius: 12,
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    backgroundColor: "#0284c7",
-  },
-  catchUpBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
-  catchUpQuickBtn: {
-    borderRadius: 12,
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    backgroundColor: "rgba(14, 165, 233, 0.2)",
-    borderWidth: 1,
-    borderColor: "rgba(56, 189, 248, 0.35)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  catchUpQuickBtnText: { color: "#bae6fd", fontSize: 12.5, fontWeight: "700" },
-  catchUpHint: { color: "#94a3b8", fontSize: 11, paddingHorizontal: 2 },
-  catchUpCard: {
-    borderRadius: 12,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: "rgba(56,189,248,0.38)",
-    backgroundColor: "rgba(14,165,233,0.12)",
-  },
-  catchUpCardHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  catchUpCardTitle: { color: "#bae6fd", fontSize: 12, fontWeight: "700" },
-  catchUpSubheading: { color: "#7dd3fc", fontSize: 11.5, fontWeight: "700", marginTop: 2 },
-  catchUpBullet: { color: "#e2e8f0", fontSize: 12.5, lineHeight: 17 },
-  errorBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    borderRadius: 10,
-    padding: 10,
-    backgroundColor: "rgba(244, 63, 94, 0.14)",
-    borderWidth: 1,
-    borderColor: "rgba(251, 113, 133, 0.35)",
-  },
-  errorBannerText: { color: "#fecdd3", fontSize: 12, flex: 1 },
-  heartbeatCard: {
-    borderRadius: 12,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: "rgba(167,139,250,0.35)",
-    backgroundColor: "rgba(139,92,246,0.12)",
-    gap: 4,
-  },
-  heartbeatHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  expandToggleText: { color: "#c4b5fd", fontSize: 11, fontWeight: "600" },
-  sectionBox: { gap: 8 },
-  sectionHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  sectionTitle: { color: "#c4b5fd", fontSize: 12, fontWeight: "700" },
-  cardText: { color: "#f1f5f9", fontSize: 13, lineHeight: 18 },
-  mutedText: { color: "#94a3b8", fontSize: 12 },
-  toolItem: {
-    borderRadius: 10,
-    padding: 10,
-    backgroundColor: "rgba(255,255,255,0.05)",
-    gap: 3,
-  },
-  toolItemTop: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  toolProvider: { color: "#38bdf8", fontSize: 11, fontWeight: "700", flex: 1 },
-  toolStatusText: { fontSize: 10.5, fontWeight: "700" },
-  linkText: { color: "#7dd3fc", fontSize: 12, textDecorationLine: "underline", marginTop: 2 },
-  emptyBox: {
-    borderRadius: 12,
-    padding: 18,
-    borderWidth: 1,
-    borderStyle: "dashed",
-    borderColor: "rgba(255,255,255,0.12)",
-    alignItems: "center",
-    gap: 6,
-  },
-  emptyTitle: { color: "#e2e8f0", fontSize: 13.5, fontWeight: "700", textAlign: "center" },
-  loadingStateBox: {
-    paddingVertical: 32,
-    alignItems: "center",
-    gap: 10,
-  },
-  insightsToolbar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    flexWrap: "wrap",
-  },
-  toolbarBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    backgroundColor: "rgba(255,255,255,0.07)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.1)",
-  },
-  toolbarBtnText: { color: "#e2e8f0", fontSize: 11.5, fontWeight: "600" },
-  insightsCard: {
-    borderRadius: 12,
-    padding: 12,
-    backgroundColor: "rgba(255,255,255,0.04)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.09)",
-    gap: 6,
-  },
-  actionItemCard: {
-    borderRadius: 12,
-    padding: 11,
-    backgroundColor: "rgba(255,255,255,0.05)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.08)",
-  },
-  actionItemCardDone: {
-    backgroundColor: "rgba(16, 185, 129, 0.08)",
-    borderColor: "rgba(52, 211, 153, 0.22)",
-  },
-  actionItemMainRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 10,
-  },
-  checkboxBtn: {
-    width: 24,
-    height: 24,
-    borderRadius: 7,
-    borderWidth: 1.5,
-    borderColor: "rgba(148, 163, 184, 0.55)",
-    alignItems: "center",
-    justifyContent: "center",
-    marginTop: 1,
-  },
-  checkboxBtnDone: {
-    backgroundColor: "#10b981",
-    borderColor: "#10b981",
-  },
-  actionItemTextDone: {
-    color: "#94a3b8",
-    textDecorationLine: "line-through",
-  },
-  actionItemMetaRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-  },
-  metaChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    borderRadius: 8,
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    backgroundColor: "rgba(255,255,255,0.07)",
-  },
-  metaChipText: { color: "#cbd5e1", fontSize: 11 },
-  jiraLinkedBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    borderRadius: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    backgroundColor: "rgba(59, 130, 246, 0.22)",
-    borderWidth: 1,
-    borderColor: "rgba(96, 165, 250, 0.45)",
-  },
-  jiraLinkedText: { color: "#93c5fd", fontSize: 11, fontWeight: "700" },
-  createJiraBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    borderRadius: 8,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    backgroundColor: "rgba(59, 130, 246, 0.16)",
-    borderWidth: 1,
-    borderColor: "rgba(96, 165, 250, 0.35)",
-  },
-  createJiraBtnText: { color: "#93c5fd", fontSize: 11, fontWeight: "700" },
-  decisionItem: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 8,
-    borderRadius: 10,
-    padding: 10,
-    backgroundColor: "rgba(16, 185, 129, 0.08)",
-    borderWidth: 1,
-    borderColor: "rgba(52, 211, 153, 0.2)",
-  },
-  questionItem: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 8,
-    borderRadius: 10,
-    padding: 10,
-    backgroundColor: "rgba(245, 158, 11, 0.08)",
-    borderWidth: 1,
-    borderColor: "rgba(251, 191, 36, 0.2)",
-  },
-  searchBarWrap: {
-    paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: 2,
-  },
-  searchInputBox: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    borderRadius: 12,
-    paddingHorizontal: 10,
-    height: 38,
-    backgroundColor: "rgba(255,255,255,0.06)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.09)",
-  },
-  searchInput: {
-    flex: 1,
-    color: "#fff",
-    fontSize: 12.5,
-    paddingVertical: 0,
-  },
-  talkTimeCard: {
-    borderRadius: 12,
-    padding: 12,
-    backgroundColor: "rgba(255,255,255,0.04)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.08)",
-    gap: 8,
-  },
-  talkTimeLabelRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  talkTimeName: { color: "#f1f5f9", fontSize: 12, fontWeight: "600", flex: 1 },
-  talkTimeStats: { color: "#94a3b8", fontSize: 11 },
-  talkTimeTrack: {
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: "rgba(255,255,255,0.08)",
-    overflow: "hidden",
-  },
-  talkTimeFill: {
-    height: "100%",
-    borderRadius: 3,
-  },
-  segItem: {
-    borderRadius: 10,
-    padding: 10,
-    backgroundColor: "rgba(255,255,255,0.04)",
-    gap: 4,
-  },
-  segItemWake: {
-    borderWidth: 1,
-    borderColor: "rgba(167,139,250,0.5)",
-    backgroundColor: "rgba(139,92,246,0.16)",
-  },
-  segHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-  },
-  segSpeaker: { color: "#e2e8f0", fontSize: 11.5, fontWeight: "700", flex: 1 },
-  segHeader: { color: "#94a3b8", fontSize: 10.5, fontWeight: "600" },
-  inputRow: {
-    flexDirection: "row",
-    alignItems: "flex-end",
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    paddingBottom: 24,
-    borderTopWidth: 1,
-    borderTopColor: "rgba(255,255,255,0.08)",
-    backgroundColor: "#0b1220",
-  },
-  voiceBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
-    backgroundColor: "#0f766e",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  voiceBtnRecording: {
-    backgroundColor: "#e11d48",
-  },
-  textInput: {
-    flex: 1,
-    minHeight: 40,
-    maxHeight: 88,
-    backgroundColor: "rgba(255,255,255,0.08)",
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    color: "#fff",
-    fontSize: 13,
-  },
-  sendBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
-    backgroundColor: "#7c3aed",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    container: { flex: 1, backgroundColor: colors.bg },
+    header: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      paddingHorizontal: 16,
+      paddingBottom: 12,
+      backgroundColor: colors.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    headerLeft: { flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 },
+    headerIconCircle: {
+      width: 34,
+      height: 34,
+      borderRadius: 12,
+      backgroundColor: colors.violetSurface,
+      borderWidth: 1,
+      borderColor: colors.violetBorder,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    headerTitleRow: { flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 },
+    title: { color: colors.text, fontSize: 16, fontWeight: "700", flexShrink: 1 },
+    statusPill: {
+      backgroundColor: colors.violetSurface,
+      borderRadius: 999,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    statusPillText: { color: colors.violetText, fontSize: 10.5, fontWeight: "700" },
+    subtitle: { color: colors.textMuted, fontSize: 11.5, marginTop: 2 },
+    closeBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      backgroundColor: colors.surfaceAlt,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    tabBar: {
+      flexDirection: "row",
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      gap: 6,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+      backgroundColor: colors.surface,
+    },
+    tabBtn: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 5,
+      paddingVertical: 8,
+      paddingHorizontal: 8,
+      borderRadius: 10,
+      backgroundColor: colors.chipBg,
+    },
+    tabBtnActive: {
+      backgroundColor: colors.violet,
+    },
+    tabText: { color: colors.textMuted, fontSize: 12, fontWeight: "700" },
+    tabTextActive: { color: "#fff" },
+    tabCountBadge: {
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 999,
+      minWidth: 18,
+      height: 18,
+      paddingHorizontal: 5,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    tabCountBadgeActive: {
+      backgroundColor: "rgba(255, 255, 255, 0.24)",
+    },
+    tabCountText: { color: colors.text, fontSize: 10, fontWeight: "700" },
+    tabCountTextActive: { color: "#fff" },
+    tabLiveDot: {
+      width: 7,
+      height: 7,
+      borderRadius: 4,
+      backgroundColor: colors.success,
+    },
+    controlsCard: {
+      borderRadius: 14,
+      padding: 12,
+      gap: 10,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    modeRow: { flexDirection: "row", gap: 10 },
+    modeBtn: {
+      flex: 1,
+      borderRadius: 12,
+      padding: 12,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      backgroundColor: colors.surfaceElevated,
+    },
+    modeBtnPrimary: {
+      borderColor: colors.violetBorder,
+      backgroundColor: colors.violetSurface,
+    },
+    modeBtnTitle: { color: colors.text, fontSize: 13, fontWeight: "700" },
+    modeBtnDesc: { color: colors.textMuted, fontSize: 11, marginTop: 2 },
+    activeRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+    chipBtn: {
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      backgroundColor: colors.surfaceAlt,
+    },
+    chipBtnActive: { backgroundColor: colors.violet },
+    warnChip: {
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      backgroundColor: colors.warning,
+    },
+    dangerChip: {
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      backgroundColor: colors.danger,
+    },
+    chipText: { color: colors.text, fontSize: 12, fontWeight: "600" },
+    chipTextActive: { color: "#fff", fontSize: 12, fontWeight: "600" },
+    sttBanner: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      borderRadius: 10,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    sttBannerText: { color: colors.textMuted, fontSize: 11.5, flex: 1 },
+    voiceBox: {
+      borderRadius: 10,
+      paddingHorizontal: 10,
+      paddingVertical: 7,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    voiceHeaderRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    body: { flex: 1, paddingHorizontal: 14, paddingTop: 12 },
+    toolProgressCard: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      borderRadius: 12,
+      padding: 11,
+      borderWidth: 1,
+      borderColor: colors.violetBorder,
+      backgroundColor: colors.violetSurface,
+    },
+    toolProgressDone: {
+      borderColor: colors.success,
+      backgroundColor: colors.successSurface,
+    },
+    toolProgressError: {
+      borderColor: colors.dangerBorder,
+      backgroundColor: colors.dangerSurface,
+    },
+    toolProgressHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+      marginBottom: 2,
+    },
+    toolProgressProvider: {
+      color: colors.violetText,
+      fontSize: 10.5,
+      fontWeight: "700",
+    },
+    toolProgressStatus: {
+      color: colors.textMuted,
+      fontSize: 10.5,
+      fontWeight: "600",
+    },
+    catchUpContainer: { gap: 6 },
+    catchUpButtonsRow: { flexDirection: "row", gap: 8 },
+    catchUpBtn: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+      borderRadius: 12,
+      paddingVertical: 11,
+      paddingHorizontal: 14,
+      backgroundColor: colors.primary,
+    },
+    catchUpBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
+    catchUpQuickBtn: {
+      borderRadius: 12,
+      paddingVertical: 11,
+      paddingHorizontal: 14,
+      backgroundColor: colors.infoSurface,
+      borderWidth: 1,
+      borderColor: colors.infoBorder,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    catchUpQuickBtnText: { color: colors.infoText, fontSize: 12.5, fontWeight: "700" },
+    catchUpHint: { color: colors.textMuted, fontSize: 11, paddingHorizontal: 2 },
+    catchUpCard: {
+      borderRadius: 12,
+      padding: 12,
+      borderWidth: 1,
+      borderColor: colors.infoBorder,
+      backgroundColor: colors.infoSurface,
+    },
+    catchUpCardHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    catchUpCardTitle: { color: colors.infoText, fontSize: 12, fontWeight: "700" },
+    catchUpSubheading: { color: colors.primary, fontSize: 11.5, fontWeight: "700", marginTop: 2 },
+    catchUpBullet: { color: colors.text, fontSize: 12.5, lineHeight: 17 },
+    errorBanner: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      borderRadius: 10,
+      padding: 10,
+      backgroundColor: colors.dangerSurface,
+      borderWidth: 1,
+      borderColor: colors.dangerBorder,
+    },
+    errorBannerText: { color: colors.dangerText, fontSize: 12, flex: 1 },
+    heartbeatCard: {
+      borderRadius: 12,
+      padding: 12,
+      borderWidth: 1,
+      borderColor: colors.violetBorder,
+      backgroundColor: colors.violetSurface,
+      gap: 4,
+    },
+    heartbeatHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    expandToggleText: { color: colors.violetText, fontSize: 11, fontWeight: "600" },
+    sectionBox: { gap: 8 },
+    sectionHeaderRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    sectionTitle: { color: colors.violetText, fontSize: 12, fontWeight: "700" },
+    cardText: { color: colors.text, fontSize: 13, lineHeight: 18 },
+    mutedText: { color: colors.textMuted, fontSize: 12 },
+    toolItem: {
+      borderRadius: 10,
+      padding: 10,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 3,
+    },
+    toolItemTop: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    toolProvider: { color: colors.primary, fontSize: 11, fontWeight: "700", flex: 1 },
+    toolStatusText: { fontSize: 10.5, fontWeight: "700" },
+    linkText: { color: colors.infoText, fontSize: 12, textDecorationLine: "underline", marginTop: 2 },
+    emptyBox: {
+      borderRadius: 12,
+      padding: 18,
+      borderWidth: 1,
+      borderStyle: "dashed",
+      borderColor: colors.surfaceBorder,
+      backgroundColor: colors.surface,
+      alignItems: "center",
+      gap: 6,
+    },
+    emptyTitle: { color: colors.text, fontSize: 13.5, fontWeight: "700", textAlign: "center" },
+    loadingStateBox: {
+      paddingVertical: 32,
+      alignItems: "center",
+      gap: 10,
+    },
+    insightsToolbar: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      flexWrap: "wrap",
+    },
+    toolbarBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+      borderRadius: 10,
+      paddingHorizontal: 10,
+      paddingVertical: 7,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    toolbarBtnText: { color: colors.text, fontSize: 11.5, fontWeight: "600" },
+    insightsCard: {
+      borderRadius: 12,
+      padding: 12,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 6,
+    },
+    actionItemCard: {
+      borderRadius: 12,
+      padding: 11,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    actionItemCardDone: {
+      backgroundColor: colors.successSurface,
+      borderColor: colors.success,
+    },
+    actionItemMainRow: {
+      flexDirection: "row",
+      alignItems: "flex-start",
+      gap: 10,
+    },
+    checkboxBtn: {
+      width: 24,
+      height: 24,
+      borderRadius: 7,
+      borderWidth: 1.5,
+      borderColor: colors.textDim,
+      alignItems: "center",
+      justifyContent: "center",
+      marginTop: 1,
+    },
+    checkboxBtnDone: {
+      backgroundColor: colors.success,
+      borderColor: colors.success,
+    },
+    actionItemTextDone: {
+      color: colors.textMuted,
+      textDecorationLine: "line-through",
+    },
+    actionItemMetaRow: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      alignItems: "center",
+      gap: 6,
+    },
+    metaChip: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      borderRadius: 8,
+      paddingHorizontal: 7,
+      paddingVertical: 3,
+      backgroundColor: colors.chipBg,
+    },
+    metaChipText: { color: colors.textMuted, fontSize: 11 },
+    jiraLinkedBadge: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      borderRadius: 8,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      backgroundColor: colors.infoSurface,
+      borderWidth: 1,
+      borderColor: colors.infoBorder,
+    },
+    jiraLinkedText: { color: colors.infoText, fontSize: 11, fontWeight: "700" },
+    createJiraBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      borderRadius: 8,
+      paddingHorizontal: 9,
+      paddingVertical: 4,
+      backgroundColor: colors.infoSurface,
+      borderWidth: 1,
+      borderColor: colors.infoBorder,
+    },
+    createJiraBtnText: { color: colors.infoText, fontSize: 11, fontWeight: "700" },
+    decisionItem: {
+      flexDirection: "row",
+      alignItems: "flex-start",
+      gap: 8,
+      borderRadius: 10,
+      padding: 10,
+      backgroundColor: colors.successSurface,
+      borderWidth: 1,
+      borderColor: colors.success,
+    },
+    questionItem: {
+      flexDirection: "row",
+      alignItems: "flex-start",
+      gap: 8,
+      borderRadius: 10,
+      padding: 10,
+      backgroundColor: colors.warningSurface,
+      borderWidth: 1,
+      borderColor: colors.warning,
+    },
+    searchBarWrap: {
+      paddingHorizontal: 14,
+      paddingTop: 10,
+      paddingBottom: 2,
+    },
+    searchInputBox: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      borderRadius: 12,
+      paddingHorizontal: 10,
+      height: 38,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    searchInput: {
+      flex: 1,
+      color: colors.text,
+      fontSize: 12.5,
+      paddingVertical: 0,
+    },
+    talkTimeCard: {
+      borderRadius: 12,
+      padding: 12,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 8,
+    },
+    talkTimeLabelRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    talkTimeName: { color: colors.text, fontSize: 12, fontWeight: "600", flex: 1 },
+    talkTimeStats: { color: colors.textMuted, fontSize: 11 },
+    talkTimeTrack: {
+      height: 6,
+      borderRadius: 3,
+      backgroundColor: colors.chipBg,
+      overflow: "hidden",
+    },
+    talkTimeFill: {
+      height: "100%",
+      borderRadius: 3,
+    },
+    segItem: {
+      borderRadius: 10,
+      padding: 10,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 4,
+    },
+    segItemWake: {
+      borderWidth: 1,
+      borderColor: colors.violetBorder,
+      backgroundColor: colors.violetSurface,
+    },
+    segHeaderRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    segSpeaker: { color: colors.text, fontSize: 11.5, fontWeight: "700", flex: 1 },
+    segHeader: { color: colors.textMuted, fontSize: 10.5, fontWeight: "600" },
+    inputRow: {
+      flexDirection: "row",
+      alignItems: "flex-end",
+      gap: 8,
+      paddingHorizontal: 12,
+      paddingTop: 10,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+      backgroundColor: colors.surface,
+    },
+    voiceBtn: {
+      width: 40,
+      height: 40,
+      borderRadius: 12,
+      backgroundColor: "#0f766e",
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    voiceBtnRecording: {
+      backgroundColor: colors.danger,
+    },
+    textInput: {
+      flex: 1,
+      minHeight: 40,
+      maxHeight: 88,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 12,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      color: colors.text,
+      fontSize: 13,
+    },
+    sendBtn: {
+      width: 40,
+      height: 40,
+      borderRadius: 12,
+      backgroundColor: colors.violet,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+  });

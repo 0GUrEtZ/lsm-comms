@@ -10,7 +10,7 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { formatLastSeenLabel } from "../chatUtils";
-import { COLORS, getAvatarColor, getInitials } from "../theme";
+import { getAvatarColor, getInitials, useAppTheme, type ThemePalette } from "../theme";
 import type { PublicUser, UserPresenceDTO } from "../types";
 
 interface ContactsScreenProps {
@@ -32,6 +32,8 @@ export function ContactsScreen({
   onStartDm,
   onStartCall,
 }: ContactsScreenProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [search, setSearch] = useState("");
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
@@ -54,19 +56,31 @@ export function ContactsScreen({
     });
   }, [users, currentUserId, search, selectedTag]);
 
+  const hasFilter = search.trim().length > 0 || selectedTag !== null;
+
   return (
     <View style={styles.container}>
       <View style={styles.searchWrap}>
         <View style={styles.searchBox}>
-          <Ionicons name="search" size={16} color={COLORS.textMuted} />
+          <Ionicons name="search" size={16} color={colors.textMuted} />
           <TextInput
             testID="contacts-search-input"
             style={styles.searchInput}
             placeholder="Поиск сотрудников по имени, email, тегу..."
-            placeholderTextColor={COLORS.textDim}
+            placeholderTextColor={colors.textDim}
             value={search}
             onChangeText={setSearch}
           />
+          {search.length > 0 && (
+            <Pressable
+              hitSlop={8}
+              style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+              onPress={() => setSearch("")}
+              accessibilityLabel="Очистить поиск контактов"
+            >
+              <Ionicons name="close-circle" size={17} color={colors.textMuted} />
+            </Pressable>
+          )}
         </View>
       </View>
 
@@ -78,20 +92,31 @@ export function ContactsScreen({
           contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6 }}
         >
           <Pressable
-            style={[styles.tagChip, selectedTag === null && styles.tagChipActive]}
+            style={({ pressed }) => [
+              styles.tagChip,
+              selectedTag === null && styles.tagChipActive,
+              pressed && { opacity: 0.72 },
+            ]}
             onPress={() => setSelectedTag(null)}
           >
-            <Text style={styles.tagText}>Все</Text>
+            <Text style={[styles.tagText, selectedTag === null && styles.tagTextActive]}>Все</Text>
           </Pressable>
-          {allTags.map((tag) => (
-            <Pressable
-              key={tag}
-              style={[styles.tagChip, selectedTag === tag && styles.tagChipActive]}
-              onPress={() => setSelectedTag(selectedTag === tag ? null : tag)}
-            >
-              <Text style={styles.tagText}>{tag}</Text>
-            </Pressable>
-          ))}
+          {allTags.map((tag) => {
+            const active = selectedTag === tag;
+            return (
+              <Pressable
+                key={tag}
+                style={({ pressed }) => [
+                  styles.tagChip,
+                  active && styles.tagChipActive,
+                  pressed && { opacity: 0.72 },
+                ]}
+                onPress={() => setSelectedTag(active ? null : tag)}
+              >
+                <Text style={[styles.tagText, active && styles.tagTextActive]}>{tag}</Text>
+              </Pressable>
+            );
+          })}
         </ScrollView>
       )}
 
@@ -101,8 +126,35 @@ export function ContactsScreen({
         refreshing={refreshing}
         onRefresh={onRefresh}
         ListEmptyComponent={
-          <View style={styles.emptyBox}>
-            <Text style={styles.emptyText}>Сотрудники не найдены</Text>
+          <View style={styles.emptyWrap}>
+            <View style={styles.emptyCard}>
+              <View style={styles.emptyIconCircle}>
+                <Ionicons
+                  name={hasFilter ? "search-outline" : "people-outline"}
+                  size={28}
+                  color={colors.primary}
+                />
+              </View>
+              <Text style={styles.emptyTitle}>
+                {hasFilter ? "Сотрудники не найдены" : "Список контактов пуст"}
+              </Text>
+              <Text style={styles.emptySubtitle}>
+                {hasFilter
+                  ? "Попробуйте изменить поисковый запрос или сбросить фильтр по тегу."
+                  : "Потяните вниз, чтобы обновить адресную книгу компании."}
+              </Text>
+              {hasFilter && (
+                <Pressable
+                  style={({ pressed }) => [styles.emptyResetBtn, pressed && { opacity: 0.72 }]}
+                  onPress={() => {
+                    setSearch("");
+                    setSelectedTag(null);
+                  }}
+                >
+                  <Text style={styles.emptyResetText}>Сбросить поиск</Text>
+                </Pressable>
+              )}
+            </View>
           </View>
         }
         renderItem={({ item }) => {
@@ -133,8 +185,8 @@ export function ContactsScreen({
                 <Text
                   style={[
                     styles.email,
-                    isOnline && { color: COLORS.success },
-                    isInCall && { color: COLORS.primary },
+                    isOnline && { color: colors.success },
+                    isInCall && { color: colors.primary },
                   ]}
                   numberOfLines={1}
                 >
@@ -153,11 +205,19 @@ export function ContactsScreen({
                 )}
               </View>
               <View style={styles.actions}>
-                <Pressable style={styles.iconBtn} onPress={() => onStartDm(item.id)}>
-                  <Ionicons name="chatbubble-outline" size={18} color={COLORS.text} />
+                <Pressable
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, pressed && { opacity: 0.72 }]}
+                  onPress={() => onStartDm(item.id)}
+                >
+                  <Ionicons name="chatbubble-outline" size={18} color={colors.text} />
                 </Pressable>
-                <Pressable style={styles.iconBtn} onPress={() => onStartCall(item.id, true)}>
-                  <Ionicons name="videocam-outline" size={18} color={COLORS.primary} />
+                <Pressable
+                  hitSlop={8}
+                  style={({ pressed }) => [styles.iconBtn, pressed && { opacity: 0.72 }]}
+                  onPress={() => onStartCall(item.id, true)}
+                >
+                  <Ionicons name="videocam-outline" size={18} color={colors.primary} />
                 </Pressable>
               </View>
             </View>
@@ -168,82 +228,119 @@ export function ContactsScreen({
   );
 }
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: COLORS.bg },
-  searchWrap: {
-    padding: 12,
-    backgroundColor: COLORS.surface,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-  },
-  searchBox: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 20,
-    paddingHorizontal: 12,
-    height: 38,
-  },
-  searchInput: { flex: 1, color: COLORS.text, fontSize: 13 },
-  tagsRow: { maxHeight: 44, backgroundColor: COLORS.surface },
-  tagChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 5,
-    borderRadius: 999,
-    backgroundColor: COLORS.surfaceAlt,
-  },
-  tagChipActive: { backgroundColor: COLORS.primary },
-  tagText: { color: COLORS.text, fontSize: 12 },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.04)",
-  },
-  avatarWrap: { position: "relative" },
-  avatar: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  avatarText: { color: "#fff", fontWeight: "700", fontSize: 14 },
-  presenceDot: {
-    position: "absolute",
-    right: 0,
-    bottom: 0,
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    borderWidth: 2,
-    borderColor: COLORS.bg,
-  },
-  presenceDotOnline: { backgroundColor: COLORS.success },
-  presenceDotInCall: { backgroundColor: COLORS.primary },
-  name: { color: COLORS.text, fontSize: 15, fontWeight: "600" },
-  email: { color: COLORS.textMuted, fontSize: 12 },
-  userTags: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 4 },
-  badge: {
-    backgroundColor: "rgba(51,144,236,0.18)",
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  badgeText: { color: "#7dd3fc", fontSize: 10 },
-  actions: { flexDirection: "row", gap: 6 },
-  iconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: COLORS.surfaceAlt,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  emptyBox: { alignItems: "center", paddingTop: 60 },
-  emptyText: { color: COLORS.textMuted, fontSize: 13 },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    container: { flex: 1, backgroundColor: colors.bg },
+    searchWrap: {
+      padding: 12,
+      backgroundColor: colors.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    searchBox: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 20,
+      paddingHorizontal: 12,
+      height: 38,
+    },
+    searchInput: { flex: 1, color: colors.text, fontSize: 13 },
+    tagsRow: { maxHeight: 44, backgroundColor: colors.surface },
+    tagChip: {
+      paddingHorizontal: 11,
+      paddingVertical: 5,
+      borderRadius: 999,
+      backgroundColor: colors.surfaceAlt,
+    },
+    tagChipActive: { backgroundColor: colors.primary },
+    tagText: { color: colors.textMuted, fontSize: 12, fontWeight: "500" },
+    tagTextActive: { color: "#fff", fontWeight: "600" },
+    row: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 12,
+      paddingHorizontal: 14,
+      paddingVertical: 11,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.rowSeparator,
+    },
+    avatarWrap: { position: "relative" },
+    avatar: {
+      width: 44,
+      height: 44,
+      borderRadius: 22,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    avatarText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+    presenceDot: {
+      position: "absolute",
+      right: 0,
+      bottom: 0,
+      width: 12,
+      height: 12,
+      borderRadius: 6,
+      borderWidth: 2,
+      borderColor: colors.bg,
+    },
+    presenceDotOnline: { backgroundColor: colors.success },
+    presenceDotInCall: { backgroundColor: colors.primary },
+    name: { color: colors.text, fontSize: 15, fontWeight: "600" },
+    email: { color: colors.textMuted, fontSize: 12 },
+    userTags: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 4 },
+    badge: {
+      backgroundColor: colors.primarySurface,
+      borderRadius: 6,
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+    },
+    badgeText: { color: colors.infoText, fontSize: 10, fontWeight: "600" },
+    actions: { flexDirection: "row", gap: 8 },
+    iconBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      backgroundColor: colors.surfaceAlt,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    emptyWrap: {
+      paddingHorizontal: 20,
+      paddingTop: 52,
+    },
+    emptyCard: {
+      backgroundColor: colors.surface,
+      borderRadius: 18,
+      padding: 24,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      alignItems: "center",
+      gap: 10,
+    },
+    emptyIconCircle: {
+      width: 56,
+      height: 56,
+      borderRadius: 28,
+      backgroundColor: colors.primarySurface,
+      alignItems: "center",
+      justifyContent: "center",
+      marginBottom: 2,
+    },
+    emptyTitle: { color: colors.text, fontSize: 16, fontWeight: "700", textAlign: "center" },
+    emptySubtitle: {
+      color: colors.textMuted,
+      fontSize: 13,
+      textAlign: "center",
+      lineHeight: 18,
+    },
+    emptyResetBtn: {
+      marginTop: 4,
+      backgroundColor: colors.primarySurface,
+      borderRadius: 10,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+    },
+    emptyResetText: { color: colors.primary, fontSize: 13, fontWeight: "600" },
+  });

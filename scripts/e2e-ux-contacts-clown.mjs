@@ -169,13 +169,20 @@ async function main() {
 
     await pageAdmin.getByTestId("contacts-search").fill("");
     await pageAdmin.waitForSelector('[data-testid="contacts-tag-filter-DevOps"]', { timeout: 8_000 });
+    await pageAdmin.waitForFunction(
+      () => document.querySelectorAll('[data-testid^="contact-card-"]').length >= 2,
+      null,
+      { timeout: 8_000 },
+    );
+    const unfilteredCardCount = await pageAdmin.locator('[data-testid^="contact-card-"]').count();
     await pageAdmin.getByTestId("contacts-tag-filter-DevOps").click();
     await pageAdmin.waitForFunction(
-      () => {
+      (maxCards) => {
         const pill = document.querySelector('[data-testid="contacts-tag-filter-DevOps"]');
         const cards = document.querySelectorAll('[data-testid^="contact-card-"]');
-        return Boolean(pill && pill.className.includes("3390ec") && cards.length >= 1 && cards.length < 10);
+        return Boolean(pill && pill.className.includes("3390ec") && cards.length >= 1 && cards.length < maxCards);
       },
+      unfilteredCardCount,
       { timeout: 8_000 },
     );
     await empCardOnAdmin.waitFor({ timeout: 8_000 });

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Hash, Loader2, MessageSquare, Paperclip, Search, Users, Video, X } from "lucide-react";
 import { api, type GlobalSearchMessageDTO } from "../../api";
 import { formatConversationTime } from "../../lib/uiHelpers";
+import { useModalA11y } from "../../lib/useModalA11y";
 import { formatMessagePreview } from "./chatUtils";
 
 export interface GlobalSearchModalProps {
@@ -9,6 +10,7 @@ export interface GlobalSearchModalProps {
   onClose: () => void;
   token: string;
   currentConversationId?: string | null;
+  initialQuery?: string;
   onSelectResult: (conversationId: string, messageId: string) => void;
 }
 
@@ -17,15 +19,24 @@ export function GlobalSearchModal({
   onClose,
   token,
   currentConversationId,
+  initialQuery = "",
   onSelectResult,
 }: GlobalSearchModalProps) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [hasAttachmentOnly, setHasAttachmentOnly] = useState(false);
   const [onlyCurrentChat, setOnlyCurrentChat] = useState(false);
   const [results, setResults] = useState<GlobalSearchMessageDTO[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open,
+    onClose,
+    containerRef: dialogRef,
+    initialFocusRef: inputRef,
+  });
 
   useEffect(() => {
     if (!open) {
@@ -37,17 +48,10 @@ export function GlobalSearchModal({
       setError(null);
       return;
     }
-    requestAnimationFrame(() => inputRef.current?.focus());
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+    if (initialQuery) {
+      setQuery(initialQuery);
+    }
+  }, [open, initialQuery]);
 
   useEffect(() => {
     if (!open) return;
@@ -103,8 +107,9 @@ export function GlobalSearchModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
     >
       <div
+        ref={dialogRef}
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[84vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+        className="animate-lsm-pop flex max-h-[84vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-semibold">

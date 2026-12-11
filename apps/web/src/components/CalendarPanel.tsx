@@ -48,6 +48,7 @@ import {
 } from "@lsm/shared";
 import { api } from "../api";
 import { getAvatarGradient, getInitials } from "../lib/uiHelpers";
+import { useModalA11y } from "../lib/useModalA11y";
 import {
   AvailabilityStatusStrip,
   getDayWindowInTimezone,
@@ -574,6 +575,15 @@ export function CalendarPanel({
   const [assistantParticipantIds, setAssistantParticipantIds] = useState<string[]>([]);
   const [assistantExtraEmails, setAssistantExtraEmails] = useState<string[]>([]);
   const weekScrollRef = useRef<HTMLDivElement | null>(null);
+  const rescheduleModalRef = useRef<HTMLDivElement | null>(null);
+
+  useModalA11y({
+    open: Boolean(rescheduleTarget),
+    onClose: () => {
+      if (!reschedulingMeetingId) setRescheduleTarget(null);
+    },
+    containerRef: rescheduleModalRef,
+  });
 
   // Live availability check inside Reschedule Modal
   useEffect(() => {
@@ -946,18 +956,19 @@ export function CalendarPanel({
         <div className="flex flex-1 min-w-0 flex-col overflow-hidden">
           {/* MONTH VIEW */}
           {viewMode === "month" && (
-            <div data-testid="calendar-month-grid" className="flex flex-1 min-h-0 flex-col">
-              <div className="grid grid-cols-7 border-b border-white/[0.06] bg-[#131c26] text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">
-                {WEEKDAY_HEADERS.map((wd, i) => (
-                  <div
-                    key={wd}
-                    className={`py-2 ${i >= 5 ? "text-slate-500" : ""}`}
-                  >
-                    {wd}
-                  </div>
-                ))}
-              </div>
-              <div className="grid flex-1 min-h-0 grid-cols-7 grid-rows-6 divide-x divide-y divide-white/[0.05] overflow-y-auto">
+            <div data-testid="calendar-month-grid" className="lsm-scroll flex flex-1 min-h-0 flex-col overflow-x-auto">
+              <div className="flex flex-1 min-h-0 min-w-[680px] flex-col">
+                <div className="grid grid-cols-7 border-b border-white/[0.06] bg-[#131c26] text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">
+                  {WEEKDAY_HEADERS.map((wd, i) => (
+                    <div
+                      key={wd}
+                      className={`py-2 ${i >= 5 ? "text-slate-400" : ""}`}
+                    >
+                      {wd}
+                    </div>
+                  ))}
+                </div>
+                <div className="lsm-scroll grid flex-1 min-h-0 grid-cols-7 grid-rows-6 divide-x divide-y divide-white/[0.05] overflow-y-auto">
                 {monthDays.map((day) => {
                   const key = toDateKey(day);
                   const inMonth = day.getMonth() === anchorDate.getMonth();
@@ -1105,13 +1116,15 @@ export function CalendarPanel({
                   );
                 })}
               </div>
+              </div>
             </div>
           )}
 
           {/* WEEK VIEW */}
           {viewMode === "week" && (
-            <div data-testid="calendar-week-grid" className="flex flex-1 min-h-0 flex-col">
-              {/* Day headers */}
+            <div data-testid="calendar-week-grid" className="lsm-scroll flex flex-1 min-h-0 flex-col overflow-x-auto">
+              <div className="flex flex-1 min-h-0 min-w-[700px] flex-col">
+                {/* Day headers */}
               <div className="grid grid-cols-[56px_repeat(7,minmax(0,1fr))] border-b border-white/[0.06] bg-[#131c26] shrink-0">
                 <div className="border-r border-white/[0.06]" />
                 {weekDays.map((day, idx) => {
@@ -1314,6 +1327,7 @@ export function CalendarPanel({
                     );
                   })}
                 </div>
+              </div>
               </div>
             </div>
           )}
@@ -2230,7 +2244,10 @@ export function CalendarPanel({
           }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#060b12]/80 p-4 backdrop-blur-sm"
         >
-          <div className="w-full max-w-md overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] shadow-2xl">
+          <div
+            ref={rescheduleModalRef}
+            className="animate-lsm-pop w-full max-w-md overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] shadow-2xl"
+          >
             <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#131c26] px-5 py-3.5">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-300">

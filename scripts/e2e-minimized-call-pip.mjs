@@ -193,7 +193,7 @@ async function run() {
     const chatInput = page.locator('input[placeholder*="Написать"], textarea[placeholder*="Написать"]').first();
     await chatInput.fill(parallelMsg);
     await chatInput.press("Enter");
-    await page.getByText(parallelMsg).waitFor({ timeout: 8000 });
+    await page.getByTestId("chat-message-list").getByText(parallelMsg).waitFor({ timeout: 8000 });
     await page.screenshot({ path: shot1 });
     report.screenshots.desktopHeaderChat = shot1;
     report.steps.desktopAudioMinimizeAndChat = "ok";

@@ -9,8 +9,9 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { COLORS, getAvatarColor, getInitials } from "../theme";
+import { getAvatarColor, getInitials, useAppTheme, type ThemePalette } from "../theme";
 import type { ConversationSummaryDTO, UserRole } from "../types";
 
 interface MobileForwardModalProps {
@@ -30,6 +31,9 @@ export function MobileForwardModal({
   onClose,
   onForward,
 }: MobileForwardModalProps) {
+  const insets = useSafeAreaInsets();
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [query, setQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -78,13 +82,23 @@ export function MobileForwardModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      statusBarTranslucent
+      animationType="slide"
+      onRequestClose={onClose}
+    >
       <View style={styles.backdrop}>
-        <View style={styles.card}>
+        <View style={[styles.card, { paddingBottom: Math.max(insets.bottom, 16) + 4 }]}>
           <View style={styles.header}>
             <Text style={styles.title}>Переслать в чат</Text>
-            <Pressable onPress={onClose}>
-              <Ionicons name="close" size={22} color={COLORS.textMuted} />
+            <Pressable
+              hitSlop={8}
+              style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+              onPress={onClose}
+            >
+              <Ionicons name="close" size={22} color={colors.textMuted} />
             </Pressable>
           </View>
 
@@ -95,14 +109,23 @@ export function MobileForwardModal({
           )}
 
           <View style={styles.searchBox}>
-            <Ionicons name="search" size={16} color={COLORS.textMuted} />
+            <Ionicons name="search" size={16} color={colors.textMuted} />
             <TextInput
               style={styles.searchInput}
               placeholder="Поиск чата..."
-              placeholderTextColor={COLORS.textDim}
+              placeholderTextColor={colors.textDim}
               value={query}
               onChangeText={setQuery}
             />
+            {query.length > 0 && (
+              <Pressable
+                hitSlop={8}
+                style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+                onPress={() => setQuery("")}
+              >
+                <Ionicons name="close-circle" size={16} color={colors.textMuted} />
+              </Pressable>
+            )}
           </View>
 
           <FlatList
@@ -115,7 +138,10 @@ export function MobileForwardModal({
             renderItem={({ item }) => {
               const picked = selectedIds.includes(item.id);
               return (
-                <Pressable style={styles.row} onPress={() => toggleTarget(item.id)}>
+                <Pressable
+                  style={({ pressed }) => [styles.row, pressed && { opacity: 0.72 }]}
+                  onPress={() => toggleTarget(item.id)}
+                >
                   <View style={[styles.avatar, { backgroundColor: getAvatarColor(item.title) }]}>
                     <Text style={styles.avatarText}>{getInitials(item.title)}</Text>
                   </View>
@@ -134,7 +160,7 @@ export function MobileForwardModal({
                   <Ionicons
                     name={picked ? "checkbox" : "square-outline"}
                     size={21}
-                    color={picked ? COLORS.primary : COLORS.textDim}
+                    color={picked ? colors.primary : colors.textDim}
                   />
                 </Pressable>
               );
@@ -142,7 +168,11 @@ export function MobileForwardModal({
           />
 
           <Pressable
-            style={[styles.submitBtn, (selectedIds.length === 0 || busy) && { opacity: 0.45 }]}
+            style={({ pressed }) => [
+              styles.submitBtn,
+              (selectedIds.length === 0 || busy) && { opacity: 0.45 },
+              pressed && { opacity: 0.72 },
+            ]}
             disabled={selectedIds.length === 0 || busy}
             onPress={() => void handleSubmit()}
           >
@@ -160,74 +190,75 @@ export function MobileForwardModal({
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.65)",
-    justifyContent: "flex-end",
-  },
-  card: {
-    backgroundColor: COLORS.surface,
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    padding: 16,
-    maxHeight: "82%",
-  },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 10,
-  },
-  title: { color: COLORS.text, fontSize: 17, fontWeight: "700" },
-  errBanner: {
-    backgroundColor: "rgba(244,63,94,0.2)",
-    borderRadius: 8,
-    padding: 8,
-    marginBottom: 8,
-  },
-  errText: { color: "#fecdd3", fontSize: 12 },
-  searchBox: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 12,
-    paddingHorizontal: 10,
-    height: 38,
-    marginBottom: 10,
-  },
-  searchInput: { flex: 1, color: COLORS.text, fontSize: 13 },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingVertical: 9,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.surfaceBorder,
-  },
-  avatar: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  avatarText: { color: "#fff", fontWeight: "700", fontSize: 12 },
-  rowTitle: { color: COLORS.text, fontSize: 14, fontWeight: "600" },
-  rowSub: { color: COLORS.textMuted, fontSize: 11 },
-  emptyText: {
-    color: COLORS.textMuted,
-    fontSize: 13,
-    textAlign: "center",
-    paddingVertical: 24,
-  },
-  submitBtn: {
-    marginTop: 12,
-    backgroundColor: COLORS.primary,
-    borderRadius: 12,
-    paddingVertical: 12,
-    alignItems: "center",
-  },
-  submitText: { color: "#fff", fontSize: 14, fontWeight: "700" },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    backdrop: {
+      flex: 1,
+      backgroundColor: colors.backdrop,
+      justifyContent: "flex-end",
+    },
+    card: {
+      backgroundColor: colors.surface,
+      borderTopLeftRadius: 20,
+      borderTopRightRadius: 20,
+      padding: 16,
+      maxHeight: "82%",
+    },
+    header: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: 10,
+    },
+    title: { color: colors.text, fontSize: 17, fontWeight: "700" },
+    errBanner: {
+      backgroundColor: colors.dangerSurface,
+      borderRadius: 8,
+      padding: 8,
+      marginBottom: 8,
+    },
+    errText: { color: colors.dangerText, fontSize: 12 },
+    searchBox: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 12,
+      paddingHorizontal: 10,
+      height: 38,
+      marginBottom: 10,
+    },
+    searchInput: { flex: 1, color: colors.text, fontSize: 13 },
+    row: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      paddingVertical: 9,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.surfaceBorder,
+    },
+    avatar: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    avatarText: { color: "#fff", fontWeight: "700", fontSize: 12 },
+    rowTitle: { color: colors.text, fontSize: 14, fontWeight: "600" },
+    rowSub: { color: colors.textMuted, fontSize: 11 },
+    emptyText: {
+      color: colors.textMuted,
+      fontSize: 13,
+      textAlign: "center",
+      paddingVertical: 24,
+    },
+    submitBtn: {
+      marginTop: 12,
+      backgroundColor: colors.primary,
+      borderRadius: 12,
+      paddingVertical: 12,
+      alignItems: "center",
+    },
+    submitText: { color: "#fff", fontSize: 14, fontWeight: "700" },
+  });

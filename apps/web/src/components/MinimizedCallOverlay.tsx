@@ -710,7 +710,7 @@ export function MinimizedCallOverlay({
         width: `${floatingWidth}px`,
         height: `${floatingHeight}px`,
       }}
-      className={`fixed z-[60] flex flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#18191B]/95 shadow-2xl shadow-black/70 backdrop-blur-xl select-none transition-shadow ${
+      className={`lsm-cinema-dark fixed z-[60] flex flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#18191B]/95 shadow-2xl shadow-black/70 backdrop-blur-xl select-none transition-shadow ${
         isDragging ? "ring-2 ring-sky-400/70 shadow-sky-950/50" : ""
       } ${nativePiPActive ? "opacity-0 pointer-events-none" : ""}`}
     >

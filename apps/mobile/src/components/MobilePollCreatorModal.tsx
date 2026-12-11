@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   KeyboardAvoidingView,
   Modal,
@@ -11,8 +11,9 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
-import { COLORS } from "../theme";
+import { useAppTheme, type ThemePalette } from "../theme";
 
 interface MobilePollCreatorModalProps {
   visible: boolean;
@@ -32,6 +33,9 @@ export function MobilePollCreatorModal({
   onClose,
   onSubmit,
 }: MobilePollCreatorModalProps) {
+  const insets = useSafeAreaInsets();
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [question, setQuestion] = useState("");
   const [options, setOptions] = useState<string[]>(["", ""]);
   const [allowMultiple, setAllowMultiple] = useState(false);
@@ -89,16 +93,26 @@ export function MobilePollCreatorModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      statusBarTranslucent
+      animationType="slide"
+      onRequestClose={onClose}
+    >
       <KeyboardAvoidingView
         style={styles.backdrop}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
       >
-        <View style={styles.card}>
+        <View style={[styles.card, { paddingBottom: Math.max(insets.bottom, 16) + 4 }]}>
           <View style={styles.header}>
             <Text style={styles.title}>Новый опрос</Text>
-            <Pressable onPress={onClose}>
-              <Ionicons name="close" size={22} color={COLORS.textMuted} />
+            <Pressable
+              hitSlop={8}
+              style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+              onPress={onClose}
+            >
+              <Ionicons name="close" size={22} color={colors.textMuted} />
             </Pressable>
           </View>
 
@@ -113,7 +127,7 @@ export function MobilePollCreatorModal({
             <TextInput
               style={styles.input}
               placeholder="О чём спросить участников?"
-              placeholderTextColor={COLORS.textDim}
+              placeholderTextColor={colors.textDim}
               value={question}
               onChangeText={setQuestion}
               maxLength={300}
@@ -126,22 +140,29 @@ export function MobilePollCreatorModal({
                 <TextInput
                   style={[styles.input, { flex: 1 }]}
                   placeholder={`Вариант ${idx + 1}`}
-                  placeholderTextColor={COLORS.textDim}
+                  placeholderTextColor={colors.textDim}
                   value={opt}
                   onChangeText={(v) => handleOptionChange(idx, v)}
                   maxLength={140}
                 />
                 {options.length > 2 && (
-                  <Pressable style={styles.removeBtn} onPress={() => handleRemoveOption(idx)}>
-                    <Ionicons name="trash-outline" size={18} color={COLORS.danger} />
+                  <Pressable
+                    hitSlop={8}
+                    style={({ pressed }) => [styles.removeBtn, pressed && { opacity: 0.72 }]}
+                    onPress={() => handleRemoveOption(idx)}
+                  >
+                    <Ionicons name="trash-outline" size={18} color={colors.danger} />
                   </Pressable>
                 )}
               </View>
             ))}
 
             {options.length < 10 && (
-              <Pressable style={styles.addOptionBtn} onPress={handleAddOption}>
-                <Ionicons name="add-circle-outline" size={18} color={COLORS.primary} />
+              <Pressable
+                style={({ pressed }) => [styles.addOptionBtn, pressed && { opacity: 0.72 }]}
+                onPress={handleAddOption}
+              >
+                <Ionicons name="add-circle-outline" size={18} color={colors.primary} />
                 <Text style={styles.addOptionText}>Добавить вариант</Text>
               </Pressable>
             )}
@@ -151,7 +172,7 @@ export function MobilePollCreatorModal({
               <Switch
                 value={allowMultiple}
                 onValueChange={setAllowMultiple}
-                trackColor={{ false: COLORS.surfaceAlt, true: COLORS.primary }}
+                trackColor={{ false: colors.surfaceAlt, true: colors.primary }}
               />
             </View>
 
@@ -160,13 +181,17 @@ export function MobilePollCreatorModal({
               <Switch
                 value={isAnonymous}
                 onValueChange={setIsAnonymous}
-                trackColor={{ false: COLORS.surfaceAlt, true: COLORS.primary }}
+                trackColor={{ false: colors.surfaceAlt, true: colors.primary }}
               />
             </View>
           </ScrollView>
 
           <Pressable
-            style={[styles.submitBtn, !canSubmit && { opacity: 0.45 }]}
+            style={({ pressed }) => [
+              styles.submitBtn,
+              !canSubmit && { opacity: 0.45 },
+              pressed && { opacity: 0.72 },
+            ]}
             disabled={!canSubmit}
             onPress={() => void handleCreate()}
           >
@@ -180,74 +205,75 @@ export function MobilePollCreatorModal({
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.65)",
-    justifyContent: "flex-end",
-  },
-  card: {
-    backgroundColor: COLORS.surface,
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    padding: 16,
-    maxHeight: "86%",
-  },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 12,
-  },
-  title: { color: COLORS.text, fontSize: 17, fontWeight: "700" },
-  errBanner: {
-    backgroundColor: "rgba(244,63,94,0.2)",
-    borderRadius: 8,
-    padding: 8,
-    marginBottom: 10,
-  },
-  errText: { color: "#fecdd3", fontSize: 12 },
-  label: { color: COLORS.textMuted, fontSize: 12, fontWeight: "600", marginBottom: 6 },
-  input: {
-    backgroundColor: COLORS.surfaceAlt,
-    color: COLORS.text,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 14,
-  },
-  optionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    marginBottom: 8,
-  },
-  removeBtn: {
-    padding: 8,
-  },
-  addOptionBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingVertical: 8,
-    marginBottom: 8,
-  },
-  addOptionText: { color: COLORS.primary, fontSize: 13, fontWeight: "600" },
-  switchRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingVertical: 8,
-    borderTopWidth: 1,
-    borderTopColor: COLORS.surfaceBorder,
-  },
-  switchLabel: { color: COLORS.text, fontSize: 14 },
-  submitBtn: {
-    marginTop: 12,
-    backgroundColor: COLORS.primary,
-    borderRadius: 12,
-    paddingVertical: 12,
-    alignItems: "center",
-  },
-  submitText: { color: "#fff", fontSize: 14, fontWeight: "700" },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    backdrop: {
+      flex: 1,
+      backgroundColor: colors.backdrop,
+      justifyContent: "flex-end",
+    },
+    card: {
+      backgroundColor: colors.surface,
+      borderTopLeftRadius: 20,
+      borderTopRightRadius: 20,
+      padding: 16,
+      maxHeight: "86%",
+    },
+    header: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: 12,
+    },
+    title: { color: colors.text, fontSize: 17, fontWeight: "700" },
+    errBanner: {
+      backgroundColor: colors.dangerSurface,
+      borderRadius: 8,
+      padding: 8,
+      marginBottom: 10,
+    },
+    errText: { color: colors.dangerText, fontSize: 12 },
+    label: { color: colors.textMuted, fontSize: 12, fontWeight: "600", marginBottom: 6 },
+    input: {
+      backgroundColor: colors.surfaceAlt,
+      color: colors.text,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 9,
+      fontSize: 14,
+    },
+    optionRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      marginBottom: 8,
+    },
+    removeBtn: {
+      padding: 8,
+    },
+    addOptionBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      paddingVertical: 8,
+      marginBottom: 8,
+    },
+    addOptionText: { color: colors.primary, fontSize: 13, fontWeight: "600" },
+    switchRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      paddingVertical: 8,
+      borderTopWidth: 1,
+      borderTopColor: colors.surfaceBorder,
+    },
+    switchLabel: { color: colors.text, fontSize: 14 },
+    submitBtn: {
+      marginTop: 12,
+      backgroundColor: colors.primary,
+      borderRadius: 12,
+      paddingVertical: 12,
+      alignItems: "center",
+    },
+    submitText: { color: "#fff", fontSize: 14, fontWeight: "700" },
+  });

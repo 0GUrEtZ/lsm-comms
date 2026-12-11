@@ -26,10 +26,13 @@ export interface LsmDesktopBridge {
   checkForUpdates?: () => Promise<unknown>;
   openUpdater?: () => void;
   setCallActive?: (active: boolean) => void;
+  setTheme?: (theme: "dark" | "light") => void;
   dismissIncomingCall?: () => void;
   onOpenConversation?: (cb: (conversationId: string) => void) => () => void;
   onSystemResumed?: (cb: () => void) => () => void;
 }
+
+export type DesktopBridge = LsmDesktopBridge;
 
 declare global {
   interface Window {

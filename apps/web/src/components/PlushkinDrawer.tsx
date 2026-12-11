@@ -515,7 +515,7 @@ export function PlushkinDrawer({
   return (
     <aside
       data-testid="plushkin-drawer"
-      className="flex h-full w-full max-w-full sm:w-[376px] sm:shrink-0 min-w-0 flex-col overflow-hidden border-l border-white/10 bg-[#111827]/95 text-zinc-100 backdrop-blur-xl"
+      className="flex h-full w-full max-w-full sm:w-[376px] sm:shrink-0 min-w-0 flex-col overflow-hidden border-l border-white/10 bg-[#17212b]/98 text-slate-100 backdrop-blur-xl"
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3 shrink-0 min-w-0">
@@ -630,7 +630,7 @@ export function PlushkinDrawer({
                       data-testid="plushkin-agent-select"
                       value={effectiveAgentId}
                       onChange={(e) => setSelectedAgentId(e.target.value)}
-                      className="h-8 w-full min-w-0 rounded-lg border border-white/10 bg-black/30 px-2.5 text-xs text-zinc-200"
+                      className="h-8 w-full min-w-0 rounded-lg border border-white/10 bg-[#242f3d] px-2.5 text-xs text-slate-100"
                     >
                       {agents.map((a) => (
                         <option key={a.id} value={a.id}>
@@ -776,7 +776,7 @@ export function PlushkinDrawer({
                       data-testid="client-stt-mode-select"
                       value={sttMode === "whisper_local" ? "server_vad" : sttMode}
                       onChange={(e) => onChangeSttMode(e.target.value as ClientSttMode)}
-                      className="h-7 w-full min-w-0 rounded-md border border-white/10 bg-zinc-900 px-2 text-[11px] text-zinc-200 focus:border-violet-400/50 focus:outline-none"
+                      className="h-7 w-full min-w-0 rounded-md border border-white/10 bg-[#242f3d] px-2 text-[11px] text-slate-100 focus:border-violet-400/50 focus:outline-none"
                     >
                       <option value="auto">Авто (Серверный STT)</option>
                       <option value="server_vad">Серверный STT (VAD)</option>
@@ -824,7 +824,7 @@ export function PlushkinDrawer({
                             void onChangeVoice(preset.engine, preset.id);
                           }
                         }}
-                        className="h-7 w-full min-w-0 rounded-md border border-white/10 bg-zinc-900 px-2 text-[11px] text-zinc-200 disabled:opacity-50 focus:border-violet-400/50 focus:outline-none"
+                        className="h-7 w-full min-w-0 rounded-md border border-white/10 bg-[#242f3d] px-2 text-[11px] text-slate-100 disabled:opacity-50 focus:border-violet-400/50 focus:outline-none"
                       >
                         {!activeVoicePreset && ttsVoice && (
                           <option value="">{ttsVoice}</option>
@@ -1442,7 +1442,7 @@ export function PlushkinDrawer({
                   value={transcriptQuery}
                   onChange={(e) => setTranscriptQuery(e.target.value)}
                   placeholder="Поиск по спикеру или фразе..."
-                  className="h-8 w-full min-w-0 rounded-xl border border-white/10 bg-white/[0.05] pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-400/50 focus:outline-none"
+                  className="h-8 w-full min-w-0 rounded-xl border border-white/10 bg-[#242f3d]/70 pl-8 pr-7 text-xs text-slate-100 placeholder:text-slate-400 focus:border-violet-400/50 focus:outline-none"
                 />
                 {transcriptQuery && (
                   <button
@@ -1514,7 +1514,7 @@ export function PlushkinDrawer({
       {/* Direct utterance / command composer (always pinned for instant commands) */}
       <form
         onSubmit={(e) => void handleSubmit(e, true)}
-        className="border-t border-white/10 p-3 bg-black/20 shrink-0"
+        className="border-t border-white/10 p-3 bg-[#131c26]/80 shrink-0"
       >
         <div className="flex items-center gap-2 min-w-0">
           <input
@@ -1523,7 +1523,7 @@ export function PlushkinDrawer({
             value={commandInput}
             onChange={(e) => setCommandInput(e.target.value)}
             placeholder="Плюшкин, поставь запись / замьють / создай задачу..."
-            className="h-9 flex-1 min-w-0 rounded-xl border border-white/10 bg-white/[0.06] px-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-violet-400/50 focus:outline-none"
+            className="h-9 flex-1 min-w-0 rounded-xl border border-white/10 bg-[#242f3d] px-3 text-xs text-slate-100 placeholder:text-slate-400 focus:border-violet-400/50 focus:outline-none"
           />
           <button
             type="submit"

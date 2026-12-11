@@ -24,10 +24,13 @@ export interface DisplayLike {
   workArea?: DisplayRect;
 }
 
+export type DesktopTheme = "dark" | "light";
+
 export interface DesktopConfig {
   serverUrl: string;
   minimizeToTray: boolean;
   windowBounds: WindowBounds;
+  theme: DesktopTheme;
 }
 
 const DEFAULT_CONFIG: DesktopConfig = {
@@ -37,7 +40,12 @@ const DEFAULT_CONFIG: DesktopConfig = {
     width: 1280,
     height: 820,
   },
+  theme: "dark",
 };
+
+export function normalizeDesktopTheme(value: unknown): DesktopTheme {
+  return value === "light" ? "light" : "dark";
+}
 
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -104,6 +112,7 @@ export function loadConfig(): DesktopConfig {
         ? stored.minimizeToTray
         : DEFAULT_CONFIG.minimizeToTray,
     windowBounds,
+    theme: normalizeDesktopTheme(stored.theme),
   };
 }
 

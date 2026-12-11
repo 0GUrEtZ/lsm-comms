@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   CalendarClock,
   Check,
@@ -39,6 +39,7 @@ import {
 } from "@lsm/shared";
 import { api } from "../api";
 import { getAvatarGradient, getInitials, getTagBadgeClass } from "../lib/uiHelpers";
+import { useModalA11y } from "../lib/useModalA11y";
 import { ExchangeContactInput } from "./ExchangeContactInput";
 import {
   AvailabilityStatusStrip,
@@ -312,6 +313,15 @@ export function MeetingModal({
   onSubmit,
 }: MeetingModalProps) {
   const isEdit = Boolean(initialMeeting);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open,
+    onClose: () => {
+      if (!busy) onClose();
+    },
+    containerRef: dialogRef,
+  });
   const browserTz = useMemo(() => getBrowserTimezone(), []);
   const timezoneOptions = useMemo(() => {
     const set = new Set<string>([browserTz, ...COMMON_TIMEZONES]);
@@ -468,15 +478,6 @@ export function MeetingModal({
     browserTz,
     currentUserId,
   ]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, busy, onClose]);
 
   const builtRecurrence = useMemo<MeetingRecurrenceRule | null>(() => {
     if (!isScheduled || recurrencePreset === "none") return null;
@@ -753,7 +754,8 @@ export function MeetingModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#060b12]/80 p-3 sm:p-5 backdrop-blur-sm"
     >
       <div
-        className={`flex max-h-[92vh] w-full flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl transition-[max-width] duration-200 ${
+        ref={dialogRef}
+        className={`animate-lsm-pop flex max-h-[92vh] w-full flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl transition-[max-width] duration-200 ${
           activeTab === "assistant" && isScheduled ? "max-w-5xl" : "max-w-2xl"
         }`}
       >

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   CalendarDays,
@@ -22,6 +22,7 @@ import {
   type ExchangeAuthType,
 } from "@lsm/shared";
 import { api } from "../api";
+import { useModalA11y } from "../lib/useModalA11y";
 
 export interface ExchangeSettingsModalProps {
   open: boolean;
@@ -70,6 +71,15 @@ export function ExchangeSettingsModal({
   const [feedLoading, setFeedLoading] = useState(false);
   const [rotatingFeed, setRotatingFeed] = useState(false);
   const [copiedField, setCopiedField] = useState<"webcal" | "https" | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open,
+    onClose: () => {
+      if (!saving && !testing) onClose();
+    },
+    containerRef: dialogRef,
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -110,15 +120,6 @@ export function ExchangeSettingsModal({
       setSyncMailEnabled(true);
     }
   }, [open, account, userEmail]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving && !testing) onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, saving, testing, onClose]);
 
   if (!open) return null;
 
@@ -255,7 +256,10 @@ export function ExchangeSettingsModal({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#060b12]/80 p-3 sm:p-5 backdrop-blur-sm"
     >
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl">
+      <div
+        ref={dialogRef}
+        className="animate-lsm-pop flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] text-slate-100 shadow-2xl"
+      >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-white/[0.06] bg-[#131c26] px-5 py-4 shrink-0">
           <div className="flex min-w-0 items-center gap-3">

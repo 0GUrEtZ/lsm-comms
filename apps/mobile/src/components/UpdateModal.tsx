@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   AppState,
@@ -10,7 +10,7 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { COLORS } from "../theme";
+import { useAppTheme, type ThemePalette } from "../theme";
 import type { ClientReleaseDTO } from "../types";
 import {
   canInstallPackages,
@@ -51,6 +51,8 @@ export function UpdateModal({
   mandatory,
   onDismiss,
 }: UpdateModalProps) {
+  const { colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [phase, setPhase] = useState<ModalPhase>("available");
   const [progress, setProgress] = useState<DownloadProgress>({
     downloadedBytes: 0,
@@ -214,7 +216,11 @@ export function UpdateModal({
 
           <View style={styles.actions}>
             {!mandatory && phase !== "downloading" && (
-              <Pressable testID="update-later-btn" style={styles.secondaryBtn} onPress={onDismiss}>
+              <Pressable
+                testID="update-later-btn"
+                style={({ pressed }) => [styles.secondaryBtn, pressed && { opacity: 0.72 }]}
+                onPress={onDismiss}
+              >
                 <Text style={styles.secondaryBtnText}>Позже</Text>
               </Pressable>
             )}
@@ -222,7 +228,7 @@ export function UpdateModal({
             {(phase === "available" || phase === "error") && (
               <Pressable
                 testID="update-download-btn"
-                style={styles.primaryBtn}
+                style={({ pressed }) => [styles.primaryBtn, pressed && { opacity: 0.72 }]}
                 onPress={() => void handleDownloadAndInstall()}
               >
                 <Text style={styles.primaryBtnText}>
@@ -240,7 +246,7 @@ export function UpdateModal({
             {phase === "permission_needed" && (
               <Pressable
                 testID="update-permission-btn"
-                style={styles.primaryBtn}
+                style={({ pressed }) => [styles.primaryBtn, pressed && { opacity: 0.72 }]}
                 onPress={() => void handleOpenPermSettings()}
               >
                 <Text style={styles.primaryBtnText}>Открыть настройки Android</Text>
@@ -250,7 +256,7 @@ export function UpdateModal({
             {phase === "ready" && (
               <Pressable
                 testID="update-install-btn"
-                style={styles.successBtn}
+                style={({ pressed }) => [styles.successBtn, pressed && { opacity: 0.72 }]}
                 onPress={() => void handleInstallReady()}
               >
                 <Text style={styles.primaryBtnText}>Установить обновление</Text>
@@ -263,107 +269,108 @@ export function UpdateModal({
   );
 }
 
-const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.72)",
-    justifyContent: "center",
-    padding: 20,
-  },
-  card: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 18,
-    padding: 18,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-    gap: 12,
-  },
-  header: { flexDirection: "row", alignItems: "center", gap: 12 },
-  iconWrap: {
-    width: 44,
-    height: 44,
-    borderRadius: 12,
-    backgroundColor: COLORS.primary,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  title: { color: COLORS.text, fontSize: 17, fontWeight: "700" },
-  subtitle: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
-  badges: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  badge: {
-    backgroundColor: "rgba(51,144,236,0.16)",
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-  },
-  badgeText: { color: "#7dd3fc", fontSize: 11, fontWeight: "600" },
-  badgeWarn: { backgroundColor: "rgba(245,158,11,0.18)" },
-  badgeWarnText: { color: "#fcd34d" },
-  badgeOk: { backgroundColor: "rgba(16,185,129,0.18)" },
-  badgeOkText: { color: "#6ee7b7" },
-  notesBox: {
-    maxHeight: 140,
-    backgroundColor: COLORS.bg,
-    borderRadius: 10,
-    padding: 10,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  notesText: { color: COLORS.text, fontSize: 12, lineHeight: 18 },
-  progressWrap: { gap: 6 },
-  progressHeader: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
-  progressLabel: { color: COLORS.textMuted, fontSize: 11 },
-  bar: {
-    height: 8,
-    borderRadius: 999,
-    backgroundColor: COLORS.surfaceAlt,
-    overflow: "hidden",
-  },
-  barFill: {
-    height: "100%",
-    backgroundColor: COLORS.primary,
-  },
-  infoBox: {
-    backgroundColor: "rgba(51,144,236,0.14)",
-    borderRadius: 10,
-    padding: 10,
-    borderWidth: 1,
-    borderColor: "rgba(51,144,236,0.35)",
-  },
-  infoText: { color: "#bae6fd", fontSize: 12, lineHeight: 17 },
-  errorBox: {
-    backgroundColor: "rgba(244,63,94,0.16)",
-    borderRadius: 10,
-    padding: 10,
-    borderWidth: 1,
-    borderColor: "rgba(244,63,94,0.35)",
-  },
-  errorText: { color: "#fecdd3", fontSize: 12 },
-  actions: { flexDirection: "row", gap: 8, justifyContent: "flex-end", marginTop: 4 },
-  primaryBtn: {
-    flex: 1,
-    backgroundColor: COLORS.primary,
-    borderRadius: 10,
-    paddingVertical: 11,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  successBtn: {
-    flex: 1,
-    backgroundColor: COLORS.success,
-    borderRadius: 10,
-    paddingVertical: 11,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  primaryBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
-  secondaryBtn: {
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 11,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  secondaryBtnText: { color: COLORS.text, fontSize: 13, fontWeight: "600" },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    backdrop: {
+      flex: 1,
+      backgroundColor: colors.backdrop,
+      justifyContent: "center",
+      padding: 20,
+    },
+    card: {
+      backgroundColor: colors.surface,
+      borderRadius: 18,
+      padding: 18,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 12,
+    },
+    header: { flexDirection: "row", alignItems: "center", gap: 12 },
+    iconWrap: {
+      width: 44,
+      height: 44,
+      borderRadius: 12,
+      backgroundColor: colors.primary,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    title: { color: colors.text, fontSize: 17, fontWeight: "700" },
+    subtitle: { color: colors.textMuted, fontSize: 12, marginTop: 2 },
+    badges: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+    badge: {
+      backgroundColor: colors.primarySurface,
+      borderRadius: 999,
+      paddingHorizontal: 10,
+      paddingVertical: 3,
+    },
+    badgeText: { color: colors.infoText, fontSize: 11, fontWeight: "600" },
+    badgeWarn: { backgroundColor: colors.warningSurface },
+    badgeWarnText: { color: colors.warningText },
+    badgeOk: { backgroundColor: colors.successSurface },
+    badgeOkText: { color: colors.successText },
+    notesBox: {
+      maxHeight: 140,
+      backgroundColor: colors.bg,
+      borderRadius: 10,
+      padding: 10,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    notesText: { color: colors.text, fontSize: 12, lineHeight: 18 },
+    progressWrap: { gap: 6 },
+    progressHeader: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
+    progressLabel: { color: colors.textMuted, fontSize: 11 },
+    bar: {
+      height: 8,
+      borderRadius: 999,
+      backgroundColor: colors.surfaceAlt,
+      overflow: "hidden",
+    },
+    barFill: {
+      height: "100%",
+      backgroundColor: colors.primary,
+    },
+    infoBox: {
+      backgroundColor: colors.infoSurface,
+      borderRadius: 10,
+      padding: 10,
+      borderWidth: 1,
+      borderColor: colors.infoBorder,
+    },
+    infoText: { color: colors.infoText, fontSize: 12, lineHeight: 17 },
+    errorBox: {
+      backgroundColor: colors.dangerSurface,
+      borderRadius: 10,
+      padding: 10,
+      borderWidth: 1,
+      borderColor: colors.dangerBorder,
+    },
+    errorText: { color: colors.dangerText, fontSize: 12 },
+    actions: { flexDirection: "row", gap: 8, justifyContent: "flex-end", marginTop: 4 },
+    primaryBtn: {
+      flex: 1,
+      backgroundColor: colors.primary,
+      borderRadius: 10,
+      paddingVertical: 11,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    successBtn: {
+      flex: 1,
+      backgroundColor: colors.success,
+      borderRadius: 10,
+      paddingVertical: 11,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    primaryBtnText: { color: "#fff", fontSize: 13, fontWeight: "700" },
+    secondaryBtn: {
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 10,
+      paddingHorizontal: 16,
+      paddingVertical: 11,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    secondaryBtnText: { color: colors.text, fontSize: 13, fontWeight: "600" },
+  });

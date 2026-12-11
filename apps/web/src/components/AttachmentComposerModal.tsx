@@ -6,6 +6,7 @@ import {
   isPreviewableImage,
   type PhotoUploadQuality,
 } from "../lib/imageUpload";
+import { useModalA11y } from "../lib/useModalA11y";
 
 export interface PendingAttachmentItem {
   id: string;
@@ -47,6 +48,16 @@ export function AttachmentComposerModal({
   const [dimensionsMap, setDimensionsMap] = useState<Record<string, { width: number; height: number }>>({});
   const addMoreInputRef = useRef<HTMLInputElement>(null);
   const captionInputRef = useRef<HTMLTextAreaElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open: true,
+    onClose: () => {
+      if (!submitting) onClose();
+    },
+    containerRef: dialogRef,
+    initialFocusRef: captionInputRef,
+  });
 
   const [previewUrls, setPreviewUrls] = useState<Array<string | null>>([]);
 
@@ -97,20 +108,6 @@ export function AttachmentComposerModal({
     };
   }, [files]);
 
-  useEffect(() => {
-    captionInputRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !submitting) {
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, submitting]);
-
   const hasCompressibleImage = items.some((i) => i.compressible);
   const allImages = items.length > 0 && items.every((i) => i.isImage);
   const totalBytes = items.reduce((acc, item) => acc + item.file.size, 0);
@@ -139,14 +136,18 @@ export function AttachmentComposerModal({
   return (
     <div
       data-testid="attachment-composer-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label={modalTitle}
       onClick={() => {
         if (!submitting) onClose();
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
     >
       <div
+        ref={dialogRef}
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
+        className="animate-lsm-pop flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17212b] text-slate-100 shadow-2xl"
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-white/[0.07] px-4 py-3">

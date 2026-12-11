@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import Constants, { ExecutionEnvironment } from "expo-constants";
 import * as Notifications from "expo-notifications";
@@ -11,7 +11,7 @@ import {
   saveNoiseSuppressionMode,
   type MobileNoiseSuppressionMode,
 } from "../storage";
-import { COLORS, getAvatarColor, getInitials } from "../theme";
+import { getAvatarColor, getInitials, useAppTheme, type ThemeMode, type ThemePalette } from "../theme";
 import {
   findMobileTtsVoicePreset,
   getDefaultMobileVoiceForEngine,
@@ -41,6 +41,8 @@ export function SettingsScreen({
   onCheckForUpdates,
   onLogout,
 }: SettingsScreenProps) {
+  const { mode, setMode, colors } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [urlInput, setUrlInput] = useState(serverUrl);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
@@ -323,12 +325,63 @@ export function SettingsScreen({
               </Text>
             </View>
             <View style={[styles.connBadge, !socketConnected && styles.connBadgeOff]}>
-              <Text style={styles.connText}>
+              <Text style={[styles.connText, !socketConnected && styles.connTextOff]}>
                 {socketConnected ? "Socket.IO подключен" : "Переподключение..."}
               </Text>
             </View>
           </View>
         </View>
+      </View>
+
+      <View style={styles.section}>
+        <Text style={styles.sectionTitle}>Тема оформления</Text>
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          {(
+            [
+              { id: "dark", label: "Тёмная", icon: "moon-outline" },
+              { id: "light", label: "Светлая", icon: "sunny-outline" },
+            ] as const
+          ).map((item) => {
+            const active = mode === item.id;
+            return (
+              <Pressable
+                key={item.id}
+                testID={`settings-theme-${item.id}`}
+                style={({ pressed }) => [
+                  styles.secondaryBtn,
+                  {
+                    flex: 1,
+                    paddingVertical: 10,
+                    backgroundColor: active ? colors.primarySurface : colors.bg,
+                    borderWidth: 1,
+                    borderColor: active ? colors.primary : colors.surfaceBorder,
+                  },
+                  pressed && { opacity: 0.72 },
+                ]}
+                onPress={() => setMode(item.id as ThemeMode)}
+              >
+                <Ionicons
+                  name={item.icon}
+                  size={16}
+                  color={active ? colors.primary : colors.textMuted}
+                />
+                <Text
+                  style={[
+                    styles.secondaryBtnText,
+                    { color: active ? colors.primary : colors.text, fontWeight: active ? "700" : "500" },
+                  ]}
+                >
+                  {item.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <Text style={styles.metaText}>
+          {mode === "dark"
+            ? "Тёмная тема снижает нагрузку на глаза при слабом освещении."
+            : "Светлая тема для комфортной работы при ярком свете."}
+        </Text>
       </View>
 
       <View style={styles.section}>
@@ -341,7 +394,11 @@ export function SettingsScreen({
           autoCorrect={false}
         />
         <Pressable
-          style={[styles.primaryBtn, busy && { opacity: 0.6 }]}
+          style={({ pressed }) => [
+            styles.primaryBtn,
+            busy && { opacity: 0.6 },
+            pressed && { opacity: 0.72 },
+          ]}
           disabled={busy}
           onPress={() => void handleSaveUrl()}
         >
@@ -364,22 +421,24 @@ export function SettingsScreen({
               <Pressable
                 key={item.id}
                 testID={`settings-ns-${item.id}`}
-                style={[
+                style={({ pressed }) => [
                   styles.secondaryBtn,
                   {
                     flex: 1,
                     paddingVertical: 9,
                     paddingHorizontal: 6,
-                    backgroundColor: active ? "rgba(16,185,129,0.2)" : COLORS.bg,
-                    borderColor: active ? "rgba(52,211,153,0.65)" : COLORS.surfaceBorder,
+                    backgroundColor: active ? colors.successSurface : colors.bg,
+                    borderWidth: 1,
+                    borderColor: active ? colors.success : colors.surfaceBorder,
                   },
+                  pressed && { opacity: 0.72 },
                 ]}
                 onPress={() => void handleSelectNoiseMode(item.id)}
               >
                 <Text
                   style={[
                     styles.secondaryBtnText,
-                    { fontSize: 12, color: active ? "#6ee7b7" : COLORS.text },
+                    { fontSize: 12, color: active ? colors.successText : colors.text },
                   ]}
                 >
                   {item.label}
@@ -400,11 +459,11 @@ export function SettingsScreen({
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Устройство и уведомления</Text>
         <Pressable
-          style={styles.secondaryBtn}
+          style={({ pressed }) => [styles.secondaryBtn, pressed && { opacity: 0.72 }]}
           disabled={busy}
           onPress={() => void handleRegisterDevice()}
         >
-          <Ionicons name="notifications-outline" size={18} color={COLORS.text} />
+          <Ionicons name="notifications-outline" size={18} color={colors.text} />
           <Text style={styles.secondaryBtnText}>Зарегистрировать устройство на сервере</Text>
         </Pressable>
         {statusMsg && <Text style={styles.statusMsg}>{statusMsg}</Text>}
@@ -428,15 +487,16 @@ export function SettingsScreen({
                 <Pressable
                   key={eng.id}
                   testID={`settings-tts-engine-${eng.id}`}
-                  style={[
+                  style={({ pressed }) => [
                     styles.secondaryBtn,
                     {
                       paddingVertical: 7,
                       paddingHorizontal: 10,
-                      backgroundColor: active ? "rgba(124,58,237,0.28)" : COLORS.bg,
+                      backgroundColor: active ? colors.violetSurface : colors.bg,
                       borderWidth: 1,
-                      borderColor: active ? "#a78bfa" : COLORS.surfaceBorder,
+                      borderColor: active ? colors.violet : colors.surfaceBorder,
                     },
+                    pressed && { opacity: 0.72 },
                   ]}
                   onPress={() => {
                     const nextEng = eng.id as TtsEngine;
@@ -454,7 +514,7 @@ export function SettingsScreen({
                   <Text
                     style={[
                       styles.secondaryBtnText,
-                      { fontSize: 11.5, color: active ? "#ede9fe" : COLORS.text },
+                      { fontSize: 11.5, color: active ? colors.violetText : colors.text },
                     ]}
                   >
                     {eng.label}
@@ -475,22 +535,23 @@ export function SettingsScreen({
                 <Pressable
                   key={v.id}
                   testID={`settings-tts-voice-${v.id}`}
-                  style={[
+                  style={({ pressed }) => [
                     styles.secondaryBtn,
                     {
                       paddingVertical: 7,
                       paddingHorizontal: 10,
-                      backgroundColor: selected ? "rgba(16,185,129,0.2)" : COLORS.bg,
+                      backgroundColor: selected ? colors.successSurface : colors.bg,
                       borderWidth: 1,
-                      borderColor: selected ? "rgba(52,211,153,0.65)" : COLORS.surfaceBorder,
+                      borderColor: selected ? colors.success : colors.surfaceBorder,
                     },
+                    pressed && { opacity: 0.72 },
                   ]}
                   onPress={() => setTtsVoice(v.id)}
                 >
                   <Text
                     style={[
                       styles.secondaryBtnText,
-                      { fontSize: 11.5, color: selected ? "#a7f3d0" : COLORS.text },
+                      { fontSize: 11.5, color: selected ? colors.successText : colors.text },
                     ]}
                   >
                     {v.shortLabel}
@@ -512,15 +573,25 @@ export function SettingsScreen({
 
           <View style={{ flexDirection: "row", gap: 8 }}>
             <Pressable
-              style={[styles.secondaryBtn, { flex: 1 }, ttsBusy && { opacity: 0.5 }]}
+              style={({ pressed }) => [
+                styles.secondaryBtn,
+                { flex: 1 },
+                ttsBusy && { opacity: 0.5 },
+                pressed && { opacity: 0.72 },
+              ]}
               disabled={ttsBusy}
               onPress={() => void handlePreviewTtsVoice()}
             >
-              <Ionicons name="volume-high-outline" size={17} color="#c4b5fd" />
+              <Ionicons name="volume-high-outline" size={17} color={colors.violetText} />
               <Text style={styles.secondaryBtnText}>Прослушать</Text>
             </Pressable>
             <Pressable
-              style={[styles.primaryBtn, { flex: 1 }, ttsBusy && { opacity: 0.5 }]}
+              style={({ pressed }) => [
+                styles.primaryBtn,
+                { flex: 1 },
+                ttsBusy && { opacity: 0.5 },
+                pressed && { opacity: 0.72 },
+              ]}
               disabled={ttsBusy}
               onPress={() => void handleSaveTtsVoice()}
             >
@@ -541,7 +612,7 @@ export function SettingsScreen({
                 !aiPool.available && styles.connBadgeOff,
               ]}
             >
-              <Text style={styles.connText}>
+              <Text style={[styles.connText, !aiPool.available && styles.connTextOff]}>
                 {aiPool.available ? "Онлайн" : "Оффлайн"}
               </Text>
             </View>
@@ -554,15 +625,25 @@ export function SettingsScreen({
           {aiPool.available && (
             <View style={{ flexDirection: "row", gap: 8 }}>
               <Pressable
-                style={[styles.secondaryBtn, { flex: 1 }, poolBusy && { opacity: 0.5 }]}
+                style={({ pressed }) => [
+                  styles.secondaryBtn,
+                  { flex: 1 },
+                  poolBusy && { opacity: 0.5 },
+                  pressed && { opacity: 0.72 },
+                ]}
                 disabled={poolBusy || aiPool.activeWorkers <= aiPool.minWorkers}
                 onPress={() => void handleScalePool("scale_down")}
               >
-                <Ionicons name="remove-circle-outline" size={18} color={COLORS.text} />
+                <Ionicons name="remove-circle-outline" size={18} color={colors.text} />
                 <Text style={styles.secondaryBtnText}>-1 воркер</Text>
               </Pressable>
               <Pressable
-                style={[styles.primaryBtn, { flex: 1 }, poolBusy && { opacity: 0.5 }]}
+                style={({ pressed }) => [
+                  styles.primaryBtn,
+                  { flex: 1 },
+                  poolBusy && { opacity: 0.5 },
+                  pressed && { opacity: 0.72 },
+                ]}
                 disabled={poolBusy || aiPool.activeWorkers >= aiPool.maxWorkers}
                 onPress={() => void handleScalePool("scale_up")}
               >
@@ -577,16 +658,20 @@ export function SettingsScreen({
         <Text style={styles.metaText}>Версия приложения: LSM.Comms Mobile {appVersion}</Text>
         <Pressable
           testID="settings-check-updates-btn"
-          style={styles.secondaryBtn}
+          style={({ pressed }) => [styles.secondaryBtn, pressed && { opacity: 0.72 }]}
           disabled={busy}
           onPress={() => void handleCheckUpdates()}
         >
-          <Ionicons name="cloud-download-outline" size={18} color={COLORS.primary} />
+          <Ionicons name="cloud-download-outline" size={18} color={colors.primary} />
           <Text style={styles.secondaryBtnText}>Проверить обновления</Text>
         </Pressable>
         {updateStatusMsg && <Text style={styles.statusMsg}>{updateStatusMsg}</Text>}
-        <Pressable testID="settings-logout-btn" style={styles.logoutBtn} onPress={onLogout}>
-          <Ionicons name="log-out-outline" size={18} color="#fecdd3" />
+        <Pressable
+          testID="settings-logout-btn"
+          style={({ pressed }) => [styles.logoutBtn, pressed && { opacity: 0.72 }]}
+          onPress={onLogout}
+        >
+          <Ionicons name="log-out-outline" size={18} color={colors.dangerText} />
           <Text style={styles.logoutText}>Выйти из аккаунта</Text>
         </Pressable>
       </View>
@@ -594,91 +679,93 @@ export function SettingsScreen({
   );
 }
 
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: COLORS.bg },
-  content: { padding: 14, gap: 14 },
-  profileCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 14,
-    backgroundColor: COLORS.surface,
-    borderRadius: 16,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-  },
-  avatar: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  avatarText: { color: "#fff", fontSize: 19, fontWeight: "700" },
-  name: { color: COLORS.text, fontSize: 17, fontWeight: "700" },
-  email: { color: COLORS.textMuted, fontSize: 12, marginTop: 2 },
-  badges: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 8 },
-  roleBadge: {
-    backgroundColor: "rgba(139,92,246,0.2)",
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-  },
-  roleText: { color: "#ddd6fe", fontSize: 10, fontWeight: "600" },
-  connBadge: {
-    backgroundColor: "rgba(16,185,129,0.2)",
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-  },
-  connBadgeOff: { backgroundColor: "rgba(245,158,11,0.2)" },
-  connText: { color: "#a7f3d0", fontSize: 10, fontWeight: "600" },
-  section: {
-    backgroundColor: COLORS.surface,
-    borderRadius: 16,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: COLORS.surfaceBorder,
-    gap: 10,
-  },
-  sectionTitle: { color: COLORS.text, fontSize: 14, fontWeight: "700" },
-  input: {
-    backgroundColor: COLORS.surfaceAlt,
-    color: COLORS.text,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 13,
-  },
-  primaryBtn: {
-    backgroundColor: COLORS.primary,
-    borderRadius: 10,
-    paddingVertical: 11,
-    alignItems: "center",
-  },
-  primaryBtnText: { color: "#fff", fontSize: 13, fontWeight: "600" },
-  secondaryBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: 10,
-    paddingVertical: 11,
-  },
-  secondaryBtnText: { color: COLORS.text, fontSize: 13, fontWeight: "500" },
-  statusMsg: { color: "#7dd3fc", fontSize: 12 },
-  metaText: { color: COLORS.textMuted, fontSize: 12 },
-  logoutBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-    backgroundColor: "rgba(244,63,94,0.16)",
-    borderWidth: 1,
-    borderColor: "rgba(244,63,94,0.35)",
-    borderRadius: 10,
-    paddingVertical: 11,
-  },
-  logoutText: { color: "#fecdd3", fontSize: 14, fontWeight: "600" },
-});
+const createStyles = (colors: ThemePalette) =>
+  StyleSheet.create({
+    container: { flex: 1, backgroundColor: colors.bg },
+    content: { padding: 14, gap: 14 },
+    profileCard: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 14,
+      backgroundColor: colors.surface,
+      borderRadius: 16,
+      padding: 16,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    avatar: {
+      width: 56,
+      height: 56,
+      borderRadius: 28,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    avatarText: { color: "#fff", fontSize: 19, fontWeight: "700" },
+    name: { color: colors.text, fontSize: 17, fontWeight: "700" },
+    email: { color: colors.textMuted, fontSize: 12, marginTop: 2 },
+    badges: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 8 },
+    roleBadge: {
+      backgroundColor: colors.violetSurface,
+      borderRadius: 999,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+    },
+    roleText: { color: colors.violetText, fontSize: 10, fontWeight: "600" },
+    connBadge: {
+      backgroundColor: colors.successSurface,
+      borderRadius: 999,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+    },
+    connBadgeOff: { backgroundColor: colors.warningSurface },
+    connText: { color: colors.successText, fontSize: 10, fontWeight: "600" },
+    connTextOff: { color: colors.warningText },
+    section: {
+      backgroundColor: colors.surface,
+      borderRadius: 16,
+      padding: 14,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      gap: 10,
+    },
+    sectionTitle: { color: colors.text, fontSize: 14, fontWeight: "700" },
+    input: {
+      backgroundColor: colors.surfaceAlt,
+      color: colors.text,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      fontSize: 13,
+    },
+    primaryBtn: {
+      backgroundColor: colors.primary,
+      borderRadius: 10,
+      paddingVertical: 11,
+      alignItems: "center",
+    },
+    primaryBtnText: { color: "#fff", fontSize: 13, fontWeight: "600" },
+    secondaryBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 10,
+      paddingVertical: 11,
+    },
+    secondaryBtnText: { color: colors.text, fontSize: 13, fontWeight: "500" },
+    statusMsg: { color: colors.infoText, fontSize: 12 },
+    metaText: { color: colors.textMuted, fontSize: 12 },
+    logoutBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+      backgroundColor: colors.dangerSurface,
+      borderWidth: 1,
+      borderColor: colors.dangerBorder,
+      borderRadius: 10,
+      paddingVertical: 11,
+    },
+    logoutText: { color: colors.dangerText, fontSize: 14, fontWeight: "600" },
+  });

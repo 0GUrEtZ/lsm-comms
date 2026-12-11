@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Search, Tag, UserPlus, Users, X } from "lucide-react";
 import type { ExchangeEmailAddressDTO, PublicUser } from "@lsm/shared";
 import { getAvatarGradient, getInitials, getTagBadgeClass } from "../../lib/uiHelpers";
+import { useModalA11y } from "../../lib/useModalA11y";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -281,6 +282,9 @@ export function ContactPickerModal({
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [activeTarget, setActiveTarget] = useState<"to" | "cc" | "bcc">(targetField);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({ open, onClose, containerRef: dialogRef });
 
   useEffect(() => {
     if (open) {
@@ -350,8 +354,12 @@ export function ContactPickerModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Выбрать получателей из контактов"
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] shadow-2xl"
+        className="animate-lsm-pop flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#17212b] shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-3.5">
           <div className="flex items-center gap-2">

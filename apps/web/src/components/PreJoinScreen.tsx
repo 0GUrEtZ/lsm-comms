@@ -77,25 +77,25 @@ const MicLevelMeter = memo(function MicLevelMeter({
   return (
     <div
       data-testid="prejoin-mic-meter"
-      className="flex items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-950/70 px-4 py-3"
+      className="flex items-center justify-between gap-4 rounded-xl border border-white/[0.08] bg-[#0e1621]/75 px-4 py-3"
     >
       <div className="flex items-center gap-2.5 min-w-0">
         {enabled && !permissionError ? (
           <Mic
             className={`h-4 w-4 shrink-0 ${
-              audioLevel.isSpeaking ? "text-emerald-400" : "text-zinc-400"
+              audioLevel.isSpeaking ? "text-emerald-400" : "text-slate-400"
             }`}
           />
         ) : (
-          <MicOff className="h-4 w-4 shrink-0 text-zinc-500" />
+          <MicOff className="h-4 w-4 shrink-0 text-slate-400" />
         )}
         <span
           className={`text-xs truncate ${
             permissionError
               ? "text-amber-300"
               : enabled
-                ? "text-zinc-300"
-                : "text-zinc-500"
+                ? "text-slate-200"
+                : "text-slate-400"
           }`}
         >
           {permissionError
@@ -119,7 +119,7 @@ const MicLevelMeter = memo(function MicLevelMeter({
                   ? val > 0.65
                     ? "bg-amber-400"
                     : "bg-emerald-400"
-                  : "bg-zinc-700"
+                  : "bg-[#242f3d]"
               }`}
             />
           );
@@ -586,9 +586,9 @@ export function PreJoinScreen({
   return (
     <div
       data-testid="prejoin-screen"
-      className="min-h-screen w-full bg-zinc-950 text-zinc-100 flex items-center justify-center px-4 py-8"
+      className="min-h-screen w-full bg-[#0e1621] text-slate-100 flex items-center justify-center px-4 py-8"
     >
-      <div className="w-full max-w-5xl rounded-2xl border border-zinc-800 bg-zinc-900/80 p-6 md:p-8 shadow-2xl">
+      <div className="w-full max-w-5xl rounded-2xl border border-white/[0.08] bg-[#17212b]/95 p-6 md:p-8 shadow-2xl">
         {/* Top bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
           <div className="flex items-center gap-3">
@@ -599,13 +599,13 @@ export function PreJoinScreen({
                   await releaseAllPreviewTracks();
                   onBack();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#242f3d] px-3 py-1.5 text-sm text-slate-200 hover:bg-[#2c394a] transition cursor-pointer"
               >
                 <ArrowLeft className="h-4 w-4" />
                 Назад
               </button>
             )}
-            <span className="inline-flex items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
+            <span className="inline-flex items-center gap-2 rounded-full border border-sky-500/30 bg-sky-500/10 px-3 py-1 text-xs font-medium text-sky-300">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
               Только для вас • камера еще не транслируется
             </span>
@@ -618,7 +618,7 @@ export function PreJoinScreen({
                 Включена комната ожидания
               </span>
             )}
-            <span className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-xs text-zinc-400">
+            <span className="rounded-lg border border-white/[0.08] bg-[#0e1621] px-2.5 py-1 font-mono text-xs text-slate-400">
               {meetingSlug}
             </span>
           </div>
@@ -628,7 +628,7 @@ export function PreJoinScreen({
           {/* Left column: video preview, mic meter, background effects */}
           <div className="lg:col-span-7 space-y-4">
             {/* 16:9 Local Video Preview */}
-            <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
+            <div className="lsm-cinema-dark relative aspect-video w-full overflow-hidden rounded-xl border border-white/10 bg-[#0b1119]">
               {config.videoEnabled && !videoPermissionError ? (
                 <video
                   ref={videoElRef}
@@ -640,22 +640,22 @@ export function PreJoinScreen({
                 />
               ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
-                  <div className="flex h-20 w-20 items-center justify-center rounded-full bg-zinc-800 border border-zinc-700 text-2xl font-semibold text-zinc-200">
+                  <div className="flex h-20 w-20 items-center justify-center rounded-full bg-[#1b2735] border border-white/15 text-2xl font-semibold text-slate-200">
                     {config.videoEnabled ? (
-                      <CameraOff className="h-8 w-8 text-zinc-400" />
+                      <CameraOff className="h-8 w-8 text-slate-400" />
                     ) : (
                       avatarInitial
                     )}
                   </div>
-                  <p className="text-sm text-zinc-400">
+                  <p className="text-sm text-slate-400">
                     {videoPermissionError || "Камера выключена"}
                   </p>
                 </div>
               )}
 
               {effectBusy && config.videoEnabled && (
-                <div className="absolute top-3 left-3 inline-flex items-center gap-2 rounded-full bg-zinc-950/80 border border-zinc-700/80 px-3 py-1 text-xs text-zinc-200 backdrop-blur">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                <div className="absolute top-3 left-3 inline-flex items-center gap-2 rounded-full bg-[#0b1119]/85 border border-white/15 px-3 py-1 text-xs text-slate-200 backdrop-blur">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
                   Применяем фон...
                 </div>
               )}
@@ -671,8 +671,8 @@ export function PreJoinScreen({
                   title={config.audioEnabled ? "Выключить микрофон" : "Включить микрофон"}
                   className={`flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition cursor-pointer ${
                     config.audioEnabled
-                      ? "border-zinc-700 bg-zinc-900/90 text-zinc-100 hover:bg-zinc-800"
-                      : "border-red-500/60 bg-red-600 text-white hover:bg-red-500"
+                      ? "border-white/15 bg-[#17212b]/90 text-slate-100 hover:bg-[#242f3d]"
+                      : "border-rose-500/60 bg-rose-600 text-white hover:bg-rose-500"
                   }`}
                 >
                   {config.audioEnabled ? (
@@ -690,8 +690,8 @@ export function PreJoinScreen({
                   title={config.videoEnabled ? "Выключить камеру" : "Включить камеру"}
                   className={`flex h-12 w-12 items-center justify-center rounded-full border shadow-lg transition cursor-pointer ${
                     config.videoEnabled
-                      ? "border-zinc-700 bg-zinc-900/90 text-zinc-100 hover:bg-zinc-800"
-                      : "border-red-500/60 bg-red-600 text-white hover:bg-red-500"
+                      ? "border-white/15 bg-[#17212b]/90 text-slate-100 hover:bg-[#242f3d]"
+                      : "border-rose-500/60 bg-rose-600 text-white hover:bg-rose-500"
                   }`}
                 >
                   {config.videoEnabled ? (
@@ -713,15 +713,15 @@ export function PreJoinScreen({
             {/* Background Effects Panel */}
             <div
               data-testid="prejoin-bg-panel"
-              className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3"
+              className="rounded-xl border border-white/[0.08] bg-[#0e1621]/75 p-4 space-y-3"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-sm font-medium text-zinc-200">
-                  <Sparkles className="h-4 w-4 text-indigo-400" />
+                <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
+                  <Sparkles className="h-4 w-4 text-sky-400" />
                   Фон и размытие
                 </div>
                 {effectBusy && (
-                  <span className="inline-flex items-center gap-1.5 text-xs text-indigo-300">
+                  <span className="inline-flex items-center gap-1.5 text-xs text-sky-300">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     Загрузка эффекта...
                   </span>
@@ -743,8 +743,8 @@ export function PreJoinScreen({
                   }
                   className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                     activeEffect.mode === "none"
-                      ? "border-indigo-500 bg-indigo-600 text-white"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                      ? "border-[#3390ec] bg-[#3390ec] text-white"
+                      : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                   }`}
                 >
                   Без эффекта
@@ -762,8 +762,8 @@ export function PreJoinScreen({
                   }
                   className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                     activeEffect.mode === "blur" && activeEffect.blurRadius <= 14
-                      ? "border-indigo-500 bg-indigo-600 text-white"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                      ? "border-[#3390ec] bg-[#3390ec] text-white"
+                      : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                   }`}
                 >
                   Размытие
@@ -781,8 +781,8 @@ export function PreJoinScreen({
                   }
                   className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                     activeEffect.mode === "blur" && activeEffect.blurRadius > 14
-                      ? "border-indigo-500 bg-indigo-600 text-white"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                      ? "border-[#3390ec] bg-[#3390ec] text-white"
+                      : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                   }`}
                 >
                   Сильное
@@ -793,8 +793,8 @@ export function PreJoinScreen({
                   onClick={() => fileInputRef.current?.click()}
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                     activeEffect.mode === "image" && activeEffect.presetId === "custom"
-                      ? "border-indigo-500 bg-indigo-600 text-white"
-                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+                      ? "border-[#3390ec] bg-[#3390ec] text-white"
+                      : "border-white/10 bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                   }`}
                 >
                   <Upload className="h-3.5 w-3.5" />
@@ -831,8 +831,8 @@ export function PreJoinScreen({
                       }
                       className={`group relative overflow-hidden rounded-lg border text-left transition cursor-pointer ${
                         selected
-                          ? "border-indigo-500 ring-2 ring-indigo-500/40"
-                          : "border-zinc-800 hover:border-zinc-600"
+                          ? "border-[#3390ec] ring-2 ring-sky-500/40"
+                          : "border-white/10 hover:border-white/25"
                       }`}
                     >
                       <img
@@ -841,12 +841,12 @@ export function PreJoinScreen({
                         className="aspect-video w-full object-cover"
                       />
                       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent px-2 py-1">
-                        <span className="block truncate text-[11px] font-medium text-zinc-100">
+                        <span className="block truncate text-[11px] font-medium text-slate-100">
                           {bg.label}
                         </span>
                       </div>
                       {selected && (
-                        <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600 text-white shadow">
+                        <span className="absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#3390ec] text-white shadow">
                           <Check className="h-3 w-3" />
                         </span>
                       )}
@@ -869,8 +869,8 @@ export function PreJoinScreen({
                     }
                     className={`relative h-10 w-16 overflow-hidden rounded-md border transition cursor-pointer ${
                       activeEffect.mode === "image" && activeEffect.presetId === "custom"
-                        ? "border-indigo-500 ring-2 ring-indigo-500/40"
-                        : "border-zinc-700"
+                        ? "border-[#3390ec] ring-2 ring-sky-500/40"
+                        : "border-white/10"
                     }`}
                   >
                     <img
@@ -879,7 +879,7 @@ export function PreJoinScreen({
                       className="h-full w-full object-cover"
                     />
                   </button>
-                  <span className="text-xs text-zinc-400">Загружен свой фон</span>
+                  <span className="text-xs text-slate-400">Загружен свой фон</span>
                 </div>
               )}
 
@@ -895,11 +895,11 @@ export function PreJoinScreen({
           {/* Right column: meeting info, guest name, device selectors, join CTA */}
           <form onSubmit={handleSubmit} className="lg:col-span-5 space-y-5">
             <div>
-              <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-indigo-400 mb-1">
+              <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-sky-400 mb-1">
                 <Video className="h-3.5 w-3.5" />
                 Подготовка к встрече
               </div>
-              <h1 className="text-2xl font-semibold text-zinc-100 break-words">
+              <h1 className="text-2xl font-semibold text-white break-words">
                 {meetingTitle}
               </h1>
             </div>
@@ -908,7 +908,7 @@ export function PreJoinScreen({
               <div className="space-y-1.5">
                 <label
                   htmlFor="prejoin-guest-name"
-                  className="block text-xs font-medium text-zinc-300"
+                  className="block text-xs font-medium text-slate-300"
                 >
                   Ваше имя во встрече
                 </label>
@@ -920,7 +920,7 @@ export function PreJoinScreen({
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="Ваше имя (например, Анна Иванова)"
                   data-testid="prejoin-guest-name"
-                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-xl border border-white/10 bg-[#0e1621] px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
                 />
               </div>
             )}
@@ -928,13 +928,13 @@ export function PreJoinScreen({
             {/* Devices */}
             <div
               data-testid="prejoin-devices"
-              className="space-y-3.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4"
+              className="space-y-3.5 rounded-xl border border-white/[0.08] bg-[#0e1621]/75 p-4"
             >
               {/* Camera selector */}
               <div className="space-y-1">
                 <label
                   htmlFor="prejoin-camera-select"
-                  className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+                  className="flex items-center gap-1.5 text-xs font-medium text-slate-400"
                 >
                   <Camera className="h-3.5 w-3.5" />
                   Камера
@@ -946,7 +946,7 @@ export function PreJoinScreen({
                   onChange={(e) =>
                     setConfig((prev) => ({ ...prev, videoInputDeviceId: e.target.value }))
                   }
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
                 >
                   <option value="">По умолчанию</option>
                   {videoInputs.map((dev, idx) => (
@@ -961,7 +961,7 @@ export function PreJoinScreen({
               <div className="space-y-1">
                 <label
                   htmlFor="prejoin-mic-select"
-                  className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+                  className="flex items-center gap-1.5 text-xs font-medium text-slate-400"
                 >
                   <Mic className="h-3.5 w-3.5" />
                   Микрофон
@@ -973,7 +973,7 @@ export function PreJoinScreen({
                   onChange={(e) =>
                     setConfig((prev) => ({ ...prev, audioInputDeviceId: e.target.value }))
                   }
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
                 >
                   <option value="">По умолчанию</option>
                   {audioInputs.map((dev, idx) => (
@@ -987,17 +987,17 @@ export function PreJoinScreen({
               {/* Noise suppression */}
               <div
                 data-testid="prejoin-noise-suppression-section"
-                className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3"
+                className="space-y-2 rounded-lg border border-white/[0.08] bg-[#17212b]/80 p-3"
               >
                 <div className="flex items-center justify-between">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
                     <AudioLines className="h-3.5 w-3.5 text-emerald-400" />
                     Шумоподавление
                   </span>
                   {noiseBusy ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
                   ) : (
-                    <span className="text-[11px] text-zinc-400">
+                    <span className="text-[11px] text-slate-400">
                       {(config.noiseSuppression?.mode ?? "standard") === "off"
                         ? "Выкл"
                         : (config.noiseSuppression?.mode ?? "standard") === "standard"
@@ -1034,7 +1034,7 @@ export function PreJoinScreen({
                         className={`rounded-lg px-2 py-1.5 text-xs font-medium transition cursor-pointer ${
                           selected
                             ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/50"
-                            : "bg-zinc-800/80 text-zinc-300 hover:bg-zinc-800"
+                            : "bg-[#242f3d] text-slate-300 hover:bg-[#2c394a]"
                         }`}
                       >
                         {item.label}
@@ -1044,7 +1044,7 @@ export function PreJoinScreen({
                 </div>
                 {(config.noiseSuppression?.mode ?? "standard") === "enhanced" && (
                   <div className="space-y-1 pt-0.5">
-                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <div className="flex items-center justify-between text-[11px] text-slate-400">
                       <span>Интенсивность</span>
                       <span className="font-mono text-emerald-300">
                         {config.noiseSuppression?.strength ?? 65}%
@@ -1068,7 +1068,7 @@ export function PreJoinScreen({
                           },
                         }));
                       }}
-                      className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-zinc-700 accent-emerald-400"
+                      className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-[#242f3d] accent-emerald-400"
                     />
                   </div>
                 )}
@@ -1079,7 +1079,7 @@ export function PreJoinScreen({
               <div className="space-y-1.5">
                 <label
                   htmlFor="prejoin-speaker-select"
-                  className="flex items-center gap-1.5 text-xs font-medium text-zinc-400"
+                  className="flex items-center gap-1.5 text-xs font-medium text-slate-400"
                 >
                   <Volume2 className="h-3.5 w-3.5" />
                   Динамики
@@ -1096,7 +1096,7 @@ export function PreJoinScreen({
                         audioOutputDeviceId: e.target.value,
                       }))
                     }
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
                   >
                     <option value="">Системный выход по умолчанию</option>
                     {audioOutputs.map((dev, idx) => (
@@ -1106,7 +1106,7 @@ export function PreJoinScreen({
                     ))}
                   </select>
                 ) : !supportsSelectAudioOutput ? (
-                  <p className="rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
+                  <p className="rounded-lg border border-white/[0.08] bg-[#17212b]/80 px-3 py-2 text-xs text-slate-400">
                     Динамики: системный выход по умолчанию
                   </p>
                 ) : null}
@@ -1115,7 +1115,7 @@ export function PreJoinScreen({
                   <button
                     type="button"
                     onClick={() => void handlePickBrowserAudioOutput()}
-                    className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                    className="w-full rounded-lg border border-white/10 bg-[#242f3d] px-3 py-2 text-left text-xs text-slate-200 hover:bg-[#2c394a] transition cursor-pointer"
                   >
                     {customOutputLabel ? `Выход (браузер): ${customOutputLabel}` : "Выбрать устройство вывода..."}
                   </button>
@@ -1126,9 +1126,9 @@ export function PreJoinScreen({
                   data-testid="prejoin-test-speaker"
                   onClick={() => void handleTestSpeaker()}
                   disabled={speakerTesting}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-60 transition cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#242f3d] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2c394a] disabled:opacity-60 transition cursor-pointer"
                 >
-                  <Volume2 className="h-3.5 w-3.5 text-indigo-400" />
+                  <Volume2 className="h-3.5 w-3.5 text-sky-400" />
                   {speakerTesting ? "Воспроизведение..." : "Проверить звук"}
                 </button>
               </div>
@@ -1145,7 +1145,7 @@ export function PreJoinScreen({
               type="submit"
               data-testid="prejoin-join"
               disabled={busy}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-600/20 hover:bg-indigo-500 disabled:opacity-60 transition cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#3390ec] px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-[#3390ec]/25 hover:bg-[#2b82da] disabled:opacity-60 transition cursor-pointer"
             >
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
               {busy ? "Подключение..." : "Подключиться к встрече"}
