@@ -17,6 +17,7 @@
     "@livekit/react-native-expo-plugin": "^1.2.0",
     "@livekit/react-native-webrtc": "^150.2.0",
     "expo": "~57.0.31",
+    "expo-asset": "~57.0.22",
     "expo-audio": "~57.0.5",
     "expo-build-properties": "~57.0.23",
     "expo-constants": "~57.0.10",
