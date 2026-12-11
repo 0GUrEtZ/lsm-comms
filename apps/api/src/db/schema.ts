@@ -26,6 +26,7 @@ import type {
   ExchangeMailSettingsDTO,
   ExchangeSystemMailFolder,
   GlossaryEntryDTO,
+  LinkPreviewDTO,
   MeetingActionItemDTO,
   MeetingRecurrenceRule,
   TranscriptSource,
@@ -51,6 +52,7 @@ export const messageTypeEnum = pgEnum("message_type", [
   "call_log",
   "system",
   "ai_summary",
+  "poll",
 ]);
 export const scheduledMessageStatusEnum = pgEnum("scheduled_message_status", [
   "pending",
@@ -139,17 +141,22 @@ export const users = pgTable(
   ],
 );
 
-export const conversations = pgTable("conversations", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  type: conversationTypeEnum("type").notNull(),
-  title: text("title"),
-  description: text("description"),
-  isBroadcast: boolean("is_broadcast").notNull().default(false),
-  isPublic: boolean("is_public").notNull().default(false),
-  isExternalAllowed: boolean("is_external_allowed").notNull().default(false),
-  createdById: uuid("created_by_id").references(() => users.id, { onDelete: "set null" }),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const conversations = pgTable(
+  "conversations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    type: conversationTypeEnum("type").notNull(),
+    dmKey: text("dm_key"),
+    title: text("title"),
+    description: text("description"),
+    isBroadcast: boolean("is_broadcast").notNull().default(false),
+    isPublic: boolean("is_public").notNull().default(false),
+    isExternalAllowed: boolean("is_external_allowed").notNull().default(false),
+    createdById: uuid("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex("conversations_dm_key_unique").on(table.dmKey)],
+);
 
 export const conversationMembers = pgTable(
   "conversation_members",
@@ -164,6 +171,9 @@ export const conversationMembers = pgTable(
     role: memberRoleEnum("role").notNull().default("member"),
     isPinned: boolean("is_pinned").notNull().default(false),
     pinOrder: integer("pin_order"),
+    mutedUntil: timestamp("muted_until", { withTimezone: true }),
+    isArchived: boolean("is_archived").notNull().default(false),
+    markedUnread: boolean("marked_unread").notNull().default(false),
     lastReadAt: timestamp("last_read_at", { withTimezone: true }).defaultNow().notNull(),
     joinedAt: timestamp("joined_at", { withTimezone: true }).defaultNow().notNull(),
   },
@@ -225,6 +235,14 @@ export const messages = pgTable(
     content: text("content").notNull(),
     replyToId: uuid("reply_to_id"),
     pinnedAt: timestamp("pinned_at", { withTimezone: true }),
+    editedAt: timestamp("edited_at", { withTimezone: true }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    deletedById: uuid("deleted_by_id").references(() => users.id, { onDelete: "set null" }),
+    forwardedFromMessageId: uuid("forwarded_from_message_id"),
+    forwardedFromSenderName: text("forwarded_from_sender_name"),
+    forwardedFromChatTitle: text("forwarded_from_chat_title"),
+    linkPreviews: jsonb("link_previews").$type<LinkPreviewDTO[]>().notNull().default([]),
+    pollId: text("poll_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
@@ -232,6 +250,58 @@ export const messages = pgTable(
     index("messages_sender_idx").on(table.senderId),
     index("messages_conv_type_idx").on(table.conversationId, table.type),
     index("messages_conv_pinned_idx").on(table.conversationId, table.pinnedAt),
+    index("messages_poll_idx").on(table.pollId),
+  ],
+);
+
+export const polls = pgTable(
+  "polls",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    createdById: uuid("created_by_id").references(() => users.id, { onDelete: "set null" }),
+    question: text("question").notNull(),
+    allowMultiple: boolean("allow_multiple").notNull().default(false),
+    isAnonymous: boolean("is_anonymous").notNull().default(false),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("polls_conv_idx").on(table.conversationId)],
+);
+
+export const pollOptions = pgTable(
+  "poll_options",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    pollId: uuid("poll_id")
+      .notNull()
+      .references(() => polls.id, { onDelete: "cascade" }),
+    position: integer("position").notNull().default(0),
+    text: text("text").notNull(),
+  },
+  (table) => [index("poll_options_poll_pos_idx").on(table.pollId, table.position)],
+);
+
+export const pollVotes = pgTable(
+  "poll_votes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    pollId: uuid("poll_id")
+      .notNull()
+      .references(() => polls.id, { onDelete: "cascade" }),
+    optionId: uuid("option_id")
+      .notNull()
+      .references(() => pollOptions.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("poll_votes_unique").on(table.pollId, table.optionId, table.userId),
+    index("poll_votes_poll_idx").on(table.pollId),
   ],
 );
 

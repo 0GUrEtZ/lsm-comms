@@ -422,6 +422,7 @@ export async function sendNewMessagePush(params: {
   else if (params.messageType === "voice") snippet = "Голосовое сообщение";
   else if (params.messageType === "media") snippet = snippet || "Медиафайл";
   else if (params.messageType === "file") snippet = snippet || "Файл";
+  else if (params.messageType === "poll") snippet = snippet ? `Опрос: ${snippet}` : "Опрос";
 
   if (snippet.length > 140) {
     snippet = `${snippet.slice(0, 137)}...`;

@@ -346,6 +346,7 @@ export const messageTypeSchema = z.enum([
   "call_log",
   "system",
   "ai_summary",
+  "poll",
 ]);
 export type MessageType = z.infer<typeof messageTypeSchema>;
 
@@ -390,12 +391,78 @@ export interface ReplyPreviewDTO {
   type: MessageType;
 }
 
+export interface LinkPreviewDTO {
+  url: string;
+  title: string;
+  description?: string | null;
+  imageUrl?: string | null;
+  siteName?: string | null;
+}
+
+export interface ForwardedFromDTO {
+  messageId?: string | null;
+  senderName: string;
+  chatTitle?: string | null;
+}
+
+export interface PollOptionDTO {
+  id: string;
+  text: string;
+  voteCount: number;
+  voterIds?: string[];
+  votedByMe: boolean;
+}
+
+export interface PollDTO {
+  id: string;
+  question: string;
+  allowMultiple: boolean;
+  isAnonymous: boolean;
+  totalVotes: number;
+  closedAt?: string | null;
+  options: PollOptionDTO[];
+}
+
 export const sendMessageSchema = z.object({
   content: z.string().trim().min(1).max(8000),
   type: clientMessageTypeSchema.default("text"),
   replyToId: z.string().uuid().optional(),
 });
 export type SendMessageInput = z.infer<typeof sendMessageSchema>;
+
+export const editMessageSchema = z.object({
+  content: z.string().trim().min(1).max(8000),
+});
+export type EditMessageInput = z.infer<typeof editMessageSchema>;
+
+export const forwardMessagesSchema = z.object({
+  messageIds: z.array(z.string().uuid()).min(1).max(20),
+  targetConversationIds: z.array(z.string().uuid()).min(1).max(10),
+});
+export type ForwardMessagesInput = z.infer<typeof forwardMessagesSchema>;
+
+export const createPollSchema = z.object({
+  question: z.string().trim().min(1).max(300),
+  options: z.array(z.string().trim().min(1).max(140)).min(2).max(10),
+  allowMultiple: z.boolean().default(false),
+  isAnonymous: z.boolean().default(false),
+});
+export type CreatePollInput = z.infer<typeof createPollSchema>;
+
+export const votePollSchema = z.object({
+  optionIds: z.array(z.string().uuid()).max(10),
+  mode: z.enum(["toggle", "replace"]).optional(),
+});
+export type VotePollInput = z.infer<typeof votePollSchema>;
+
+export const presenceStatusSchema = z.enum(["online", "in_call", "offline"]);
+export type PresenceStatus = z.infer<typeof presenceStatusSchema>;
+
+export interface UserPresenceDTO {
+  userId: string;
+  status: PresenceStatus;
+  lastSeenAt: string | null;
+}
 
 export interface ChatMessageDTO {
   id: string;
@@ -409,6 +476,11 @@ export interface ChatMessageDTO {
   pinnedAt: string | null;
   personalPinnedAt?: string | null;
   createdAt: string;
+  editedAt?: string | null;
+  deletedAt?: string | null;
+  forwardedFrom?: ForwardedFromDTO | null;
+  linkPreviews?: LinkPreviewDTO[];
+  poll?: PollDTO | null;
   attachments?: AttachmentDTO[];
   reactions?: ReactionSummaryDTO[];
   replyTo?: ReplyPreviewDTO | null;
@@ -599,6 +671,12 @@ export type AgentWebhookPayload =
 
 export interface ServerToClientEvents {
   "message:new": (message: ChatMessageDTO) => void;
+  "message:updated": (message: ChatMessageDTO) => void;
+  "message:deleted": (payload: {
+    conversationId: string;
+    messageId: string;
+    deletedAt: string;
+  }) => void;
   "message:reaction": (payload: {
     conversationId: string;
     messageId: string;
@@ -610,6 +688,7 @@ export interface ServerToClientEvents {
     pinnedAt: string | null;
     scope?: PinScope;
   }) => void;
+  "poll:updated": (payload: { conversationId: string; poll: PollDTO }) => void;
   "scheduled:updated": (payload: { conversationId: string }) => void;
   "meeting:recording": (payload: {
     meetingId: string;
@@ -677,6 +756,18 @@ export interface ServerToClientEvents {
     invite: CallInviteDTO;
   }) => void;
   "conversation:updated": (payload: { conversationId: string }) => void;
+  "conversation:typing": (payload: {
+    conversationId: string;
+    userId: string;
+    displayName: string;
+    isTyping: boolean;
+  }) => void;
+  "conversation:read": (payload: {
+    conversationId: string;
+    userId: string;
+    lastReadAt: string;
+  }) => void;
+  "presence:update": (payload: UserPresenceDTO) => void;
   "conversation:message_notify": (payload: {
     conversationId: string;
     conversationTitle: string;
@@ -696,6 +787,8 @@ export interface ServerToClientEvents {
 export interface ClientToServerEvents {
   "conversation:join": (conversationId: string) => void;
   "conversation:leave": (conversationId: string) => void;
+  "typing:start": (payload: { conversationId: string } | string) => void;
+  "typing:stop": (payload: { conversationId: string } | string) => void;
   "call:join": (callSessionId: string) => void;
   "call:leave": (callSessionId: string) => void;
   "meeting:join_host": (meetingId: string) => void;
@@ -739,6 +832,11 @@ export interface ConversationSummaryDTO {
   isPinned: boolean;
   pinOrder: number | null;
   unreadCount: number;
+  mutedUntil?: string | null;
+  isArchived?: boolean;
+  markedUnread?: boolean;
+  peerLastReadAt?: string | null;
+  peerUserId?: string | null;
   peerUser: PublicUser | null;
   lastMessage: {
     id: string;
@@ -841,6 +939,40 @@ export const updateMemberRoleSchema = z.object({
   role: memberRoleSchema,
 });
 export type UpdateMemberRoleInput = z.infer<typeof updateMemberRoleSchema>;
+
+export const updateConversationSchema = z
+  .object({
+    title: z.string().trim().min(1).max(100).optional(),
+    description: z.string().trim().max(300).nullable().optional(),
+    isBroadcast: z.boolean().optional(),
+    isPublic: z.boolean().optional(),
+  })
+  .refine(
+    (data) =>
+      data.title !== undefined ||
+      data.description !== undefined ||
+      data.isBroadcast !== undefined ||
+      data.isPublic !== undefined,
+    { message: "At least one field must be provided" },
+  );
+export type UpdateConversationInput = z.infer<typeof updateConversationSchema>;
+
+export const updateConversationPreferencesSchema = z
+  .object({
+    mutedUntil: z.string().datetime().nullable().optional(),
+    isArchived: z.boolean().optional(),
+    markedUnread: z.boolean().optional(),
+  })
+  .refine(
+    (data) =>
+      data.mutedUntil !== undefined ||
+      data.isArchived !== undefined ||
+      data.markedUnread !== undefined,
+    { message: "At least one preference field must be provided" },
+  );
+export type UpdateConversationPreferencesInput = z.infer<
+  typeof updateConversationPreferencesSchema
+>;
 
 export const startDirectCallSchema = z.object({
   withVideo: z.boolean().default(true),

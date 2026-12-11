@@ -9,15 +9,20 @@ import { db } from "../db/index.js";
 import { attachments, messages } from "../db/schema.js";
 import { getSocketServer } from "../realtime/socket.js";
 import { extractBearerToken, verifyAuthToken } from "../services/auth.js";
-import { checkAttachmentUploadQuota } from "../services/quotas.js";
-import { isInlineSafeMimeType, streamS3ToFastifyReply, uploadObjectToS3 } from "../services/s3.js";
+import { scheduleLinkPreviewUnfurl } from "../services/link-preview.js";
+import { checkAttachmentUploadQuota, getSystemSettings } from "../services/quotas.js";
+import {
+  deleteObjectFromS3,
+  isInlineSafeMimeType,
+  streamS3ToFastifyReply,
+  uploadObjectToS3,
+} from "../services/s3.js";
 import { hydrateMessages } from "./conversations.js";
 import {
   assertConversationAccess,
   markSenderReadAndNotifyNewMessage,
 } from "./messenger.js";
 
-const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50 MiB
 const uuidSchema = z.string().uuid();
 
 function sanitizeDisplayFileName(rawFilename: string): string {
@@ -108,6 +113,9 @@ export async function registerAttachmentRoutes(app: FastifyInstance): Promise<vo
         return reply.code(400).send({ error: "Ожидается multipart/form-data запрос" });
       }
 
+      const settings = await getSystemSettings();
+      const maxAttachmentBytes = Math.max(1, settings.maxAttachmentMb) * 1024 * 1024;
+
       let caption: string | undefined;
       let replyToIdRaw: string | undefined;
       let isVoice = false;
@@ -116,7 +124,12 @@ export async function registerAttachmentRoutes(app: FastifyInstance): Promise<vo
       const uploadedFiles: Array<{ buffer: Buffer; filename: string; mimetype: string }> = [];
 
       try {
-        for await (const part of request.parts()) {
+        for await (const part of request.parts({
+          limits: {
+            fileSize: maxAttachmentBytes,
+            files: 10,
+          },
+        })) {
           if (part.type === "field") {
             const value = typeof part.value === "string" ? part.value : String(part.value ?? "");
             if (part.fieldname === "caption") {
@@ -145,7 +158,9 @@ export async function registerAttachmentRoutes(app: FastifyInstance): Promise<vo
         }
       } catch (err) {
         if (isFileTooLargeError(err)) {
-          return reply.code(413).send({ error: "Размер файла превышает допустимый лимит (50 МБ)" });
+          return reply.code(413).send({
+            error: `Размер файла превышает допустимый лимит (${settings.maxAttachmentMb} МБ)`,
+          });
         }
         throw err;
       }
@@ -165,13 +180,17 @@ export async function registerAttachmentRoutes(app: FastifyInstance): Promise<vo
       }
       let totalBytes = 0;
       for (const file of uploadedFiles) {
-        if (file.buffer.length > MAX_ATTACHMENT_BYTES) {
-          return reply.code(413).send({ error: "Размер файла превышает допустимый лимит (50 МБ)" });
+        if (file.buffer.length > maxAttachmentBytes) {
+          return reply.code(413).send({
+            error: `Размер файла превышает допустимый лимит (${settings.maxAttachmentMb} МБ)`,
+          });
         }
         totalBytes += file.buffer.length;
       }
-      if (totalBytes > MAX_ATTACHMENT_BYTES * 2) {
-        return reply.code(413).send({ error: "Суммарный размер файлов в одном сообщении превышает 100 МБ" });
+      if (totalBytes > maxAttachmentBytes * 2) {
+        return reply.code(413).send({
+          error: `Суммарный размер файлов в одном сообщении превышает ${settings.maxAttachmentMb * 2} МБ`,
+        });
       }
 
       let validReplyToId: string | null = null;
@@ -201,73 +220,93 @@ export async function registerAttachmentRoutes(app: FastifyInstance): Promise<vo
       const durationSec = Number.isFinite(parsedDuration) ? parsedDuration : null;
       const waveform = parseWaveformField(waveformRaw);
 
-      const preparedFiles = await Promise.all(
-        uploadedFiles.map(async (file) => {
-          const displayFileName = sanitizeDisplayFileName(file.filename);
-          const safeName = sanitizeS3FileName(displayFileName);
-          const mimeType = file.mimetype || (isVoice ? "audio/webm" : "application/octet-stream");
-          const kind = detectAttachmentKind(mimeType, isVoice);
-          const s3Key = `attachments/${request.params.id}/${randomUUID()}-${safeName}`;
+      const uploadedS3Keys: string[] = [];
+      let insertedMessage: typeof messages.$inferSelect;
+      let insertedAttachments: Array<typeof attachments.$inferSelect>;
 
-          await uploadObjectToS3({
-            key: s3Key,
-            body: file.buffer,
-            contentType: mimeType,
-          });
+      try {
+        const preparedFiles = await Promise.all(
+          uploadedFiles.map(async (file) => {
+            const displayFileName = sanitizeDisplayFileName(file.filename);
+            const safeName = sanitizeS3FileName(displayFileName);
+            const mimeType = file.mimetype || (isVoice ? "audio/webm" : "application/octet-stream");
+            const kind = detectAttachmentKind(mimeType, isVoice);
+            const s3Key = `attachments/${request.params.id}/${randomUUID()}-${safeName}`;
 
-          return {
-            displayFileName,
-            mimeType,
-            kind,
-            s3Key,
-            sizeBytes: file.buffer.length,
-          };
-        }),
-      );
+            await uploadObjectToS3({
+              key: s3Key,
+              body: file.buffer,
+              contentType: mimeType,
+            });
+            uploadedS3Keys.push(s3Key);
 
-      const hasMedia = preparedFiles.some((f) => f.kind === "image" || f.kind === "video");
-      const messageType = isVoice ? "voice" : hasMedia ? "media" : "file";
-      const fallbackContent = isVoice
-        ? "Голосовое сообщение"
-        : preparedFiles.length === 1
-          ? preparedFiles[0]!.displayFileName
-          : `Файлы (${preparedFiles.length})`;
+            return {
+              displayFileName,
+              mimeType,
+              kind,
+              s3Key,
+              sizeBytes: file.buffer.length,
+            };
+          }),
+        );
+
+        const hasMedia = preparedFiles.some((f) => f.kind === "image" || f.kind === "video");
+        const messageType = isVoice ? "voice" : hasMedia ? "media" : "file";
+        const fallbackContent = isVoice
+          ? "Голосовое сообщение"
+          : preparedFiles.length === 1
+            ? preparedFiles[0]!.displayFileName
+            : `Файлы (${preparedFiles.length})`;
+
+        const senderId = auth.kind === "user" ? auth.sub : null;
+        const senderName = auth.displayName;
+        const senderRole = auth.kind === "user" ? auth.role : "guest";
+
+        const txResult = await db.transaction(async (tx) => {
+          const [msg] = await tx
+            .insert(messages)
+            .values({
+              conversationId: request.params.id,
+              senderId,
+              senderName,
+              senderRole,
+              type: messageType,
+              content: caption?.trim() || fallbackContent,
+              replyToId: validReplyToId,
+            })
+            .returning();
+
+          const atts = await tx
+            .insert(attachments)
+            .values(
+              preparedFiles.map((f, idx) => ({
+                messageId: msg!.id,
+                conversationId: request.params.id,
+                s3Key: f.s3Key,
+                fileName: f.displayFileName,
+                mimeType: f.mimeType,
+                sizeBytes: f.sizeBytes,
+                kind: f.kind,
+                durationSec: idx === 0 && f.kind === "audio" ? durationSec : null,
+                waveform: idx === 0 && f.kind === "audio" ? waveform : null,
+              })),
+            )
+            .returning();
+
+          return { msg: msg!, atts };
+        });
+
+        insertedMessage = txResult.msg;
+        insertedAttachments = txResult.atts;
+      } catch (err) {
+        if (uploadedS3Keys.length > 0) {
+          await Promise.allSettled(uploadedS3Keys.map((key) => deleteObjectFromS3(key)));
+        }
+        throw err;
+      }
 
       const senderId = auth.kind === "user" ? auth.sub : null;
-      const senderName = auth.displayName;
-      const senderRole = auth.kind === "user" ? auth.role : "guest";
-
-      const [insertedMessage] = await db
-        .insert(messages)
-        .values({
-          conversationId: request.params.id,
-          senderId,
-          senderName,
-          senderRole,
-          type: messageType,
-          content: caption?.trim() || fallbackContent,
-          replyToId: validReplyToId,
-        })
-        .returning();
-
-      const insertedAttachments = await db
-        .insert(attachments)
-        .values(
-          preparedFiles.map((f, idx) => ({
-            messageId: insertedMessage!.id,
-            conversationId: request.params.id,
-            s3Key: f.s3Key,
-            fileName: f.displayFileName,
-            mimeType: f.mimeType,
-            sizeBytes: f.sizeBytes,
-            kind: f.kind,
-            durationSec: idx === 0 && f.kind === "audio" ? durationSec : null,
-            waveform: idx === 0 && f.kind === "audio" ? waveform : null,
-          })),
-        )
-        .returning();
-
-      const [dto] = await hydrateMessages([insertedMessage!], senderId);
+      const [dto] = await hydrateMessages([insertedMessage], senderId);
       const attachmentDtos: AttachmentDTO[] = insertedAttachments.map((att) => ({
         id: att.id,
         messageId: att.messageId,
@@ -282,6 +321,13 @@ export async function registerAttachmentRoutes(app: FastifyInstance): Promise<vo
 
       getSocketServer()?.to(`conversation:${request.params.id}`).emit("message:new", dto!);
       void markSenderReadAndNotifyNewMessage(request.params.id, dto!);
+      if (caption?.trim() && !isVoice) {
+        scheduleLinkPreviewUnfurl({
+          messageId: insertedMessage.id,
+          conversationId: request.params.id,
+          content: insertedMessage.content,
+        });
+      }
 
       return reply.code(201).send({
         message: dto,

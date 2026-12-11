@@ -9,12 +9,14 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import { formatLastSeenLabel } from "../chatUtils";
 import { COLORS, getAvatarColor, getInitials } from "../theme";
-import type { PublicUser } from "../types";
+import type { PublicUser, UserPresenceDTO } from "../types";
 
 interface ContactsScreenProps {
   users: PublicUser[];
   currentUserId: string;
+  presenceMap?: Record<string, UserPresenceDTO>;
   refreshing: boolean;
   onRefresh: () => void;
   onStartDm: (userId: string) => void;
@@ -24,6 +26,7 @@ interface ContactsScreenProps {
 export function ContactsScreen({
   users,
   currentUserId,
+  presenceMap = {},
   refreshing,
   onRefresh,
   onStartDm,
@@ -102,38 +105,64 @@ export function ContactsScreen({
             <Text style={styles.emptyText}>Сотрудники не найдены</Text>
           </View>
         }
-        renderItem={({ item }) => (
-          <View style={styles.row}>
-            <View style={[styles.avatar, { backgroundColor: getAvatarColor(item.displayName) }]}>
-              <Text style={styles.avatarText}>{getInitials(item.displayName)}</Text>
-            </View>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={styles.name} numberOfLines={1}>
-                {item.displayName}
-              </Text>
-              <Text style={styles.email} numberOfLines={1}>
-                {item.email || "Сотрудник"}
-              </Text>
-              {item.tags.length > 0 && (
-                <View style={styles.userTags}>
-                  {item.tags.map((t) => (
-                    <View key={t} style={styles.badge}>
-                      <Text style={styles.badgeText}>{t}</Text>
-                    </View>
-                  ))}
+        renderItem={({ item }) => {
+          const presence = presenceMap[item.id];
+          const isOnline = presence?.status === "online";
+          const isInCall = presence?.status === "in_call";
+          const presenceText = formatLastSeenLabel(presence?.status, presence?.lastSeenAt);
+
+          return (
+            <View style={styles.row}>
+              <View style={styles.avatarWrap}>
+                <View style={[styles.avatar, { backgroundColor: getAvatarColor(item.displayName) }]}>
+                  <Text style={styles.avatarText}>{getInitials(item.displayName)}</Text>
                 </View>
-              )}
+                {(isOnline || isInCall) && (
+                  <View
+                    style={[
+                      styles.presenceDot,
+                      isInCall ? styles.presenceDotInCall : styles.presenceDotOnline,
+                    ]}
+                  />
+                )}
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.name} numberOfLines={1}>
+                  {item.displayName}
+                </Text>
+                <Text
+                  style={[
+                    styles.email,
+                    isOnline && { color: COLORS.success },
+                    isInCall && { color: COLORS.primary },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {presenceText
+                    ? `${presenceText}${item.email ? ` · ${item.email}` : ""}`
+                    : item.email || "Сотрудник"}
+                </Text>
+                {item.tags.length > 0 && (
+                  <View style={styles.userTags}>
+                    {item.tags.map((t) => (
+                      <View key={t} style={styles.badge}>
+                        <Text style={styles.badgeText}>{t}</Text>
+                      </View>
+                    ))}
+                  </View>
+                )}
+              </View>
+              <View style={styles.actions}>
+                <Pressable style={styles.iconBtn} onPress={() => onStartDm(item.id)}>
+                  <Ionicons name="chatbubble-outline" size={18} color={COLORS.text} />
+                </Pressable>
+                <Pressable style={styles.iconBtn} onPress={() => onStartCall(item.id, true)}>
+                  <Ionicons name="videocam-outline" size={18} color={COLORS.primary} />
+                </Pressable>
+              </View>
             </View>
-            <View style={styles.actions}>
-              <Pressable style={styles.iconBtn} onPress={() => onStartDm(item.id)}>
-                <Ionicons name="chatbubble-outline" size={18} color={COLORS.text} />
-              </Pressable>
-              <Pressable style={styles.iconBtn} onPress={() => onStartCall(item.id, true)}>
-                <Ionicons name="videocam-outline" size={18} color={COLORS.primary} />
-              </Pressable>
-            </View>
-          </View>
-        )}
+          );
+        }}
       />
     </View>
   );
@@ -175,6 +204,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: "rgba(255,255,255,0.04)",
   },
+  avatarWrap: { position: "relative" },
   avatar: {
     width: 44,
     height: 44,
@@ -183,6 +213,18 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   avatarText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  presenceDot: {
+    position: "absolute",
+    right: 0,
+    bottom: 0,
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: COLORS.bg,
+  },
+  presenceDotOnline: { backgroundColor: COLORS.success },
+  presenceDotInCall: { backgroundColor: COLORS.primary },
   name: { color: COLORS.text, fontSize: 15, fontWeight: "600" },
   email: { color: COLORS.textMuted, fontSize: 12 },
   userTags: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 4 },

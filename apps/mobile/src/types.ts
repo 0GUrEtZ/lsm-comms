@@ -2,6 +2,8 @@ export type UserRole = "admin" | "employee" | "guest" | "ai_agent";
 export type AuthProvider = "local" | "oidc";
 export type ConversationType = "dm" | "group" | "channel" | "meeting";
 export type MemberRole = "owner" | "admin" | "member" | "readonly";
+export type PinScope = "all" | "self";
+export type PresenceStatus = "online" | "in_call" | "offline";
 export type MessageType =
   | "text"
   | "file"
@@ -11,7 +13,8 @@ export type MessageType =
   | "gif"
   | "call_log"
   | "system"
-  | "ai_summary";
+  | "ai_summary"
+  | "poll";
 
 export interface PublicUser {
   id: string;
@@ -21,6 +24,12 @@ export interface PublicUser {
   role: UserRole;
   authProvider: AuthProvider;
   tags: string[];
+}
+
+export interface UserPresenceDTO {
+  userId: string;
+  status: PresenceStatus;
+  lastSeenAt: string | null;
 }
 
 export interface AttachmentDTO {
@@ -50,6 +59,38 @@ export interface ReplyPreviewDTO {
   content: string;
 }
 
+export interface LinkPreviewDTO {
+  url: string;
+  title: string;
+  description?: string | null;
+  imageUrl?: string | null;
+  siteName?: string | null;
+}
+
+export interface ForwardedFromDTO {
+  messageId?: string | null;
+  senderName: string;
+  chatTitle?: string | null;
+}
+
+export interface PollOptionDTO {
+  id: string;
+  text: string;
+  voteCount: number;
+  voterIds?: string[];
+  votedByMe: boolean;
+}
+
+export interface PollDTO {
+  id: string;
+  question: string;
+  allowMultiple: boolean;
+  isAnonymous: boolean;
+  totalVotes: number;
+  closedAt?: string | null;
+  options: PollOptionDTO[];
+}
+
 export interface ChatMessageDTO {
   id: string;
   conversationId: string;
@@ -63,8 +104,55 @@ export interface ChatMessageDTO {
   pinnedAt: string | null;
   personalPinnedAt?: string | null;
   createdAt: string;
+  editedAt?: string | null;
+  deletedAt?: string | null;
+  forwardedFrom?: ForwardedFromDTO | null;
+  linkPreviews?: LinkPreviewDTO[];
+  poll?: PollDTO | null;
   attachments?: AttachmentDTO[];
   reactions?: ReactionSummaryDTO[];
+}
+
+export interface GlobalSearchMessageDTO extends ChatMessageDTO {
+  conversationTitle: string;
+  conversationType: ConversationType;
+}
+
+export interface ConversationAttachmentItemDTO {
+  id: string;
+  messageId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: "image" | "video" | "audio" | "file";
+  url: string;
+  durationSec?: number | null;
+  waveform?: number[] | null;
+  senderId: string | null;
+  senderName: string;
+  createdAt: string;
+}
+
+export interface ConversationLinkItemDTO {
+  id: string;
+  messageId: string;
+  urls: string[];
+  linkPreviews: LinkPreviewDTO[];
+  content: string;
+  senderId: string | null;
+  senderName: string;
+  createdAt: string;
+}
+
+export interface ConversationMemberDTO {
+  userId: string;
+  displayName: string;
+  email: string | null;
+  avatarUrl: string | null;
+  role: MemberRole;
+  userRole: UserRole;
+  isExternal: boolean;
+  joinedAt: string;
 }
 
 export interface ConversationSummaryDTO {
@@ -77,11 +165,16 @@ export interface ConversationSummaryDTO {
   isExternalAllowed: boolean;
   hasExternalMember?: boolean;
   hasExternalParticipants?: boolean;
-  myRole: MemberRole;
+  myRole: MemberRole | null;
   memberCount: number;
   unreadCount: number;
   isPinned: boolean;
   pinOrder: number | null;
+  mutedUntil?: string | null;
+  isArchived?: boolean;
+  markedUnread?: boolean;
+  peerLastReadAt?: string | null;
+  peerUserId?: string | null;
   peerUser: PublicUser | null;
   lastMessage: {
     id: string;
@@ -103,6 +196,19 @@ export interface ChatFolderDTO {
   unreadCount?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ConversationTypingEventDTO {
+  conversationId: string;
+  userId: string;
+  displayName: string;
+  isTyping: boolean;
+}
+
+export interface ConversationReadEventDTO {
+  conversationId: string;
+  userId: string;
+  lastReadAt: string;
 }
 
 export type AgentMode = "passive_notetaker" | "active_voice";

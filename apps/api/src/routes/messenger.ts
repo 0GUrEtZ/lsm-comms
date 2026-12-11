@@ -13,6 +13,8 @@ import {
   createGroupSchema,
   pinConversationSchema,
   reorderPinnedConversationsSchema,
+  updateConversationPreferencesSchema,
+  updateConversationSchema,
   updateMemberRoleSchema,
   updateUserTagsSchema,
   type AuthProvider,
@@ -36,7 +38,7 @@ import {
   messages,
   users,
 } from "../db/schema.js";
-import { getSocketServer } from "../realtime/socket.js";
+import { getSocketServer, getUsersPresenceList } from "../realtime/socket.js";
 import { recordAuditLog } from "../services/audit.js";
 import { hashPassword, signUserToken, type AnyAuthToken } from "../services/auth.js";
 import { requireUser } from "./auth.js";
@@ -243,6 +245,9 @@ export async function buildConversationSummary(
         role: conversationMembers.role,
         isPinned: conversationMembers.isPinned,
         pinOrder: conversationMembers.pinOrder,
+        mutedUntil: conversationMembers.mutedUntil,
+        isArchived: conversationMembers.isArchived,
+        markedUnread: conversationMembers.markedUnread,
         lastReadAt: conversationMembers.lastReadAt,
         email: users.email,
         displayName: users.displayName,
@@ -264,8 +269,8 @@ export async function buildConversationSummary(
         createdAt: messages.createdAt,
       })
       .from(messages)
-      .where(eq(messages.conversationId, conversationId))
-      .orderBy(desc(messages.createdAt))
+      .where(and(eq(messages.conversationId, conversationId), isNull(messages.deletedAt)))
+      .orderBy(desc(messages.createdAt), desc(messages.id))
       .limit(1),
   ]);
 
@@ -301,6 +306,7 @@ export async function buildConversationSummary(
       .where(
         and(
           eq(messages.conversationId, conversationId),
+          isNull(messages.deletedAt),
           gt(messages.createdAt, myMember.lastReadAt),
           or(isNull(messages.senderId), ne(messages.senderId, currentUserId)),
         ),
@@ -322,6 +328,11 @@ export async function buildConversationSummary(
     isPinned: Boolean(myMember?.isPinned),
     pinOrder: myMember?.isPinned ? (myMember.pinOrder ?? 0) : null,
     unreadCount,
+    mutedUntil: myMember?.mutedUntil?.toISOString() ?? null,
+    isArchived: Boolean(myMember?.isArchived),
+    markedUnread: Boolean(myMember?.markedUnread),
+    peerLastReadAt: conv.type === "dm" ? (peerMember?.lastReadAt?.toISOString() ?? null) : null,
+    peerUserId: conv.type === "dm" ? (peerUser?.id ?? null) : null,
     peerUser,
     lastMessage: latest
       ? {
@@ -364,6 +375,9 @@ export async function buildConversationSummariesBatch(
           role: conversationMembers.role,
           isPinned: conversationMembers.isPinned,
           pinOrder: conversationMembers.pinOrder,
+          mutedUntil: conversationMembers.mutedUntil,
+          isArchived: conversationMembers.isArchived,
+          markedUnread: conversationMembers.markedUnread,
         })
         .from(conversationMembers)
         .where(
@@ -376,6 +390,7 @@ export async function buildConversationSummariesBatch(
         .select({
           conversationId: conversationMembers.conversationId,
           userId: conversationMembers.userId,
+          lastReadAt: conversationMembers.lastReadAt,
           email: users.email,
           displayName: users.displayName,
           avatarUrl: users.avatarUrl,
@@ -411,6 +426,7 @@ export async function buildConversationSummariesBatch(
            m.created_at AS "createdAt"
          FROM messages m
          WHERE m.conversation_id = ANY($1::uuid[])
+           AND m.deleted_at IS NULL
          ORDER BY m.conversation_id, m.created_at DESC, m.id DESC`,
         [orderedIds],
       ),
@@ -424,6 +440,7 @@ export async function buildConversationSummariesBatch(
          FROM conversation_members cm
          INNER JOIN messages m
            ON m.conversation_id = cm.conversation_id
+          AND m.deleted_at IS NULL
           AND m.created_at > cm.last_read_at
           AND (m.sender_id IS NULL OR m.sender_id <> $2::uuid)
          WHERE cm.user_id = $2::uuid
@@ -437,6 +454,7 @@ export async function buildConversationSummariesBatch(
   const aggByConvId = new Map(memberAggRows.map((a) => [a.conversationId, a]));
   const myMemberByConvId = new Map(myMemberRows.map((m) => [m.conversationId, m]));
   const peerByConvId = new Map<string, PublicUser>();
+  const peerLastReadAtByConvId = new Map<string, string | null>();
   for (const row of dmPeerRows) {
     if (!peerByConvId.has(row.conversationId)) {
       peerByConvId.set(
@@ -450,6 +468,10 @@ export async function buildConversationSummariesBatch(
           authProvider: row.authProvider,
           tags: row.tags,
         }),
+      );
+      peerLastReadAtByConvId.set(
+        row.conversationId,
+        row.lastReadAt ? row.lastReadAt.toISOString() : null,
       );
     }
   }
@@ -485,6 +507,11 @@ export async function buildConversationSummariesBatch(
       isPinned: Boolean(myMember?.isPinned),
       pinOrder: myMember?.isPinned ? (myMember.pinOrder ?? 0) : null,
       unreadCount: myMember ? (unreadByConvId.get(convId) ?? 0) : 0,
+      mutedUntil: myMember?.mutedUntil?.toISOString() ?? null,
+      isArchived: Boolean(myMember?.isArchived),
+      markedUnread: Boolean(myMember?.markedUnread),
+      peerLastReadAt: conv.type === "dm" ? (peerLastReadAtByConvId.get(convId) ?? null) : null,
+      peerUserId: conv.type === "dm" ? (peerUser?.id ?? null) : null,
       peerUser,
       lastMessage: latest
         ? {
@@ -513,6 +540,12 @@ function formatMessageNotificationPreview(message: ChatMessageDTO): string {
       return "GIF";
     case "voice":
       return "Голосовое сообщение";
+    case "poll":
+      return message.poll?.question
+        ? `Опрос: ${message.poll.question}`.slice(0, 140)
+        : message.content?.trim()
+          ? `Опрос: ${message.content.trim()}`.slice(0, 140)
+          : "Опрос";
     case "media":
     case "file":
       return message.content?.trim() ? message.content.slice(0, 120) : "Файл";
@@ -561,7 +594,7 @@ export async function markSenderReadAndNotifyNewMessage(
   if (message.senderId) {
     await db
       .update(conversationMembers)
-      .set({ lastReadAt: new Date(message.createdAt) })
+      .set({ lastReadAt: new Date(message.createdAt), markedUnread: false })
       .where(
         and(
           eq(conversationMembers.conversationId, conversationId),
@@ -581,7 +614,10 @@ export async function markSenderReadAndNotifyNewMessage(
   if (!conv) return;
 
   const memberRows = await db
-    .select({ userId: conversationMembers.userId })
+    .select({
+      userId: conversationMembers.userId,
+      mutedUntil: conversationMembers.mutedUntil,
+    })
     .from(conversationMembers)
     .where(eq(conversationMembers.conversationId, conversationId));
 
@@ -598,6 +634,7 @@ export async function markSenderReadAndNotifyNewMessage(
     createdAt: message.createdAt,
   };
 
+  const nowMs = Date.now();
   const pushRecipients: string[] = [];
   for (const row of memberRows) {
     if (io) {
@@ -608,7 +645,8 @@ export async function markSenderReadAndNotifyNewMessage(
         senderId: message.senderId,
       });
     }
-    if (conv.type !== "meeting" && row.userId !== message.senderId) {
+    const isMuted = row.mutedUntil !== null && row.mutedUntil.getTime() > nowMs;
+    if (conv.type !== "meeting" && row.userId !== message.senderId && !isMuted) {
       pushRecipients.push(row.userId);
       io?.to(`user:${row.userId}`).emit("conversation:message_notify", {
         conversationId,
@@ -825,6 +863,79 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
 
     return reply.send({ users: rows.map(toPublicUser), availableTags });
   });
+
+  app.get<{ Querystring: { userIds?: string } }>(
+    "/api/v1/users/presence",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+
+      const requestedIds = request.query.userIds
+        ? Array.from(
+            new Set(
+              request.query.userIds
+                .split(",")
+                .map((id) => id.trim())
+                .filter((id) => uuidSchema.safeParse(id).success),
+            ),
+          ).slice(0, 500)
+        : null;
+
+      if (auth.role === "guest") {
+        // Guests may ONLY inspect presence of their DM / allowed-chat peers, never the employee roster
+        const myConvs = await db
+          .select({ conversationId: conversationMembers.conversationId })
+          .from(conversationMembers)
+          .where(eq(conversationMembers.userId, auth.sub));
+        const convIds = myConvs.map((c) => c.conversationId);
+        const allowedPeerIds = new Set<string>([auth.sub]);
+
+        if (convIds.length > 0) {
+          const peers = await db
+            .select({ userId: conversationMembers.userId })
+            .from(conversationMembers)
+            .innerJoin(conversations, eq(conversationMembers.conversationId, conversations.id))
+            .where(
+              and(
+                inArray(conversationMembers.conversationId, convIds),
+                or(eq(conversations.type, "dm"), eq(conversations.isExternalAllowed, true)),
+              ),
+            );
+          for (const p of peers) {
+            allowedPeerIds.add(p.userId);
+          }
+        }
+
+        const targetIds = requestedIds
+          ? requestedIds.filter((id) => allowedPeerIds.has(id))
+          : Array.from(allowedPeerIds);
+
+        return reply.send({ presences: getUsersPresenceList(targetIds) });
+      }
+
+      if (requestedIds) {
+        if (requestedIds.length === 0) {
+          return reply.send({ presences: [] });
+        }
+        const validRows = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(and(inArray(users.id, requestedIds), eq(users.isBlocked, false)));
+        const validSet = new Set(validRows.map((r) => r.id));
+        const targetIds = requestedIds.filter((id) => validSet.has(id));
+        return reply.send({ presences: getUsersPresenceList(targetIds) });
+      }
+
+      const employeeRows = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(inArray(users.role, ["admin", "employee"]), eq(users.isBlocked, false)));
+
+      return reply.send({
+        presences: getUsersPresenceList(employeeRows.map((u) => u.id)),
+      });
+    },
+  );
 
   app.patch<{ Params: { id: string } }>("/api/v1/users/:id/tags", async (request, reply) => {
     const auth = await requireUser(request, reply);
@@ -1055,6 +1166,19 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         .send({ error: "Для общения с внешним пользователем используйте ссылку-приглашение" });
     }
 
+    const dmKey = [auth.sub, targetUserId].sort().join(":");
+
+    const [existingByKey] = await db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(and(eq(conversations.type, "dm"), eq(conversations.dmKey, dmKey)))
+      .limit(1);
+
+    if (existingByKey) {
+      const existingSummary = await buildConversationSummary(existingByKey.id, auth.sub);
+      return reply.code(200).send({ conversation: existingSummary });
+    }
+
     const myDmRows = await db
       .select({ conversationId: conversations.id })
       .from(conversationMembers)
@@ -1075,6 +1199,14 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         .limit(1);
 
       if (existingPeer) {
+        try {
+          await db
+            .update(conversations)
+            .set({ dmKey })
+            .where(and(eq(conversations.id, existingPeer.conversationId), isNull(conversations.dmKey)));
+        } catch {
+          // Ignore concurrent dmKey backfill conflict
+        }
         const existingSummary = await buildConversationSummary(
           existingPeer.conversationId,
           auth.sub,
@@ -1083,24 +1215,41 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
       }
     }
 
-    const [created] = await db
-      .insert(conversations)
-      .values({
-        type: "dm",
-        isExternalAllowed: false,
-        createdById: auth.sub,
-      })
-      .returning();
+    const txResult = await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(conversations)
+        .values({
+          type: "dm",
+          dmKey,
+          isExternalAllowed: false,
+          createdById: auth.sub,
+        })
+        .onConflictDoNothing({ target: conversations.dmKey })
+        .returning();
 
-    await db.insert(conversationMembers).values([
-      { conversationId: created!.id, userId: auth.sub, role: "member" },
-      { conversationId: created!.id, userId: targetUserId, role: "member" },
-    ]);
+      if (created) {
+        await tx.insert(conversationMembers).values([
+          { conversationId: created.id, userId: auth.sub, role: "member" },
+          { conversationId: created.id, userId: targetUserId, role: "member" },
+        ]);
+        return { created: true as const, conversationId: created.id };
+      }
 
-    await notifyConversationMembers(created!.id);
+      const [winner] = await tx
+        .select({ id: conversations.id })
+        .from(conversations)
+        .where(eq(conversations.dmKey, dmKey))
+        .limit(1);
 
-    const summary = await buildConversationSummary(created!.id, auth.sub);
-    return reply.code(201).send({ conversation: summary });
+      return { created: false as const, conversationId: winner!.id };
+    });
+
+    if (txResult.created) {
+      await notifyConversationMembers(txResult.conversationId);
+    }
+
+    const summary = await buildConversationSummary(txResult.conversationId, auth.sub);
+    return reply.code(txResult.created ? 201 : 200).send({ conversation: summary });
   });
 
   app.post("/api/v1/conversations/external-invites", async (request, reply) => {
@@ -1579,7 +1728,7 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         return reply.code(access.status).send({ error: access.error });
       }
       if (access.conversation.type === "dm") {
-        return reply.code(400).send({ error: "Нельзя добавлять участников в личный чат 1-на-1" });
+        return reply.code(400).send({ error: "Нельзя изменять роли участников в личном чате 1-на-1" });
       }
 
       if (!uuidSchema.safeParse(request.params.userId).success) {
@@ -1867,7 +2016,7 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
       const now = new Date();
       await db
         .update(conversationMembers)
-        .set({ lastReadAt: now })
+        .set({ lastReadAt: now, markedUnread: false })
         .where(
           and(
             eq(conversationMembers.conversationId, access.conversation.id),
@@ -1876,15 +2025,152 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         );
 
       const io = getSocketServer();
+      const lastReadIso = now.toISOString();
       if (io) {
         emitConversationUpdated(io, auth.sub, {
           conversationId: access.conversation.id,
           reason: "read",
           unreadCount: 0,
         });
+        io.to(`conversation:${access.conversation.id}`).emit("conversation:read", {
+          conversationId: access.conversation.id,
+          userId: auth.sub,
+          lastReadAt: lastReadIso,
+        });
       }
 
-      return reply.send({ ok: true, lastReadAt: now.toISOString() });
+      return reply.send({ ok: true, lastReadAt: lastReadIso });
+    },
+  );
+
+  app.patch<{ Params: { id: string } }>(
+    "/api/v1/conversations/:id",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+
+      const access = await assertConversationAccess(auth, request.params.id, "manage");
+      if (!access.ok) {
+        return reply.code(access.status).send({ error: access.error });
+      }
+
+      if (access.conversation.type === "dm") {
+        return reply.code(400).send({ error: "Нельзя изменять настройки личного чата" });
+      }
+      if (access.conversation.type === "meeting") {
+        return reply.code(400).send({ error: "Настройки встречи редактируются в разделе встреч" });
+      }
+
+      const parsed = updateConversationSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const updates: Partial<typeof conversations.$inferInsert> = {};
+      if (parsed.data.title !== undefined) {
+        updates.title = parsed.data.title;
+      }
+      if (parsed.data.description !== undefined) {
+        updates.description = parsed.data.description || null;
+      }
+      if (access.conversation.type === "channel") {
+        if (parsed.data.isBroadcast !== undefined) {
+          updates.isBroadcast = parsed.data.isBroadcast;
+        }
+        if (parsed.data.isPublic !== undefined) {
+          updates.isPublic = parsed.data.isPublic;
+        }
+      }
+
+      if (Object.keys(updates).length > 0) {
+        await db
+          .update(conversations)
+          .set(updates)
+          .where(eq(conversations.id, access.conversation.id));
+        await notifyConversationMembers(access.conversation.id);
+      }
+
+      const summary = await buildConversationSummary(access.conversation.id, auth.sub);
+      return reply.send({ conversation: summary });
+    },
+  );
+
+  app.patch<{ Params: { id: string } }>(
+    "/api/v1/conversations/:id/preferences",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+
+      const access = await assertConversationAccess(auth, request.params.id, "read");
+      if (!access.ok) {
+        return reply.code(access.status).send({ error: access.error });
+      }
+
+      const parsed = updateConversationPreferencesSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [membership] = await db
+        .select({ id: conversationMembers.id })
+        .from(conversationMembers)
+        .where(
+          and(
+            eq(conversationMembers.conversationId, access.conversation.id),
+            eq(conversationMembers.userId, auth.sub),
+          ),
+        )
+        .limit(1);
+
+      if (!membership) {
+        return reply.code(403).send({ error: "Вы не являетесь участником этого чата" });
+      }
+
+      const updates: Partial<typeof conversationMembers.$inferInsert> = {};
+      if (parsed.data.mutedUntil !== undefined) {
+        if (parsed.data.mutedUntil === null) {
+          updates.mutedUntil = null;
+        } else {
+          const dt = new Date(parsed.data.mutedUntil);
+          if (Number.isNaN(dt.getTime())) {
+            return reply.code(400).send({ error: "Некорректная дата mutedUntil" });
+          }
+          updates.mutedUntil = dt;
+        }
+      }
+      if (parsed.data.isArchived !== undefined) {
+        updates.isArchived = parsed.data.isArchived;
+      }
+      if (parsed.data.markedUnread !== undefined) {
+        updates.markedUnread = parsed.data.markedUnread;
+      }
+
+      const [updated] = await db
+        .update(conversationMembers)
+        .set(updates)
+        .where(eq(conversationMembers.id, membership.id))
+        .returning({
+          mutedUntil: conversationMembers.mutedUntil,
+          isArchived: conversationMembers.isArchived,
+          markedUnread: conversationMembers.markedUnread,
+        });
+
+      const io = getSocketServer();
+      if (io) {
+        emitConversationUpdated(io, auth.sub, {
+          conversationId: access.conversation.id,
+          reason: "updated",
+        });
+      }
+
+      return reply.send({
+        ok: true,
+        preferences: {
+          mutedUntil: updated?.mutedUntil?.toISOString() ?? null,
+          isArchived: Boolean(updated?.isArchived),
+          markedUnread: Boolean(updated?.markedUnread),
+        },
+      });
     },
   );
 }

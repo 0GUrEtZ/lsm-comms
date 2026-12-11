@@ -34,6 +34,7 @@ import type {
   ConversationSummaryDTO,
   ConversationType,
   CreateMeetingInput,
+  CreatePollInput,
   DirectCallDTO,
   ExchangeAccountDTO,
   ExchangeContactDTO,
@@ -46,6 +47,7 @@ import type {
   ExternalInviteDTO,
   JoinGuestResponse,
   JoinMeetingResponse,
+  LinkPreviewDTO,
   LobbyRequestDTO,
   LobbyWaitingResponse,
   MediaLibraryItemDTO,
@@ -62,6 +64,7 @@ import type {
   MessageType,
   ModerateMeetingInput,
   PinScope,
+  PollDTO,
   PublicUser,
   PushPublicConfigDTO,
   PushSubscriptionDTO,
@@ -81,13 +84,61 @@ import type {
   TtsEngine,
   UpdateAiAgentConfigInput,
   UpdateClientReleaseInput,
+  UpdateConversationInput,
+  UpdateConversationPreferencesInput,
   UpdateMeetingInput,
   UpdateMeetingOccurrenceInput,
   UpdatePushPreferencesInput,
   UpdateSystemSettingsInput,
   UpsertPushSubscriptionInput,
+  UserPresenceDTO,
+  VotePollInput,
   WebhookDeliveryDTO,
 } from "@lsm/shared";
+
+export interface GlobalSearchMessageDTO extends ChatMessageDTO {
+  conversationTitle: string;
+  conversationType: ConversationType;
+}
+
+export interface MessagesAroundResponseDTO {
+  messages: ChatMessageDTO[];
+  anchorMessageId: string;
+  hasMoreOlder: boolean;
+  hasMoreNewer: boolean;
+  olderCursor: string | null;
+  newerCursor: string | null;
+}
+
+export interface ConversationAttachmentItemDTO extends AttachmentDTO {
+  senderId: string | null;
+  senderName: string;
+  createdAt: string;
+}
+
+export interface ConversationLinkItemDTO {
+  id: string;
+  messageId: string;
+  urls: string[];
+  linkPreviews: LinkPreviewDTO[];
+  content: string;
+  senderId: string | null;
+  senderName: string;
+  createdAt: string;
+}
+
+export type ConversationAttachmentsResponseDTO =
+  | { kind: "media" | "files"; items: ConversationAttachmentItemDTO[] }
+  | { kind: "links"; items: ConversationLinkItemDTO[] };
+
+export interface UploadMessageAttachmentsOptions {
+  caption?: string;
+  replyToId?: string;
+  isVoice?: boolean;
+  durationSec?: number;
+  waveform?: number[];
+  onProgress?: (pct: number) => void;
+}
 
 export interface OAuthPresetDTO {
   id: OAuthProviderPreset;
@@ -190,6 +241,70 @@ async function request<T>(
       externalSignal.removeEventListener("abort", onExternalAbort);
     }
   }
+}
+
+function uploadMessageAttachmentsImpl(
+  token: string,
+  conversationId: string,
+  fileOrFiles: File | File[],
+  options?: UploadMessageAttachmentsOptions,
+): Promise<{ message: ChatMessageDTO; attachment: AttachmentDTO; attachments?: AttachmentDTO[] }> {
+  const form = new FormData();
+  if (options?.caption) form.append("caption", options.caption);
+  if (options?.replyToId) form.append("replyToId", options.replyToId);
+  if (options?.isVoice) form.append("isVoice", "true");
+  if (options?.durationSec !== undefined) form.append("durationSec", String(options.durationSec));
+  if (options?.waveform && options.waveform.length > 0) {
+    form.append("waveform", JSON.stringify(options.waveform));
+  }
+  const files = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles];
+  for (const file of files) {
+    form.append("file", file);
+  }
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/v1/conversations/${conversationId}/attachments`);
+    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.timeout = 120_000;
+
+    xhr.upload.onprogress = (evt) => {
+      if (options?.onProgress && evt.lengthComputable && evt.total > 0) {
+        options.onProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      let data: {
+        message?: ChatMessageDTO;
+        attachment?: AttachmentDTO;
+        attachments?: AttachmentDTO[];
+        error?: string;
+      } = {};
+      try {
+        data = JSON.parse(xhr.responseText || "{}");
+      } catch {
+        // ignore invalid JSON
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data.message && data.attachment) {
+        if (options?.onProgress) {
+          options.onProgress(100);
+        }
+        resolve({
+          message: data.message,
+          attachment: data.attachment,
+          attachments: data.attachments,
+        });
+      } else {
+        reject(new ApiError(data.error || `HTTP ${xhr.status}`, xhr.status || 500));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error("Ошибка сети при загрузке файла"));
+    xhr.ontimeout = () => reject(new Error("Превышено время ожидания загрузки файла"));
+    xhr.onabort = () => reject(new Error("Загрузка файла отменена"));
+    xhr.send(form);
+  });
 }
 
 export const api = {
@@ -844,16 +959,58 @@ export const api = {
   listMessages: (
     token: string,
     conversationId: string,
-    options?: { q?: string; pinnedOnly?: boolean; before?: string; limit?: number },
+    options?: { q?: string; pinnedOnly?: boolean; before?: string; after?: string; limit?: number },
   ) => {
     const params = new URLSearchParams();
     if (options?.q) params.set("q", options.q);
     if (options?.pinnedOnly) params.set("pinnedOnly", "true");
     if (options?.before) params.set("before", options.before);
+    if (options?.after) params.set("after", options.after);
     if (options?.limit) params.set("limit", String(options.limit));
     const qs = params.toString();
     return request<{ messages: ChatMessageDTO[]; hasMore?: boolean; nextCursor?: string | null }>(
       `/api/v1/conversations/${conversationId}/messages${qs ? `?${qs}` : ""}`,
+      {},
+      token,
+    );
+  },
+
+  listMessagesAround: (token: string, conversationId: string, messageId: string) =>
+    request<MessagesAroundResponseDTO>(
+      `/api/v1/conversations/${conversationId}/messages/around/${messageId}`,
+      {},
+      token,
+    ),
+
+  searchGlobalMessages: (
+    token: string,
+    options?: { q?: string; conversationId?: string; hasAttachment?: boolean; limit?: number },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.q?.trim()) params.set("q", options.q.trim());
+    if (options?.conversationId) params.set("conversationId", options.conversationId);
+    if (options?.hasAttachment) params.set("hasAttachment", "true");
+    if (options?.limit) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    return request<{ messages: GlobalSearchMessageDTO[] }>(
+      `/api/v1/messages/search${qs ? `?${qs}` : ""}`,
+      {},
+      token,
+    );
+  },
+
+  listConversationAttachments: (
+    token: string,
+    conversationId: string,
+    options?: { kind?: "media" | "files" | "links"; limit?: number; before?: string },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.kind) params.set("kind", options.kind);
+    if (options?.limit) params.set("limit", String(options.limit));
+    if (options?.before) params.set("before", options.before);
+    const qs = params.toString();
+    return request<ConversationAttachmentsResponseDTO>(
+      `/api/v1/conversations/${conversationId}/attachments${qs ? `?${qs}` : ""}`,
       {},
       token,
     );
@@ -878,56 +1035,80 @@ export const api = {
       token,
     ),
 
-  uploadAttachment: async (
+  editMessage: (token: string, conversationId: string, messageId: string, content: string) =>
+    request<{ message: ChatMessageDTO }>(
+      `/api/v1/conversations/${conversationId}/messages/${messageId}`,
+      { method: "PATCH", body: JSON.stringify({ content }) },
+      token,
+    ),
+
+  deleteMessage: (token: string, conversationId: string, messageId: string) =>
+    request<{ ok: boolean; messageId: string; deletedAt: string }>(
+      `/api/v1/conversations/${conversationId}/messages/${messageId}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  forwardMessages: (
+    token: string,
+    sourceConversationId: string,
+    body: { messageIds: string[]; targetConversationIds: string[] },
+  ) =>
+    request<{ messages: ChatMessageDTO[] }>(
+      `/api/v1/conversations/${sourceConversationId}/messages/forward`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  uploadMessageAttachments: uploadMessageAttachmentsImpl,
+  uploadAttachment: uploadMessageAttachmentsImpl,
+
+  updateConversation: (token: string, conversationId: string, body: UpdateConversationInput) =>
+    request<{ conversation: ConversationSummaryDTO }>(
+      `/api/v1/conversations/${conversationId}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      token,
+    ),
+
+  updateConversationPreferences: (
     token: string,
     conversationId: string,
-    fileOrFiles: File | File[],
-    options?: {
-      caption?: string;
-      replyToId?: string;
-      isVoice?: boolean;
-      durationSec?: number;
-      waveform?: number[];
-    },
-  ): Promise<{ message: ChatMessageDTO; attachment: AttachmentDTO; attachments?: AttachmentDTO[] }> => {
-    const form = new FormData();
-    if (options?.caption) form.append("caption", options.caption);
-    if (options?.replyToId) form.append("replyToId", options.replyToId);
-    if (options?.isVoice) form.append("isVoice", "true");
-    if (options?.durationSec !== undefined) form.append("durationSec", String(options.durationSec));
-    if (options?.waveform && options.waveform.length > 0) {
-      form.append("waveform", JSON.stringify(options.waveform));
-    }
-    const files = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles];
-    for (const file of files) {
-      form.append("file", file);
-    }
+    body: UpdateConversationPreferencesInput,
+  ) =>
+    request<{
+      ok: boolean;
+      preferences: { mutedUntil: string | null; isArchived: boolean; markedUnread: boolean };
+    }>(
+      `/api/v1/conversations/${conversationId}/preferences`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      token,
+    ),
 
-    const uploadController = new AbortController();
-    const uploadTimer = window.setTimeout(() => uploadController.abort(), 60_000);
-    let res: Response;
-    try {
-      res = await fetch(`/api/v1/conversations/${conversationId}/attachments`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-        },
-        body: form,
-        signal: uploadController.signal,
-      });
-    } finally {
-      window.clearTimeout(uploadTimer);
-    }
+  createPoll: (token: string, conversationId: string, body: CreatePollInput) =>
+    request<{ message: ChatMessageDTO; poll: PollDTO | null }>(
+      `/api/v1/conversations/${conversationId}/polls`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
 
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+  votePoll: (token: string, pollId: string, body: VotePollInput) =>
+    request<{ poll: PollDTO | null }>(
+      `/api/v1/polls/${pollId}/vote`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  getUsersPresence: (token: string, userIds?: string[]) => {
+    const params = new URLSearchParams();
+    if (userIds && userIds.length > 0) {
+      params.set("userIds", userIds.join(","));
     }
-    return data as {
-      message: ChatMessageDTO;
-      attachment: AttachmentDTO;
-      attachments?: AttachmentDTO[];
-    };
+    const qs = params.toString();
+    return request<{ presences: UserPresenceDTO[] }>(
+      `/api/v1/users/presence${qs ? `?${qs}` : ""}`,
+      {},
+      token,
+    );
   },
 
   listScheduledMessages: (token: string, conversationId: string) =>

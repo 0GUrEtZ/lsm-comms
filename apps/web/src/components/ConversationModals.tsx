@@ -7,7 +7,9 @@ import {
   Link2,
   Loader2,
   Lock,
+  LogOut,
   MessageSquarePlus,
+  Pencil,
   Search,
   Trash2,
   UserPlus,
@@ -748,12 +750,24 @@ export interface MembersModalProps {
   onClose: () => void;
   title: string;
   conversationId: string;
+  conversationType?: "dm" | "group" | "channel" | "meeting";
+  description?: string | null;
+  isBroadcast?: boolean;
+  isPublic?: boolean;
+  currentUserId?: string;
   members: ConversationMemberDTO[];
   canManage: boolean;
   availableUsers: PublicUser[];
   onAddMembers: (userIds: string[]) => Promise<void>;
   onChangeRole: (userId: string, role: MemberRole) => Promise<void>;
   onRemoveMember: (userId: string) => Promise<void>;
+  onUpdateConversation?: (data: {
+    title?: string;
+    description?: string | null;
+    isBroadcast?: boolean;
+    isPublic?: boolean;
+  }) => Promise<void>;
+  onLeaveConversation?: () => Promise<void>;
 }
 
 export function MembersModal({
@@ -761,31 +775,81 @@ export function MembersModal({
   onClose,
   title,
   conversationId: _conversationId,
+  conversationType = "group",
+  description = null,
+  isBroadcast = false,
+  isPublic = true,
+  currentUserId,
   members,
   canManage,
   availableUsers,
   onAddMembers,
   onChangeRole,
   onRemoveMember,
+  onUpdateConversation,
+  onLeaveConversation,
 }: MembersModalProps) {
   const [selectedToAdd, setSelectedToAdd] = useState<string[]>([]);
+  const [memberSearch, setMemberSearch] = useState("");
+  const [addSearch, setAddSearch] = useState("");
   const [adding, setAdding] = useState(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [leaving, setLeaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [editOpen, setEditOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState(title);
+  const [editDescription, setEditDescription] = useState(description ?? "");
+  const [editBroadcast, setEditBroadcast] = useState(isBroadcast);
+  const [editPublic, setEditPublic] = useState(isPublic);
+  const [savingSettings, setSavingSettings] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setSelectedToAdd([]);
+      setMemberSearch("");
+      setAddSearch("");
       setAdding(false);
       setBusyUserId(null);
+      setLeaving(false);
       setError(null);
+      setEditOpen(false);
+      setSavingSettings(false);
+    } else {
+      setEditTitle(title);
+      setEditDescription(description ?? "");
+      setEditBroadcast(isBroadcast);
+      setEditPublic(isPublic);
     }
-  }, [open]);
+  }, [open, title, description, isBroadcast, isPublic]);
+
+  const filteredMembers = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
+    if (!q) return members;
+    return members.filter(
+      (m) =>
+        m.displayName.toLowerCase().includes(q) ||
+        (m.email?.toLowerCase().includes(q) ?? false) ||
+        ROLE_LABELS[m.role].toLowerCase().includes(q),
+    );
+  }, [members, memberSearch]);
 
   const nonMembers = useMemo(() => {
     const memberSet = new Set(members.map((m) => m.userId));
-    return availableUsers.filter((u) => !memberSet.has(u.id));
-  }, [availableUsers, members]);
+    const q = addSearch.trim().toLowerCase();
+    return availableUsers
+      .filter((u) => !memberSet.has(u.id))
+      .filter((u) => matchesUserQuery(u, q));
+  }, [availableUsers, members, addSearch]);
+
+  const myMembership = useMemo(
+    () => (currentUserId ? members.find((m) => m.userId === currentUserId) ?? null : null),
+    [members, currentUserId],
+  );
+  const isSelfOwner = myMembership?.role === "owner";
+  const isGroupOrChannel = conversationType === "group" || conversationType === "channel";
+  const canEditInfo = Boolean(canManage && onUpdateConversation && isGroupOrChannel);
+  const canLeave = Boolean(!isSelfOwner && onLeaveConversation && isGroupOrChannel);
 
   const toggleAddUser = (userId: string) => {
     setSelectedToAdd((prev) =>
@@ -831,95 +895,252 @@ export function MembersModal({
     }
   };
 
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateConversation || savingSettings) return;
+    const trimmedTitle = editTitle.trim();
+    if (!trimmedTitle) return;
+    setSavingSettings(true);
+    setError(null);
+    try {
+      await onUpdateConversation({
+        title: trimmedTitle,
+        description: editDescription.trim() || null,
+        ...(conversationType === "channel"
+          ? { isBroadcast: editBroadcast, isPublic: editPublic }
+          : {}),
+      });
+      setEditOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось сохранить настройки");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleLeave = async () => {
+    if (!onLeaveConversation || leaving) return;
+    setLeaving(true);
+    setError(null);
+    try {
+      await onLeaveConversation();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Не удалось покинуть чат");
+    } finally {
+      setLeaving(false);
+    }
+  };
+
   return (
     <ModalShell
       open={open}
       onClose={onClose}
       testId="members-modal"
       title={`Участники · ${title}`}
-      subtitle={`Всего участников: ${members.length}`}
+      subtitle={`Всего участников: ${members.length}${description ? ` · ${description}` : ""}`}
       icon={<Users className="h-4 w-4" />}
     >
-      <div className="space-y-5">
+      <div className="space-y-4">
         {error && (
           <div className="rounded-xl border border-red-500/30 bg-red-950/60 px-3 py-2 text-xs text-red-300">
             {error}
           </div>
         )}
 
-        {/* Current members list */}
-        <div className="lsm-scroll max-h-64 space-y-2 overflow-y-auto pr-1">
-          {members.map((member) => {
-            const isOwner = member.role === "owner";
-            const isBusy = busyUserId === member.userId;
-            return (
-              <div
-                key={member.userId}
-                className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-[#0e1621]/75 px-3 py-2.5"
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <div
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-xs font-semibold text-white shadow-sm ${getAvatarGradient(member.displayName)}`}
-                  >
-                    {getInitials(member.displayName)}
+        {/* Edit Group/Channel title & description */}
+        {canEditInfo && (
+          <div className="rounded-xl border border-white/[0.06] bg-[#0e1621]/75 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-200">
+                  {conversationType === "channel" ? "Настройки канала" : "Настройки группы"}
+                </div>
+                {!editOpen && (
+                  <div className="mt-0.5 truncate text-[11px] text-slate-400">
+                    {description || "Без описания"}
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium text-slate-100">
-                        {member.displayName}
-                      </span>
-                      {member.isExternal && (
-                        <span className="shrink-0 rounded-md border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                          Внешний
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="toggle-edit-conv-btn"
+                onClick={() => setEditOpen((v) => !v)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#17212b] px-2.5 py-1 text-xs font-medium text-sky-300 transition hover:bg-[#202d3b]"
+              >
+                <Pencil className="h-3 w-3" />
+                {editOpen ? "Скрыть" : "Редактировать"}
+              </button>
+            </div>
+
+            {editOpen && (
+              <form onSubmit={(e) => void handleSaveSettings(e)} className="mt-3 space-y-2.5">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Название
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={100}
+                    data-testid="edit-conv-title-input"
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#17212b] px-3 py-1.5 text-xs text-slate-100 focus:border-sky-500/60 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Описание
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={300}
+                    data-testid="edit-conv-desc-input"
+                    value={editDescription}
+                    onChange={(e) => setEditDescription(e.target.value)}
+                    placeholder="Описание..."
+                    className="w-full resize-none rounded-xl border border-white/[0.08] bg-[#17212b] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+                  />
+                </div>
+                {conversationType === "channel" && (
+                  <div className="space-y-1.5 pt-0.5">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={editBroadcast}
+                        onChange={(e) => setEditBroadcast(e.target.checked)}
+                        className="rounded border-slate-600 bg-[#17212b] text-sky-500"
+                      />
+                      Режим трансляции (пишут только админы)
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={editPublic}
+                        onChange={(e) => setEditPublic(e.target.checked)}
+                        className="rounded border-slate-600 bg-[#17212b] text-sky-500"
+                      />
+                      Публичный канал
+                    </label>
+                  </div>
+                )}
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={savingSettings}
+                    onClick={() => setEditOpen(false)}
+                    className="rounded-lg px-3 py-1.5 text-xs text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="submit"
+                    data-testid="save-conv-settings-btn"
+                    disabled={savingSettings || !editTitle.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#3390ec] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#2b7fd4] disabled:opacity-50"
+                  >
+                    {savingSettings && <Loader2 className="h-3 w-3 animate-spin" />}
+                    Сохранить
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {/* Member search filter */}
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            data-testid="members-search-input"
+            value={memberSearch}
+            onChange={(e) => setMemberSearch(e.target.value)}
+            placeholder="Поиск участников по имени, email или роли..."
+            className="w-full rounded-xl border border-white/[0.08] bg-[#0e1621] py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+          />
+        </div>
+
+        {/* Current members list */}
+        <div className="lsm-scroll max-h-60 space-y-2 overflow-y-auto pr-1">
+          {filteredMembers.length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-500">
+              Участники не найдены
+            </div>
+          ) : (
+            filteredMembers.map((member) => {
+              const isOwner = member.role === "owner";
+              const isBusy = busyUserId === member.userId;
+              return (
+                <div
+                  key={member.userId}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-[#0e1621]/75 px-3 py-2.5"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <div
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-xs font-semibold text-white shadow-sm ${getAvatarGradient(member.displayName)}`}
+                    >
+                      {getInitials(member.displayName)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-sm font-medium text-slate-100">
+                          {member.displayName}
                         </span>
+                        {member.isExternal && (
+                          <span className="shrink-0 rounded-md border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            Внешний
+                          </span>
+                        )}
+                      </div>
+                      {member.email && (
+                        <div className="truncate text-xs text-slate-400">{member.email}</div>
                       )}
                     </div>
-                    {member.email && (
-                      <div className="truncate text-xs text-slate-400">{member.email}</div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    {canManage && !isOwner ? (
+                      <>
+                        <select
+                          aria-label={`Роль для ${member.displayName}`}
+                          disabled={isBusy}
+                          value={member.role}
+                          onChange={(e) =>
+                            void handleRoleChange(member.userId, e.target.value as MemberRole)
+                          }
+                          className="rounded-lg border border-white/[0.1] bg-[#17212b] px-2 py-1 text-xs text-slate-200 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
+                        >
+                          <option value="admin">{ROLE_LABELS.admin}</option>
+                          <option value="member">{ROLE_LABELS.member}</option>
+                          <option value="readonly">{ROLE_LABELS.readonly}</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleRemove(member.userId)}
+                          title="Удалить участника"
+                          aria-label={`Удалить ${member.displayName}`}
+                          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-red-950/40 hover:text-red-400 disabled:opacity-50"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </>
+                    ) : (
+                      <span className="rounded-lg bg-[#242f3d] px-2 py-0.5 text-[11px] font-medium text-slate-300">
+                        {ROLE_LABELS[member.role]}
+                      </span>
                     )}
                   </div>
                 </div>
-
-                <div className="flex shrink-0 items-center gap-2">
-                  {canManage && !isOwner ? (
-                    <>
-                      <select
-                        aria-label={`Роль для ${member.displayName}`}
-                        disabled={isBusy}
-                        value={member.role}
-                        onChange={(e) =>
-                          void handleRoleChange(member.userId, e.target.value as MemberRole)
-                        }
-                        className="rounded-lg border border-white/[0.1] bg-[#17212b] px-2 py-1 text-xs text-slate-200 focus:border-sky-500/60 focus:outline-none disabled:opacity-50"
-                      >
-                        <option value="admin">{ROLE_LABELS.admin}</option>
-                        <option value="member">{ROLE_LABELS.member}</option>
-                        <option value="readonly">{ROLE_LABELS.readonly}</option>
-                      </select>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleRemove(member.userId)}
-                        title="Удалить участника"
-                        aria-label={`Удалить ${member.displayName}`}
-                        className="rounded-lg p-1.5 text-slate-400 transition hover:bg-red-950/40 hover:text-red-400 disabled:opacity-50"
-                      >
-                        {isBusy ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </>
-                  ) : (
-                    <span className="rounded-lg bg-[#242f3d] px-2 py-0.5 text-[11px] font-medium text-slate-300">
-                      {ROLE_LABELS[member.role]}
-                    </span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
 
         {/* Add colleagues section */}
@@ -930,8 +1151,22 @@ export function MembersModal({
               Добавить коллег
             </div>
 
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                data-testid="members-add-search-input"
+                value={addSearch}
+                onChange={(e) => setAddSearch(e.target.value)}
+                placeholder="Фильтр коллег для добавления..."
+                className="w-full rounded-xl border border-white/[0.08] bg-[#0e1621] py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+              />
+            </div>
+
             {nonMembers.length === 0 ? (
-              <p className="text-xs text-slate-500">Все коллеги уже добавлены.</p>
+              <p className="text-xs text-slate-500">
+                {addSearch.trim() ? "Коллеги по запросу не найдены." : "Все коллеги уже добавлены."}
+              </p>
             ) : (
               <>
                 <div className="lsm-scroll max-h-40 space-y-1 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0e1621]/70 p-2">
@@ -997,6 +1232,26 @@ export function MembersModal({
                 </button>
               </>
             )}
+          </div>
+        )}
+
+        {/* Leave group/channel for non-owners */}
+        {canLeave && (
+          <div className="border-t border-white/[0.06] pt-3">
+            <button
+              type="button"
+              data-testid="leave-conversation-btn"
+              disabled={leaving}
+              onClick={() => void handleLeave()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 disabled:opacity-50"
+            >
+              {leaving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <LogOut className="h-3.5 w-3.5" />
+              )}
+              {conversationType === "channel" ? "Покинуть канал" : "Покинуть группу"}
+            </button>
           </div>
         )}
       </div>

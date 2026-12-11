@@ -8,6 +8,7 @@ import {
   assertConversationAccess,
   markSenderReadAndNotifyNewMessage,
 } from "../routes/messenger.js";
+import { scheduleLinkPreviewUnfurl } from "./link-preview.js";
 
 export async function dispatchScheduledMessageById(
   scheduledId: string,
@@ -28,16 +29,26 @@ export async function dispatchScheduledMessageById(
   }
 
   const [sender] = await db
-    .select({ id: users.id, role: users.role, displayName: users.displayName })
+    .select({
+      id: users.id,
+      role: users.role,
+      displayName: users.displayName,
+      isBlocked: users.isBlocked,
+    })
     .from(users)
     .where(eq(users.id, candidate.senderId))
     .limit(1);
 
-  if (!sender) {
+  if (!sender || sender.isBlocked) {
     await db
       .update(scheduledMessages)
       .set({ status: "cancelled" })
       .where(and(eq(scheduledMessages.id, scheduledId), eq(scheduledMessages.status, "pending")));
+    if (sender?.isBlocked) {
+      getSocketServer()?.to(`user:${candidate.senderId}`).emit("scheduled:updated", {
+        conversationId: candidate.conversationId,
+      });
+    }
     return null;
   }
 
@@ -116,6 +127,14 @@ export async function dispatchScheduledMessageById(
     conversationId: claimed.conversationId,
   });
   void markSenderReadAndNotifyNewMessage(claimed.conversationId, dto!);
+
+  if (claimed.type === "text") {
+    scheduleLinkPreviewUnfurl({
+      messageId: inserted.id,
+      conversationId: claimed.conversationId,
+      content: claimed.content,
+    });
+  }
 
   return dto!;
 }

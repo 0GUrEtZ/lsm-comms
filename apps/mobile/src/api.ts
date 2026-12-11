@@ -3,12 +3,17 @@ import type {
   AgentMode,
   AgentPoolStatusDTO,
   AgentToolExecutionDTO,
+  AttachmentDTO,
   CalendarEventDTO,
   CallInviteDTO,
   ChatFolderDTO,
   ChatMessageDTO,
+  ConversationAttachmentItemDTO,
+  ConversationLinkItemDTO,
+  ConversationMemberDTO,
   ConversationSummaryDTO,
   DirectCallDTO,
+  GlobalSearchMessageDTO,
   JoinMeetingResponse,
   MeetingActionItemDTO,
   MeetingActionItemStatus,
@@ -17,9 +22,12 @@ import type {
   MeetingInsightsResponseDTO,
   MeetingSlugInfoDTO,
   MeetingSummary,
+  PinScope,
+  PollDTO,
   PublicUser,
   RegisteredAgentDTO,
   TranscriptUtteranceDTO,
+  UserPresenceDTO,
 } from "./types";
 
 export class ApiError extends Error {
@@ -185,11 +193,40 @@ export const mobileApi = {
     );
   },
 
+  getUsersPresence: (baseUrl: string, token: string, userIds?: string[]) => {
+    const qs =
+      userIds && userIds.length > 0
+        ? `?userIds=${encodeURIComponent(userIds.join(","))}`
+        : "";
+    return request<{ presences: UserPresenceDTO[] }>(
+      baseUrl,
+      `/api/v1/users/presence${qs}`,
+      {},
+      token,
+    );
+  },
+
   listConversations: (baseUrl: string, token: string) =>
     request<{ conversations: ConversationSummaryDTO[] }>(
       baseUrl,
       "/api/v1/conversations",
       {},
+      token,
+    ),
+
+  discoverChannels: (baseUrl: string, token: string) =>
+    request<{ channels: ConversationSummaryDTO[] }>(
+      baseUrl,
+      "/api/v1/conversations/discover",
+      {},
+      token,
+    ),
+
+  joinPublicChannel: (baseUrl: string, token: string, conversationId: string) =>
+    request<{ conversation: ConversationSummaryDTO }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/join`,
+      { method: "POST" },
       token,
     ),
 
@@ -204,7 +241,7 @@ export const mobileApi = {
   createGroup: (
     baseUrl: string,
     token: string,
-    body: { title: string; memberIds: string[] },
+    body: { title: string; memberIds: string[]; description?: string },
   ) =>
     request<{ conversation: ConversationSummaryDTO }>(
       baseUrl,
@@ -213,8 +250,102 @@ export const mobileApi = {
       token,
     ),
 
-  markConversationRead: (baseUrl: string, token: string, conversationId: string) =>
+  createChannel: (
+    baseUrl: string,
+    token: string,
+    body: {
+      title: string;
+      description?: string;
+      isBroadcast?: boolean;
+      isPublic?: boolean;
+      memberIds?: string[];
+    },
+  ) =>
+    request<{ conversation: ConversationSummaryDTO }>(
+      baseUrl,
+      "/api/v1/conversations/channels",
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  updateConversation: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    body: {
+      title?: string;
+      description?: string | null;
+      isBroadcast?: boolean;
+      isPublic?: boolean;
+    },
+  ) =>
+    request<{ conversation: ConversationSummaryDTO }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      token,
+    ),
+
+  updateConversationPreferences: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    body: {
+      mutedUntil?: string | null;
+      isArchived?: boolean;
+      markedUnread?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      preferences: {
+        mutedUntil: string | null;
+        isArchived: boolean;
+        markedUnread: boolean;
+      };
+    }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/preferences`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      token,
+    ),
+
+  pinConversation: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    pinned: boolean,
+  ) =>
+    request<{ ok: boolean; isPinned: boolean; pinOrder: number | null }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/pin`,
+      { method: "PATCH", body: JSON.stringify({ pinned }) },
+      token,
+    ),
+
+  listConversationMembers: (baseUrl: string, token: string, conversationId: string) =>
+    request<{ members: ConversationMemberDTO[] }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/members`,
+      {},
+      token,
+    ),
+
+  removeConversationMember: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    userId: string,
+  ) =>
     request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/members/${userId}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  markConversationRead: (baseUrl: string, token: string, conversationId: string) =>
+    request<{ ok: boolean; lastReadAt?: string }>(
       baseUrl,
       `/api/v1/conversations/${conversationId}/read`,
       { method: "POST" },
@@ -222,7 +353,7 @@ export const mobileApi = {
     ),
 
   listChatFolders: (baseUrl: string, token: string) =>
-    request<{ folders: ChatFolderDTO[]; totalChatsUnread: number }>(
+    request<{ folders: ChatFolderDTO[]; totalChatsUnread?: number }>(
       baseUrl,
       "/api/v1/chat-folders",
       {},
@@ -233,21 +364,107 @@ export const mobileApi = {
     baseUrl: string,
     token: string,
     conversationId: string,
-    options?: boolean | { pinnedOnly?: boolean; before?: string; limit?: number },
+    options?:
+      | boolean
+      | {
+          q?: string;
+          pinnedOnly?: boolean;
+          before?: string;
+          after?: string;
+          limit?: number;
+          signal?: AbortSignal;
+        },
   ) => {
     const params = new URLSearchParams();
+    let signal: AbortSignal | undefined;
     if (typeof options === "boolean") {
       if (options) params.set("pinnedOnly", "true");
     } else if (options) {
+      if (options.q?.trim()) params.set("q", options.q.trim());
       if (options.pinnedOnly) params.set("pinnedOnly", "true");
       if (options.before) params.set("before", options.before);
+      if (options.after) params.set("after", options.after);
       if (options.limit) params.set("limit", String(options.limit));
+      signal = options.signal;
     }
     const qs = params.toString();
     return request<{ messages: ChatMessageDTO[]; hasMore?: boolean; nextCursor?: string | null }>(
       baseUrl,
       `/api/v1/conversations/${conversationId}/messages${qs ? `?${qs}` : ""}`,
-      {},
+      { signal },
+      token,
+    );
+  },
+
+  listMessagesAround: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    messageId: string,
+    options?: { signal?: AbortSignal },
+  ) =>
+    request<{
+      messages: ChatMessageDTO[];
+      anchorMessageId: string;
+      hasMoreOlder: boolean;
+      hasMoreNewer: boolean;
+      olderCursor: string | null;
+      newerCursor: string | null;
+    }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages/around/${messageId}`,
+      { signal: options?.signal },
+      token,
+    ),
+
+  searchGlobalMessages: (
+    baseUrl: string,
+    token: string,
+    options: {
+      q?: string;
+      conversationId?: string;
+      hasAttachment?: boolean;
+      limit?: number;
+      signal?: AbortSignal;
+    },
+  ) => {
+    const params = new URLSearchParams();
+    if (options.q?.trim()) params.set("q", options.q.trim());
+    if (options.conversationId) params.set("conversationId", options.conversationId);
+    if (options.hasAttachment) params.set("hasAttachment", "true");
+    if (options.limit) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    return request<{ messages: GlobalSearchMessageDTO[] }>(
+      baseUrl,
+      `/api/v1/messages/search${qs ? `?${qs}` : ""}`,
+      { signal: options.signal },
+      token,
+    );
+  },
+
+  listConversationAttachments: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    options?: {
+      kind?: "media" | "files" | "links";
+      limit?: number;
+      before?: string;
+      signal?: AbortSignal;
+    },
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.kind) params.set("kind", options.kind);
+    if (options?.limit) params.set("limit", String(options.limit));
+    if (options?.before) params.set("before", options.before);
+    const qs = params.toString();
+    return request<
+      | { kind: "media" | "files"; items: ConversationAttachmentItemDTO[] }
+      | { kind: "links"; items: ConversationLinkItemDTO[] }
+    >(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/attachments${qs ? `?${qs}` : ""}`,
+      { signal: options?.signal },
       token,
     );
   },
@@ -268,25 +485,158 @@ export const mobileApi = {
       token,
     ),
 
+  editMessage: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    messageId: string,
+    content: string,
+  ) =>
+    request<{ message: ChatMessageDTO }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages/${messageId}`,
+      { method: "PATCH", body: JSON.stringify({ content }) },
+      token,
+    ),
+
+  deleteMessage: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    messageId: string,
+  ) =>
+    request<{ ok: boolean; messageId: string; deletedAt: string }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages/${messageId}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  forwardMessages: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    body: { messageIds: string[]; targetConversationIds: string[] },
+  ) =>
+    request<{ messages: ChatMessageDTO[] }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages/forward`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
   uploadAttachment: (
     baseUrl: string,
     token: string,
     conversationId: string,
-    file: { uri: string; name: string; type: string },
-    caption?: string,
+    fileOrFiles:
+      | { uri: string; name: string; type: string }
+      | Array<{ uri: string; name: string; type: string }>,
+    options?:
+      | string
+      | {
+          caption?: string;
+          replyToId?: string;
+          isVoice?: boolean;
+          durationSec?: number;
+          waveform?: number[];
+        },
   ) => {
+    const opts = typeof options === "string" ? { caption: options } : options;
     const form = new FormData();
-    form.append("file", file as unknown as Blob);
-    if (caption?.trim()) {
-      form.append("caption", caption.trim());
+    const files = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles];
+    for (const file of files) {
+      form.append("file", file as unknown as Blob);
     }
-    return request<{ message: ChatMessageDTO }>(
+    if (opts?.caption?.trim()) {
+      form.append("caption", opts.caption.trim());
+    }
+    if (opts?.replyToId) {
+      form.append("replyToId", opts.replyToId);
+    }
+    if (opts?.isVoice) {
+      form.append("isVoice", "true");
+    }
+    if (opts?.durationSec !== undefined && Number.isFinite(opts.durationSec)) {
+      form.append("durationSec", String(Math.max(0, Math.round(opts.durationSec))));
+    }
+    if (opts?.waveform && opts.waveform.length > 0) {
+      form.append("waveform", JSON.stringify(opts.waveform));
+    }
+    return request<{ message: ChatMessageDTO; attachment?: AttachmentDTO; attachments?: AttachmentDTO[] }>(
       baseUrl,
       `/api/v1/conversations/${conversationId}/attachments`,
       { method: "POST", body: form },
       token,
     );
   },
+
+  uploadVoiceAttachment: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    file: { uri: string; name?: string; type?: string },
+    options?: {
+      durationSec?: number;
+      waveform?: number[];
+      replyToId?: string;
+    },
+  ) => {
+    const form = new FormData();
+    form.append("file", {
+      uri: file.uri,
+      name: file.name || `voice-${Date.now()}.m4a`,
+      type: file.type || "audio/mp4",
+    } as unknown as Blob);
+    form.append("isVoice", "true");
+    if (options?.durationSec !== undefined && Number.isFinite(options.durationSec)) {
+      form.append("durationSec", String(Math.max(0, Math.round(options.durationSec))));
+    }
+    if (options?.waveform && options.waveform.length > 0) {
+      form.append("waveform", JSON.stringify(options.waveform));
+    }
+    if (options?.replyToId) {
+      form.append("replyToId", options.replyToId);
+    }
+    return request<{ message: ChatMessageDTO; attachment?: AttachmentDTO; attachments?: AttachmentDTO[] }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/attachments`,
+      { method: "POST", body: form },
+      token,
+    );
+  },
+
+  createPoll: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    body: {
+      question: string;
+      options: string[];
+      allowMultiple?: boolean;
+      isAnonymous?: boolean;
+    },
+  ) =>
+    request<{ message: ChatMessageDTO; poll: PollDTO | null }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/polls`,
+      { method: "POST", body: JSON.stringify(body) },
+      token,
+    ),
+
+  votePoll: (
+    baseUrl: string,
+    token: string,
+    pollId: string,
+    optionIds: string[],
+    mode?: "toggle" | "replace",
+  ) =>
+    request<{ poll: PollDTO | null }>(
+      baseUrl,
+      `/api/v1/polls/${pollId}/vote`,
+      { method: "POST", body: JSON.stringify(mode ? { optionIds, mode } : { optionIds }) },
+      token,
+    ),
 
   toggleReaction: (
     baseUrl: string,
@@ -302,17 +652,43 @@ export const mobileApi = {
       token,
     ),
 
+  togglePinMessage: (
+    baseUrl: string,
+    token: string,
+    conversationId: string,
+    messageId: string,
+    pinned?: boolean,
+    scope: PinScope = "all",
+  ) =>
+    request<{
+      messageId: string;
+      scope: PinScope;
+      pinnedAt: string | null;
+      personalPinnedAt: string | null;
+    }>(
+      baseUrl,
+      `/api/v1/conversations/${conversationId}/messages/${messageId}/pin`,
+      { method: "POST", body: JSON.stringify({ ...(pinned !== undefined ? { pinned } : {}), scope }) },
+      token,
+    ),
+
   pinMessage: (
     baseUrl: string,
     token: string,
     conversationId: string,
     messageId: string,
     pinned: boolean,
+    scope: PinScope = "all",
   ) =>
-    request<{ messageId: string; pinnedAt: string | null }>(
+    request<{
+      messageId: string;
+      scope: PinScope;
+      pinnedAt: string | null;
+      personalPinnedAt: string | null;
+    }>(
       baseUrl,
       `/api/v1/conversations/${conversationId}/messages/${messageId}/pin`,
-      { method: "POST", body: JSON.stringify({ pinned, scope: "all" }) },
+      { method: "POST", body: JSON.stringify({ pinned, scope }) },
       token,
     ),
 

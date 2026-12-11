@@ -2,6 +2,8 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { Socket } from "socket.io-client";
 import {
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -12,10 +14,13 @@ import {
   CalendarClock,
   CalendarDays,
   Check,
+  ChevronDown,
+  ChevronRight,
   Compass,
   Copy,
   Download,
   Edit3,
+  FileSearch,
   FileText,
   Film,
   Folder,
@@ -28,8 +33,10 @@ import {
   Lock,
   LogOut,
   Mail,
+  MailOpen,
   Megaphone,
   MessageSquare,
+  MoreVertical,
   Pencil,
   Phone,
   PhoneOff,
@@ -74,6 +81,7 @@ import {
   type SendExchangeMailInput,
   type ServerToClientEvents,
   type UpdateMeetingOccurrenceInput,
+  type UserPresenceDTO,
 } from "@lsm/shared";
 import { api, ApiError, isLobbyWaitingResponse } from "./api";
 import type { CalendarScope, CalendarViewMode } from "./components/CalendarPanel";
@@ -84,6 +92,7 @@ import {
   FolderIconGlyph,
 } from "./components/ChatFoldersModal";
 import { ChatPanel } from "./components/ChatPanel";
+import { GlobalSearchModal } from "./components/chat/GlobalSearchModal";
 import {
   DiscoverChannelsModal,
   ExternalInviteModal,
@@ -103,7 +112,8 @@ import {
   loadActiveCallRecovery,
   saveActiveCallRecovery,
 } from "./lib/callResilience";
-import { acquireSharedSocket } from "./lib/sharedSocket";
+import { CHAT_DRAFT_CHANGED_EVENT, loadAllChatDraftSummaries } from "./lib/chatDrafts";
+import { acquireSharedSocket, retainSharedRoom } from "./lib/sharedSocket";
 import { getDesktopBridge } from "./lib/desktopBridge";
 import {
   registerAppServiceWorker,
@@ -263,6 +273,12 @@ function formatDuration(sec: number | null): string {
   return `${mins}:${String(rem).padStart(2, "0")}`;
 }
 
+function isConversationMuted(conv: ConversationSummaryDTO | undefined | null): boolean {
+  if (!conv?.mutedUntil) return false;
+  const ts = Date.parse(conv.mutedUntil);
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
 function formatLastMessageSnippet(conv: ConversationSummaryDTO): string {
   const last = conv.lastMessage;
   if (!last) return "Нет сообщений";
@@ -277,6 +293,9 @@ function formatLastMessageSnippet(conv: ConversationSummaryDTO): string {
       break;
     case "voice":
       body = "Голосовое сообщение";
+      break;
+    case "poll":
+      body = last.content?.trim() ? `📊 ${last.content.trim()}` : "📊 Опрос";
       break;
     case "media":
     case "file":
@@ -403,8 +422,23 @@ export function App() {
   );
   const [discoverOpen, setDiscoverOpen] = useState(false);
   const [membersModalOpen, setMembersModalOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [pendingJumpTarget, setPendingJumpTarget] = useState<{
+    conversationId: string;
+    messageId: string;
+  } | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [joiningChannelId, setJoiningChannelId] = useState<string | null>(null);
+
+  // Presence, typing, drafts, archive, per-chat quick actions
+  const [userPresences, setUserPresences] = useState<Record<string, UserPresenceDTO>>({});
+  const [typingByConv, setTypingByConv] = useState<
+    Record<string, Array<{ userId: string; displayName: string; expiresAt: number }>>
+  >({});
+  const [draftSnippets, setDraftSnippets] = useState<Record<string, string>>({});
+  const [archiveExpanded, setArchiveExpanded] = useState(false);
+  const [openConvMenuId, setOpenConvMenuId] = useState<string | null>(null);
+  const [prefBusyId, setPrefBusyId] = useState<string | null>(null);
 
   // Direct calls state
   const [incomingCall, setIncomingCall] = useState<IncomingCallPayload | null>(null);
@@ -505,6 +539,20 @@ export function App() {
   conversationsRef.current = conversations;
   const effectiveNavRef = useRef<NavSection>("chats");
   const soundEnabledRef = useRef(soundEnabled);
+  const countedNotifyMsgIdsRef = useRef<Set<string>>(new Set());
+  const pendingNotifyByConvRef = useRef<
+    Map<
+      string,
+      {
+        messageId: string;
+        senderName: string;
+        content: string;
+        createdAt: string;
+        expiresAt: number;
+      }
+    >
+  >(new Map());
+  const skipAutoReadConvIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     isCallMinimizedRef.current = isCallMinimized;
@@ -674,7 +722,13 @@ export function App() {
   }, [chatFolders, messengerConversations]);
 
   const totalUnreadMessages = useMemo(
-    () => messengerConversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0),
+    () =>
+      messengerConversations.reduce((acc, c) => {
+        if (c.isArchived) return acc;
+        if ((c.unreadCount || 0) > 0) return acc + c.unreadCount;
+        if (c.markedUnread) return acc + 1;
+        return acc;
+      }, 0),
     [messengerConversations],
   );
 
@@ -693,14 +747,24 @@ export function App() {
     );
   }, [messengerConversations, activeFolder, normalizedSidebarSearch]);
 
-  const pinnedInView = useMemo(
-    () => filteredMessengerConversations.filter((c) => c.isPinned),
+  const activeInView = useMemo(
+    () => filteredMessengerConversations.filter((c) => !c.isArchived),
     [filteredMessengerConversations],
   );
 
-  const unpinnedInView = useMemo(
-    () => filteredMessengerConversations.filter((c) => !c.isPinned),
+  const archivedInView = useMemo(
+    () => filteredMessengerConversations.filter((c) => Boolean(c.isArchived)),
     [filteredMessengerConversations],
+  );
+
+  const pinnedInView = useMemo(
+    () => activeInView.filter((c) => c.isPinned),
+    [activeInView],
+  );
+
+  const unpinnedInView = useMemo(
+    () => activeInView.filter((c) => !c.isPinned),
+    [activeInView],
   );
 
   useEffect(() => {
@@ -759,15 +823,127 @@ export function App() {
     return conversations.find((c) => c.id === selectedConversationId) ?? null;
   }, [conversations, selectedConversationId]);
   const selectedConversationUnreadCount = selectedConversation?.unreadCount ?? 0;
+  const selectedConversationMarkedUnread = Boolean(selectedConversation?.markedUnread);
 
   const refreshConversations = useCallback(async (authToken: string) => {
     try {
       const res = await api.listConversations(authToken);
-      setConversations(res.conversations);
+      const now = Date.now();
+      setConversations((prev) => {
+        const prevMap = new Map(prev.map((item) => [item.id, item]));
+        return res.conversations.map((serverConv) => {
+          const pending = pendingNotifyByConvRef.current.get(serverConv.id);
+          if (!pending) return serverConv;
+          if (pending.expiresAt < now) {
+            pendingNotifyByConvRef.current.delete(serverConv.id);
+            return serverConv;
+          }
+          const serverLastId = serverConv.lastMessage?.id;
+          const serverLastTs = serverConv.lastMessage?.createdAt
+            ? Date.parse(serverConv.lastMessage.createdAt)
+            : 0;
+          const pendingTs = Date.parse(pending.createdAt);
+          if (
+            serverLastId === pending.messageId ||
+            (Number.isFinite(serverLastTs) && Number.isFinite(pendingTs) && serverLastTs >= pendingTs)
+          ) {
+            pendingNotifyByConvRef.current.delete(serverConv.id);
+            return serverConv;
+          }
+          const prevConv = prevMap.get(serverConv.id);
+          return {
+            ...serverConv,
+            unreadCount: Math.max(serverConv.unreadCount || 0, prevConv?.unreadCount || 0),
+            lastMessage: prevConv?.lastMessage ?? serverConv.lastMessage,
+          };
+        });
+      });
     } catch {
       // Ignore transient refresh errors
     }
   }, []);
+
+  const refreshPresences = useCallback(async (authToken: string) => {
+    try {
+      const res = await api.getUsersPresence(authToken);
+      const next: Record<string, UserPresenceDTO> = {};
+      for (const p of res.presences) {
+        next[p.userId] = p;
+      }
+      setUserPresences((prev) => ({ ...prev, ...next }));
+    } catch {
+      // Ignore transient presence errors
+    }
+  }, []);
+
+  // Load local draft summaries and subscribe to draft edits from MessageComposer
+  useEffect(() => {
+    if (!user) {
+      setDraftSnippets({});
+      return;
+    }
+    setDraftSnippets(loadAllChatDraftSummaries());
+    const onDraftChanged = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ conversationId?: string; text?: string; hasReply?: boolean }>
+      ).detail;
+      if (!detail?.conversationId) return;
+      const trimmed = (detail.text ?? "").trim();
+      setDraftSnippets((prev) => {
+        if (!trimmed) {
+          if (!(detail.conversationId! in prev)) return prev;
+          const next = { ...prev };
+          delete next[detail.conversationId!];
+          return next;
+        }
+        if (prev[detail.conversationId!] === trimmed) return prev;
+        return { ...prev, [detail.conversationId!]: trimmed };
+      });
+    };
+    window.addEventListener(CHAT_DRAFT_CHANGED_EVENT, onDraftChanged);
+    return () => window.removeEventListener(CHAT_DRAFT_CHANGED_EVENT, onDraftChanged);
+  }, [user]);
+
+  // Prune stale sidebar typing indicators
+  const hasAnyTyping = Object.keys(typingByConv).length > 0;
+  useEffect(() => {
+    if (!hasAnyTyping) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setTypingByConv((prev) => {
+        let changed = false;
+        const next: typeof prev = {};
+        for (const [convId, list] of Object.entries(prev)) {
+          const valid = list.filter((entry) => entry.expiresAt > now);
+          if (valid.length !== list.length) changed = true;
+          if (valid.length > 0) {
+            next[convId] = valid;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasAnyTyping]);
+
+  // Close open per-chat actions popover on outside click or Escape
+  useEffect(() => {
+    if (!openConvMenuId) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-conv-menu-root]")) return;
+      setOpenConvMenuId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenConvMenuId(null);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openConvMenuId]);
 
   const refreshChatFolders = useCallback(async (authToken: string) => {
     try {
@@ -1018,6 +1194,7 @@ export function App() {
     if (!token || !user) return;
     void refreshConversations(token);
     void refreshChatFolders(token);
+    void refreshPresences(token);
 
     if (user.role !== "guest") {
       void loadDirectoryUsers(token);
@@ -1029,6 +1206,7 @@ export function App() {
     user,
     refreshConversations,
     refreshChatFolders,
+    refreshPresences,
     loadDirectoryUsers,
     refreshMeetings,
     refreshExchangeAccount,
@@ -1098,11 +1276,46 @@ export function App() {
   useEffect(() => {
     if (effectiveNav === "chats") {
       const currentValid = messengerConversations.some((c) => c.id === selectedConversationId);
-      if (!currentValid && messengerConversations[0]) {
-        setSelectedConversationId(messengerConversations[0].id);
+      const preferred =
+        messengerConversations.find((c) => !c.isArchived) ?? messengerConversations[0];
+      if (!currentValid && preferred) {
+        setSelectedConversationId(preferred.id);
       }
     }
   }, [effectiveNav, messengerConversations, selectedConversationId]);
+
+  // Clear temporary "skip auto-read" guard once user switches away from that conversation
+  useEffect(() => {
+    if (
+      skipAutoReadConvIdRef.current &&
+      skipAutoReadConvIdRef.current !== selectedConversationId
+    ) {
+      skipAutoReadConvIdRef.current = null;
+    }
+  }, [selectedConversationId]);
+
+  // Subscribe to conversation rooms so sidebar shows live typing updates
+  const retainedRoomKey = useMemo(() => {
+    const ids = messengerConversations.slice(0, 50).map((c) => c.id);
+    if (selectedConversationId && !ids.includes(selectedConversationId)) {
+      ids.push(selectedConversationId);
+    }
+    ids.sort();
+    return ids.join(",");
+  }, [messengerConversations, selectedConversationId]);
+
+  useEffect(() => {
+    if (!token || !user || !retainedRoomKey) return;
+    const { socket, release } = acquireSharedSocket(token);
+    const ids = retainedRoomKey.split(",").filter(Boolean);
+    const releases = ids.map((id) =>
+      retainSharedRoom(socket, "conversation:join", "conversation:leave", id),
+    );
+    return () => {
+      for (const rel of releases) rel();
+      release();
+    };
+  }, [token, user, retainedRoomKey]);
 
   // Load members for selected conversation
   useEffect(() => {
@@ -1120,7 +1333,8 @@ export function App() {
       !user ||
       effectiveNav !== "chats" ||
       !selectedConversationId ||
-      selectedConversationUnreadCount <= 0 ||
+      (selectedConversationUnreadCount <= 0 && !selectedConversationMarkedUnread) ||
+      skipAutoReadConvIdRef.current === selectedConversationId ||
       (activeCall && !isCallMinimized)
     )
       return;
@@ -1130,10 +1344,13 @@ export function App() {
 
     const markNow = () => {
       if (document.hidden || (activeCallRef.current && !isCallMinimizedRef.current)) return;
+      if (skipAutoReadConvIdRef.current === selectedConversationId) return;
       const conv = conversationsRef.current.find((c) => c.id === selectedConversationId);
-      if (!conv || !conv.unreadCount) return;
+      if (!conv || (!conv.unreadCount && !conv.markedUnread)) return;
       setConversations((prev) =>
-        prev.map((c) => (c.id === selectedConversationId ? { ...c, unreadCount: 0 } : c)),
+        prev.map((c) =>
+          c.id === selectedConversationId ? { ...c, unreadCount: 0, markedUnread: false } : c,
+        ),
       );
       void api.markConversationRead(token, selectedConversationId).catch(() => {});
     };
@@ -1150,6 +1367,7 @@ export function App() {
     effectiveNav,
     selectedConversationId,
     selectedConversationUnreadCount,
+    selectedConversationMarkedUnread,
     activeCall,
     isCallMinimized,
     mobileDetailOpen,
@@ -1344,6 +1562,7 @@ export function App() {
       if (!active) return;
       syncIncomingCalls();
       void refreshConversations(token);
+      void refreshPresences(token);
     };
 
     const onConversationUpdated: ServerToClientEvents["conversation:updated"] = () => {
@@ -1353,12 +1572,65 @@ export function App() {
 
     const onConversationMembersUpdated = (payload: { conversationId?: string }) => {
       if (!active) return;
+      scheduleConversationsRefresh();
       if (
         payload?.conversationId &&
         payload.conversationId === selectedConversationIdRef.current
       ) {
         void refreshMembers(token, payload.conversationId);
       }
+    };
+
+    const onPresenceUpdate: ServerToClientEvents["presence:update"] = (payload) => {
+      if (!active || !payload?.userId) return;
+      setUserPresences((prev) => ({
+        ...prev,
+        [payload.userId]: payload,
+      }));
+    };
+
+    const onConversationTyping: ServerToClientEvents["conversation:typing"] = (payload) => {
+      if (!active || !payload?.conversationId || payload.userId === user.id) return;
+      setTypingByConv((prev) => {
+        const existing = prev[payload.conversationId] ?? [];
+        const filtered = existing.filter((entry) => entry.userId !== payload.userId);
+        if (!payload.isTyping) {
+          if (filtered.length === existing.length) return prev;
+          if (filtered.length === 0) {
+            const next = { ...prev };
+            delete next[payload.conversationId];
+            return next;
+          }
+          return { ...prev, [payload.conversationId]: filtered };
+        }
+        return {
+          ...prev,
+          [payload.conversationId]: [
+            ...filtered,
+            {
+              userId: payload.userId,
+              displayName: payload.displayName,
+              expiresAt: Date.now() + 6500,
+            },
+          ],
+        };
+      });
+    };
+
+    const onConversationRead: ServerToClientEvents["conversation:read"] = (payload) => {
+      if (!active || !payload?.conversationId || payload.userId === user.id) return;
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== payload.conversationId) return c;
+          if (c.peerUserId && payload.userId !== c.peerUserId) return c;
+          const prevTs = c.peerLastReadAt ? Date.parse(c.peerLastReadAt) : 0;
+          const nextTs = Date.parse(payload.lastReadAt);
+          if (Number.isFinite(prevTs) && Number.isFinite(nextTs) && nextTs <= prevTs) {
+            return c;
+          }
+          return { ...c, peerLastReadAt: payload.lastReadAt };
+        }),
+      );
     };
 
     const onCallIncoming: ServerToClientEvents["call:incoming"] = (payload) => {
@@ -1420,6 +1692,28 @@ export function App() {
 
     const onMessageNotify: ServerToClientEvents["conversation:message_notify"] = (payload) => {
       if (!active) return;
+
+      // Clear typing badge for sender immediately upon message arrival
+      if (payload.senderId) {
+        const senderId = payload.senderId;
+        setTypingByConv((prev) => {
+          const list = prev[payload.conversationId];
+          if (!list || list.length === 0) return prev;
+          const remaining = list.filter((entry) => entry.userId !== senderId);
+          if (remaining.length === list.length) return prev;
+          if (remaining.length === 0) {
+            const next = { ...prev };
+            delete next[payload.conversationId];
+            return next;
+          }
+          return { ...prev, [payload.conversationId]: remaining };
+        });
+      }
+
+      if (payload.senderId && payload.senderId === user.id) {
+        return;
+      }
+
       const isMobileViewport =
         typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
       const isViewingThisConv =
@@ -1430,15 +1724,80 @@ export function App() {
         (!isMobileViewport || mobileDetailOpenRef.current);
 
       if (isViewingThisConv) {
+        if (payload.messageId) {
+          countedNotifyMsgIdsRef.current.add(payload.messageId);
+          if (countedNotifyMsgIdsRef.current.size > 200) {
+            const firstKey = countedNotifyMsgIdsRef.current.values().next().value;
+            if (firstKey) countedNotifyMsgIdsRef.current.delete(firstKey);
+          }
+        }
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === payload.conversationId
+              ? {
+                  ...c,
+                  unreadCount: 0,
+                  markedUnread: false,
+                  lastMessage: {
+                    id: payload.messageId,
+                    senderName: payload.senderName,
+                    content: payload.preview,
+                    type: c.lastMessage?.id === payload.messageId ? c.lastMessage.type : "text",
+                    createdAt: payload.createdAt,
+                  },
+                }
+              : c,
+          ),
+        );
         void api.markConversationRead(token, payload.conversationId).catch(() => {});
         return;
       }
 
+      if (payload.messageId && countedNotifyMsgIdsRef.current.has(payload.messageId)) {
+        return;
+      }
+      if (payload.messageId) {
+        countedNotifyMsgIdsRef.current.add(payload.messageId);
+        if (countedNotifyMsgIdsRef.current.size > 200) {
+          const firstKey = countedNotifyMsgIdsRef.current.values().next().value;
+          if (firstKey) countedNotifyMsgIdsRef.current.delete(firstKey);
+        }
+        pendingNotifyByConvRef.current.set(payload.conversationId, {
+          messageId: payload.messageId,
+          senderName: payload.senderName,
+          content: payload.preview,
+          createdAt: payload.createdAt,
+          expiresAt: Date.now() + 8000,
+        });
+      }
+
       setConversations((prev) =>
-        prev.map((c) =>
-          c.id === payload.conversationId ? { ...c, unreadCount: (c.unreadCount || 0) + 1 } : c,
-        ),
+        prev.map((c) => {
+          if (c.id !== payload.conversationId) return c;
+          const alreadyHasThisMsg = Boolean(
+            payload.messageId && c.lastMessage?.id === payload.messageId,
+          );
+          return {
+            ...c,
+            unreadCount: alreadyHasThisMsg ? c.unreadCount || 0 : (c.unreadCount || 0) + 1,
+            markedUnread: false,
+            lastMessage: alreadyHasThisMsg
+              ? c.lastMessage
+              : {
+                  id: payload.messageId,
+                  senderName: payload.senderName,
+                  content: payload.preview,
+                  type: "text",
+                  createdAt: payload.createdAt,
+                },
+          };
+        }),
       );
+
+      const targetConv = conversationsRef.current.find((c) => c.id === payload.conversationId);
+      if (isConversationMuted(targetConv)) {
+        return;
+      }
 
       if (soundEnabledRef.current) {
         playNotificationChime();
@@ -1530,6 +1889,9 @@ export function App() {
     socket.on("connect", onConnect);
     socket.on("conversation:updated", onConversationUpdated);
     (socket as Socket).on("conversation:members_updated", onConversationMembersUpdated);
+    socket.on("presence:update", onPresenceUpdate);
+    socket.on("conversation:typing", onConversationTyping);
+    socket.on("conversation:read", onConversationRead);
     socket.on("call:incoming", onCallIncoming);
     socket.on("call:answered_elsewhere", onCallAnsweredElsewhere);
     socket.on("call:accepted", onCallAccepted);
@@ -1544,6 +1906,7 @@ export function App() {
       if (!active) return;
       syncIncomingCalls();
       void refreshConversations(token);
+      void refreshPresences(token);
     });
 
     return () => {
@@ -1564,6 +1927,9 @@ export function App() {
       socket.off("connect", onConnect);
       socket.off("conversation:updated", onConversationUpdated);
       (socket as Socket).off("conversation:members_updated", onConversationMembersUpdated);
+      socket.off("presence:update", onPresenceUpdate);
+      socket.off("conversation:typing", onConversationTyping);
+      socket.off("conversation:read", onConversationRead);
       socket.off("call:incoming", onCallIncoming);
       socket.off("call:answered_elsewhere", onCallAnsweredElsewhere);
       socket.off("call:accepted", onCallAccepted);
@@ -1580,6 +1946,7 @@ export function App() {
     user,
     refreshConversations,
     refreshChatFolders,
+    refreshPresences,
     refreshMembers,
     refreshMeetings,
     refreshCalendar,
@@ -2829,6 +3196,131 @@ export function App() {
     await refreshConversations(token);
   }
 
+  async function handleUpdateConversation(data: {
+    title?: string;
+    description?: string | null;
+    isBroadcast?: boolean;
+    isPublic?: boolean;
+  }) {
+    if (!token || !selectedConversation) return;
+    const res = await api.updateConversation(token, selectedConversation.id, data);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === selectedConversation.id ? { ...c, ...res.conversation } : c)),
+    );
+    await refreshConversations(token);
+  }
+
+  async function handleLeaveConversation() {
+    if (!token || !user || !selectedConversation) return;
+    const targetId = selectedConversation.id;
+    await api.removeConversationMember(token, targetId, user.id);
+    setMembersModalOpen(false);
+    setMobileDetailOpen(false);
+    setConversations((prev) => prev.filter((c) => c.id !== targetId));
+    setSelectedConversationId((prev) => (prev === targetId ? null : prev));
+    await refreshConversations(token);
+  }
+
+  async function handleToggleMuteConversation(conv: ConversationSummaryDTO) {
+    if (!token || prefBusyId) return;
+    const nextMutedUntil = isConversationMuted(conv) ? null : "2099-12-31T23:59:59.000Z";
+    setPrefBusyId(conv.id);
+    setOpenConvMenuId(null);
+    setWorkspaceError(null);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === conv.id ? { ...c, mutedUntil: nextMutedUntil } : c)),
+    );
+    try {
+      await api.updateConversationPreferences(token, conv.id, { mutedUntil: nextMutedUntil });
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : "Не удалось обновить настройки уведомлений",
+      );
+      await refreshConversations(token);
+    } finally {
+      setPrefBusyId(null);
+    }
+  }
+
+  async function handleToggleArchiveConversation(conv: ConversationSummaryDTO) {
+    if (!token || prefBusyId) return;
+    const nextArchived = !conv.isArchived;
+    setPrefBusyId(conv.id);
+    setOpenConvMenuId(null);
+    setWorkspaceError(null);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === conv.id ? { ...c, isArchived: nextArchived } : c)),
+    );
+    try {
+      await api.updateConversationPreferences(token, conv.id, { isArchived: nextArchived });
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : "Не удалось переместить чат в архив",
+      );
+      await refreshConversations(token);
+    } finally {
+      setPrefBusyId(null);
+    }
+  }
+
+  async function handleToggleUnreadConversation(conv: ConversationSummaryDTO) {
+    if (!token || prefBusyId) return;
+    const currentlyUnread = (conv.unreadCount || 0) > 0 || Boolean(conv.markedUnread);
+    setPrefBusyId(conv.id);
+    setOpenConvMenuId(null);
+    setWorkspaceError(null);
+    if (currentlyUnread) {
+      if (skipAutoReadConvIdRef.current === conv.id) {
+        skipAutoReadConvIdRef.current = null;
+      }
+      setConversations((prev) =>
+        prev.map((c) => (c.id === conv.id ? { ...c, unreadCount: 0, markedUnread: false } : c)),
+      );
+      try {
+        await api.markConversationRead(token, conv.id);
+      } catch (err) {
+        setWorkspaceError(
+          err instanceof Error ? err.message : "Не удалось отметить чат прочитанным",
+        );
+        await refreshConversations(token);
+      } finally {
+        setPrefBusyId(null);
+      }
+      return;
+    }
+
+    if (selectedConversationIdRef.current === conv.id) {
+      skipAutoReadConvIdRef.current = conv.id;
+    }
+    setConversations((prev) =>
+      prev.map((c) => (c.id === conv.id ? { ...c, markedUnread: true } : c)),
+    );
+    try {
+      await api.updateConversationPreferences(token, conv.id, { markedUnread: true });
+    } catch (err) {
+      if (skipAutoReadConvIdRef.current === conv.id) {
+        skipAutoReadConvIdRef.current = null;
+      }
+      setWorkspaceError(
+        err instanceof Error ? err.message : "Не удалось отметить чат непрочитанным",
+      );
+      await refreshConversations(token);
+    } finally {
+      setPrefBusyId(null);
+    }
+  }
+
+  const handleSelectGlobalSearchResult = useCallback(
+    (conversationId: string, messageId: string) => {
+      setActiveNav("chats");
+      setActiveFolderId("all");
+      setSelectedConversationId(conversationId);
+      setMobileDetailOpen(true);
+      setPendingJumpTarget({ conversationId, messageId });
+    },
+    [],
+  );
+
   // Direct calls handlers
   async function handleStartDirectCall(conversationId: string) {
     if (!token || startingCall) return;
@@ -3011,6 +3503,16 @@ export function App() {
     setNewGroupOrChannelMode(null);
     setDiscoverOpen(false);
     setMembersModalOpen(false);
+    setGlobalSearchOpen(false);
+    setPendingJumpTarget(null);
+    setUserPresences({});
+    setTypingByConv({});
+    setDraftSnippets({});
+    setArchiveExpanded(false);
+    setOpenConvMenuId(null);
+    countedNotifyMsgIdsRef.current.clear();
+    pendingNotifyByConvRef.current.clear();
+    skipAutoReadConvIdRef.current = null;
     setWorkspaceError(null);
   }
 
@@ -3622,8 +4124,37 @@ export function App() {
         user.role === "admin")
     : false;
 
+  const activePeerUserId =
+    activeConversation?.type === "dm"
+      ? (activeConversation.peerUser?.id ?? activeConversation.peerUserId ?? null)
+      : null;
+  const activePeerPresence = activePeerUserId ? (userPresences[activePeerUserId] ?? null) : null;
+  const activeConversationMuted = isConversationMuted(activeConversation);
+
   const conversationHeaderActions = activeConversation ? (
     <div className="flex items-center gap-1 sm:gap-2">
+      <button
+        type="button"
+        data-testid="conv-header-mute-btn"
+        disabled={prefBusyId === activeConversation.id}
+        onClick={() => void handleToggleMuteConversation(activeConversation)}
+        title={activeConversationMuted ? "Включить звук уведомлений" : "Отключить звук уведомлений"}
+        aria-label={activeConversationMuted ? "Включить звук" : "Отключить звук"}
+        className={`inline-flex items-center gap-1.5 rounded-full border px-2 sm:px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+          activeConversationMuted
+            ? "border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+            : "border-white/10 bg-white/[0.06] text-slate-200 hover:bg-white/[0.12]"
+        }`}
+      >
+        {activeConversationMuted ? (
+          <BellOff className="h-3.5 w-3.5" />
+        ) : (
+          <Bell className="h-3.5 w-3.5 text-slate-300" />
+        )}
+        <span className="hidden xl:inline">
+          {activeConversationMuted ? "Без звука" : "Звук"}
+        </span>
+      </button>
       <button
         type="button"
         data-testid="conv-header-pin-btn"
@@ -3838,29 +4369,43 @@ export function App() {
           {/* Глобальный быстрый поиск по сайдбару */}
           {effectiveNav !== "calendar" && effectiveNav !== "mail" && effectiveNav !== "admin" && (
             <div className="px-3 pt-2.5 pb-2">
-              <div className="relative flex items-center">
-                <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" />
-                <input
-                  type="text"
-                  value={sidebarSearch}
-                  onChange={(e) => setSidebarSearch(e.target.value)}
-                  placeholder={
-                    effectiveNav === "meetings"
-                      ? "Поиск встреч..."
-                      : effectiveNav === "contacts"
-                        ? "Фильтр тегов..."
-                        : "Поиск..."
-                  }
-                  className="w-full rounded-full bg-[#242f3d] py-1.5 pl-8 pr-7 text-xs text-slate-100 placeholder-slate-400 outline-none ring-1 ring-transparent focus:ring-sky-500/50 transition"
-                />
-                {sidebarSearch && (
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex flex-1 items-center">
+                  <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={sidebarSearch}
+                    onChange={(e) => setSidebarSearch(e.target.value)}
+                    placeholder={
+                      effectiveNav === "meetings"
+                        ? "Поиск встреч..."
+                        : effectiveNav === "contacts"
+                          ? "Фильтр тегов..."
+                          : "Поиск..."
+                    }
+                    className="w-full rounded-full bg-[#242f3d] py-1.5 pl-8 pr-7 text-xs text-slate-100 placeholder-slate-400 outline-none ring-1 ring-transparent focus:ring-sky-500/50 transition"
+                  />
+                  {sidebarSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setSidebarSearch("")}
+                      aria-label="Очистить поиск"
+                      className="absolute right-2 flex h-4 w-4 items-center justify-center rounded-full text-slate-400 hover:bg-white/10 hover:text-slate-100"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+                {effectiveNav === "chats" && (
                   <button
                     type="button"
-                    onClick={() => setSidebarSearch("")}
-                    aria-label="Очистить поиск"
-                    className="absolute right-2 flex h-4 w-4 items-center justify-center rounded-full text-slate-400 hover:bg-white/10 hover:text-slate-100"
+                    data-testid="global-search-btn"
+                    onClick={() => setGlobalSearchOpen(true)}
+                    title="Поиск сообщений во всех чатах"
+                    aria-label="Поиск сообщений во всех чатах"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#242f3d] text-slate-300 ring-1 ring-white/[0.06] transition hover:bg-[#2d3b4d] hover:text-sky-300"
                   >
-                    <X className="h-3 w-3" />
+                    <FileSearch className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>
@@ -4154,19 +4699,32 @@ export function App() {
                       const isDragTarget =
                         dragOverPinnedId === c.id && draggingPinnedId !== null && draggingPinnedId !== c.id;
                       const unread = c.unreadCount || 0;
+                      const hasMarkedUnread = Boolean(c.markedUnread);
+                      const muted = isConversationMuted(c);
+                      const peerId =
+                        c.type === "dm" ? (c.peerUser?.id ?? c.peerUserId ?? null) : null;
+                      const peerPresence = peerId ? userPresences[peerId] : undefined;
+                      const typingUsers = typingByConv[c.id] ?? [];
+                      const draftText = draftSnippets[c.id];
+                      const isMenuOpen = openConvMenuId === c.id;
 
                       return (
                         <div
                           key={c.id}
-                          draggable={c.isPinned}
+                          draggable={c.isPinned && !c.isArchived}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setOpenConvMenuId((prev) => (prev === c.id ? null : c.id));
+                          }}
                           onDragStart={(e) => {
-                            if (!c.isPinned) return;
+                            if (!c.isPinned || c.isArchived) return;
                             setDraggingPinnedId(c.id);
                             e.dataTransfer.effectAllowed = "move";
                             e.dataTransfer.setData("text/plain", c.id);
                           }}
                           onDragOver={(e) => {
-                            if (!c.isPinned || !draggingPinnedId || draggingPinnedId === c.id) return;
+                            if (!c.isPinned || c.isArchived || !draggingPinnedId || draggingPinnedId === c.id)
+                              return;
                             e.preventDefault();
                             e.dataTransfer.dropEffect = "move";
                             if (dragOverPinnedId !== c.id) {
@@ -4179,7 +4737,7 @@ export function App() {
                             }
                           }}
                           onDrop={(e) => {
-                            if (!c.isPinned) return;
+                            if (!c.isPinned || c.isArchived) return;
                             e.preventDefault();
                             const sourceId =
                               draggingPinnedId || e.dataTransfer.getData("text/plain");
@@ -4190,16 +4748,18 @@ export function App() {
                             setDragOverPinnedId(null);
                           }}
                           className={`group relative flex items-center rounded-xl transition ${
+                            isMenuOpen ? "z-30" : ""
+                          } ${
                             isSelected
                               ? "bg-[#2b5278] text-white"
-                              : c.isPinned
+                              : c.isPinned && !c.isArchived
                                 ? "bg-white/[0.025] text-slate-100 hover:bg-[#202b36]"
                                 : "text-slate-100 hover:bg-[#202b36]"
                           } ${isDragging ? "opacity-50" : ""} ${
                             isDragTarget ? "ring-2 ring-sky-400/80" : ""
                           }`}
                         >
-                          {c.isPinned && pinReorderMode && (
+                          {c.isPinned && !c.isArchived && pinReorderMode && (
                             <div className="flex shrink-0 items-center pl-1.5 text-slate-400">
                               <GripVertical className="h-4 w-4 cursor-grab" />
                             </div>
@@ -4209,33 +4769,60 @@ export function App() {
                             type="button"
                             data-testid={`conv-item-${c.id}`}
                             onClick={() => {
+                              setOpenConvMenuId(null);
                               setSelectedConversationId(c.id);
                               setMobileDetailOpen(true);
                             }}
                             className={`flex min-w-0 flex-1 items-center gap-3 px-2.5 py-2 text-left ${
-                              c.isPinned && pinReorderMode ? "pr-16" : "pr-3"
+                              c.isPinned && !c.isArchived && pinReorderMode ? "pr-16" : "pr-3"
                             }`}
                           >
-                            <div
-                              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-sm font-semibold text-white shadow-sm ${getAvatarGradient(c.title)}`}
-                            >
-                              {c.type === "channel" ? (
-                                c.isBroadcast ? (
-                                  <Megaphone className="h-5 w-5" />
+                            <div className="relative shrink-0">
+                              <div
+                                className={`flex h-11 w-11 items-center justify-center rounded-full bg-gradient-to-br text-sm font-semibold text-white shadow-sm ${getAvatarGradient(c.title)}`}
+                              >
+                                {c.type === "channel" ? (
+                                  c.isBroadcast ? (
+                                    <Megaphone className="h-5 w-5" />
+                                  ) : (
+                                    <Hash className="h-5 w-5" />
+                                  )
+                                ) : c.type === "group" ? (
+                                  <Users className="h-5 w-5" />
                                 ) : (
-                                  <Hash className="h-5 w-5" />
-                                )
-                              ) : c.type === "group" ? (
-                                <Users className="h-5 w-5" />
-                              ) : (
-                                getInitials(c.title)
-                              )}
+                                  getInitials(c.title)
+                                )}
+                              </div>
+                              {peerPresence &&
+                                (peerPresence.status === "online" ||
+                                  peerPresence.status === "in_call") && (
+                                  <span
+                                    data-testid={`conv-presence-${c.id}`}
+                                    title={peerPresence.status === "in_call" ? "В звонке" : "В сети"}
+                                    className={`absolute bottom-0 right-0 h-3 w-3 rounded-full ring-2 ring-[#17212b] ${
+                                      peerPresence.status === "in_call"
+                                        ? "bg-sky-400"
+                                        : "bg-emerald-400"
+                                    }`}
+                                  />
+                                )}
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="truncate text-sm font-semibold">{c.title}</span>
+                                <div className="flex min-w-0 items-center gap-1">
+                                  <span className="truncate text-sm font-semibold">{c.title}</span>
+                                  {muted && (
+                                    <BellOff
+                                      data-testid={`conv-muted-icon-${c.id}`}
+                                      aria-label="Уведомления отключены"
+                                      className={`h-3 w-3 shrink-0 ${
+                                        isSelected ? "text-sky-200/80" : "text-slate-500"
+                                      }`}
+                                    />
+                                  )}
+                                </div>
                                 <div className="flex shrink-0 items-center gap-1">
-                                  {c.isPinned && (
+                                  {c.isPinned && !c.isArchived && (
                                     <Pin
                                       data-testid={`conv-pinned-icon-${c.id}`}
                                       className={`h-3 w-3 ${
@@ -4255,13 +4842,38 @@ export function App() {
                                 </div>
                               </div>
                               <div className="mt-0.5 flex items-center justify-between gap-2">
-                                <span
-                                  className={`truncate text-xs ${
-                                    isSelected ? "text-sky-100/90" : "text-slate-400"
-                                  }`}
-                                >
-                                  {formatLastMessageSnippet(c)}
-                                </span>
+                                {typingUsers.length > 0 ? (
+                                  <span
+                                    data-testid={`conv-typing-${c.id}`}
+                                    className={`truncate text-xs font-medium ${
+                                      isSelected ? "text-emerald-200" : "text-emerald-400"
+                                    }`}
+                                  >
+                                    {typingUsers.length === 1
+                                      ? `${typingUsers[0]?.displayName ?? ""} печатает...`
+                                      : `${typingUsers.length} печатают...`}
+                                  </span>
+                                ) : draftText ? (
+                                  <span
+                                    data-testid={`conv-draft-${c.id}`}
+                                    className="truncate text-xs"
+                                  >
+                                    <span className="font-medium text-rose-400">Черновик:</span>{" "}
+                                    <span
+                                      className={isSelected ? "text-sky-100/90" : "text-slate-300"}
+                                    >
+                                      {draftText}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`truncate text-xs ${
+                                      isSelected ? "text-sky-100/90" : "text-slate-400"
+                                    }`}
+                                  >
+                                    {formatLastMessageSnippet(c)}
+                                  </span>
+                                )}
                                 <div className="flex items-center gap-1 shrink-0">
                                   {c.hasExternalMember && (
                                     <span
@@ -4296,24 +4908,38 @@ export function App() {
                                       {c.isBroadcast ? "Трансляция" : "Канал"}
                                     </span>
                                   )}
-                                  {unread > 0 && (
+                                  {unread > 0 ? (
                                     <span
                                       data-testid={`conv-unread-badge-${c.id}`}
                                       className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums shadow-sm ${
                                         isSelected
                                           ? "bg-white text-[#2b5278]"
-                                          : "bg-[#3390ec] text-white"
+                                          : muted
+                                            ? "bg-slate-600/80 text-slate-200"
+                                            : "bg-[#3390ec] text-white"
                                       }`}
                                     >
                                       +{unread > 99 ? "99" : unread}
                                     </span>
-                                  )}
+                                  ) : hasMarkedUnread ? (
+                                    <span
+                                      data-testid={`conv-marked-unread-${c.id}`}
+                                      title="Отмечено непрочитанным"
+                                      className={`h-2.5 w-2.5 rounded-full ${
+                                        isSelected
+                                          ? "bg-white"
+                                          : muted
+                                            ? "bg-slate-500"
+                                            : "bg-[#3390ec]"
+                                      }`}
+                                    />
+                                  ) : null}
                                 </div>
                               </div>
                             </div>
                           </button>
 
-                          {c.isPinned && pinReorderMode ? (
+                          {c.isPinned && !c.isArchived && pinReorderMode ? (
                             <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
                               <button
                                 type="button"
@@ -4345,7 +4971,14 @@ export function App() {
                               </button>
                             </div>
                           ) : (
-                            <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-lg bg-[#17212b]/90 p-0.5 opacity-0 shadow-sm backdrop-blur-sm transition group-hover:opacity-100 focus-within:opacity-100">
+                            <div
+                              data-conv-menu-root
+                              className={`absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-lg bg-[#17212b]/95 p-0.5 shadow-sm backdrop-blur-sm transition ${
+                                isMenuOpen
+                                  ? "opacity-100"
+                                  : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+                              }`}
+                            >
                               <button
                                 type="button"
                                 data-testid={`conv-pin-btn-${c.id}`}
@@ -4375,6 +5008,7 @@ export function App() {
                                 data-testid={`conv-folders-btn-${c.id}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  setOpenConvMenuId(null);
                                   setAssignFoldersConv(c);
                                 }}
                                 title="Добавить или убрать из папок"
@@ -4383,11 +5017,82 @@ export function App() {
                               >
                                 <FolderPlus className="h-3.5 w-3.5" />
                               </button>
+                              <button
+                                type="button"
+                                data-testid={`conv-actions-btn-${c.id}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenConvMenuId((prev) => (prev === c.id ? null : c.id));
+                                }}
+                                title="Действия с чатом"
+                                aria-label={`Действия для ${c.title}`}
+                                className="rounded-md p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+                              >
+                                <MoreVertical className="h-3.5 w-3.5" />
+                              </button>
+
+                              {isMenuOpen && (
+                                <div
+                                  data-testid={`conv-actions-menu-${c.id}`}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="absolute right-0 top-full z-40 mt-1 w-52 rounded-xl border border-white/10 bg-[#17212b] p-1 text-xs text-slate-100 shadow-2xl"
+                                >
+                                  <button
+                                    type="button"
+                                    data-testid={`conv-mute-action-${c.id}`}
+                                    disabled={prefBusyId === c.id}
+                                    onClick={() => void handleToggleMuteConversation(c)}
+                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/10 disabled:opacity-50"
+                                  >
+                                    {muted ? (
+                                      <Bell className="h-3.5 w-3.5 text-sky-400" />
+                                    ) : (
+                                      <BellOff className="h-3.5 w-3.5 text-amber-300" />
+                                    )}
+                                    <span>{muted ? "Включить звук" : "Без звука"}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`conv-unread-action-${c.id}`}
+                                    disabled={prefBusyId === c.id}
+                                    onClick={() => void handleToggleUnreadConversation(c)}
+                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/10 disabled:opacity-50"
+                                  >
+                                    <MailOpen className="h-3.5 w-3.5 text-sky-400" />
+                                    <span>
+                                      {unread > 0 || hasMarkedUnread
+                                        ? "Отметить прочитанным"
+                                        : "Отметить непрочитанным"}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`conv-archive-action-${c.id}`}
+                                    disabled={prefBusyId === c.id}
+                                    onClick={() => void handleToggleArchiveConversation(c)}
+                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/10 disabled:opacity-50"
+                                  >
+                                    {c.isArchived ? (
+                                      <ArchiveRestore className="h-3.5 w-3.5 text-emerald-400" />
+                                    ) : (
+                                      <Archive className="h-3.5 w-3.5 text-slate-300" />
+                                    )}
+                                    <span>{c.isArchived ? "Из архива" : "В архив"}</span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
                       );
                     };
+
+                    const archiveUnreadCount = archivedInView.reduce((acc, item) => {
+                      if ((item.unreadCount || 0) > 0) return acc + item.unreadCount;
+                      if (item.markedUnread) return acc + 1;
+                      return acc;
+                    }, 0);
+                    const isArchiveOpen = archiveExpanded || Boolean(normalizedSidebarSearch);
 
                     return (
                       <>
@@ -4414,12 +5119,42 @@ export function App() {
                               )}
                             </div>
                             {pinnedInView.map((c, idx) => renderConversationRow(c, idx))}
-                            {unpinnedInView.length > 0 && (
+                            {(unpinnedInView.length > 0 || archivedInView.length > 0) && (
                               <div className="my-1.5 border-t border-white/[0.06]" />
                             )}
                           </div>
                         )}
                         {unpinnedInView.map((c) => renderConversationRow(c, -1))}
+                        {archivedInView.length > 0 && (
+                          <div className="mt-2 pt-1.5 border-t border-white/[0.06]">
+                            <button
+                              type="button"
+                              data-testid="archive-section-toggle"
+                              onClick={() => setArchiveExpanded((prev) => !prev)}
+                              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-white/[0.05] hover:text-slate-200"
+                            >
+                              <span className="inline-flex items-center gap-1.5">
+                                {isArchiveOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                )}
+                                <Archive className="h-3.5 w-3.5 text-slate-400" />
+                                <span>Архив ({archivedInView.length})</span>
+                              </span>
+                              {archiveUnreadCount > 0 && (
+                                <span className="rounded-full bg-slate-600/80 px-1.5 py-0.5 text-[10px] font-bold text-slate-100 tabular-nums">
+                                  {archiveUnreadCount > 99 ? "99+" : archiveUnreadCount}
+                                </span>
+                              )}
+                            </button>
+                            {isArchiveOpen && (
+                              <div className="mt-0.5 space-y-0.5">
+                                {archivedInView.map((c) => renderConversationRow(c, -1))}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </>
                     );
                   })()
@@ -4938,6 +5673,7 @@ export function App() {
                   users={directoryUsers}
                   availableTags={availableTags}
                   currentUser={user}
+                  presences={userPresences}
                   searchQuery={contactsSearch}
                   onSearchChange={setContactsSearch}
                   selectedTag={contactsTagFilter}
@@ -5337,9 +6073,20 @@ export function App() {
                   isEmployee={!isExternalUser}
                   currentUserId={user.id}
                   currentUserName={user.displayName}
+                  currentUserRole={user.role}
                   canPost={canPostToConversation}
+                  canModerate={canManageConversationMembers}
                   readOnlyReason={conversationReadOnlyReason}
                   members={selectedMembers}
+                  conversations={messengerConversations}
+                  peerPresence={activePeerPresence}
+                  peerLastReadAt={activeConversation.peerLastReadAt ?? null}
+                  initialJumpMessageId={
+                    pendingJumpTarget?.conversationId === activeConversation.id
+                      ? pendingJumpTarget.messageId
+                      : null
+                  }
+                  onJumpHandled={() => setPendingJumpTarget(null)}
                   headerActions={conversationHeaderActions}
                   onMobileBack={() => setMobileDetailOpen(false)}
                 />
@@ -5600,14 +6347,29 @@ export function App() {
           onClose={() => setMembersModalOpen(false)}
           title={activeConversation.title}
           conversationId={activeConversation.id}
+          conversationType={activeConversation.type}
+          description={activeConversation.description}
+          isBroadcast={activeConversation.isBroadcast}
+          isPublic={activeConversation.isPublic}
+          currentUserId={user.id}
           members={selectedMembers}
           canManage={canManageConversationMembers}
           availableUsers={directoryUsers}
           onAddMembers={handleAddMembers}
           onChangeRole={handleChangeMemberRole}
           onRemoveMember={handleRemoveMember}
+          onUpdateConversation={handleUpdateConversation}
+          onLeaveConversation={handleLeaveConversation}
         />
       )}
+
+      <GlobalSearchModal
+        open={globalSearchOpen}
+        onClose={() => setGlobalSearchOpen(false)}
+        token={token}
+        currentConversationId={activeConversation?.id ?? null}
+        onSelectResult={handleSelectGlobalSearchResult}
+      />
 
       {/* Всплывающие уведомления о новых сообщениях */}
       {messageToasts.length > 0 && (

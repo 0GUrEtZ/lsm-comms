@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { PublicUser } from "@lsm/shared";
+import type { PublicUser, UserPresenceDTO } from "@lsm/shared";
 import {
   Check,
   Copy,
@@ -28,6 +28,7 @@ export interface ContactsPanelProps {
   users: PublicUser[];
   availableTags: string[];
   currentUser: PublicUser;
+  presences?: Record<string, UserPresenceDTO>;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   selectedTag: string | null;
@@ -90,6 +91,7 @@ export function ContactsPanel({
   users,
   availableTags,
   currentUser,
+  presences,
   searchQuery,
   onSearchChange,
   selectedTag,
@@ -410,6 +412,8 @@ export function ContactsPanel({
             {users.map((u) => {
               const isSelf = u.id === currentUser.id;
               const isBusy = busyUserId === u.id;
+              const presence = presences?.[u.id];
+              const presenceStatus = presence?.status ?? "offline";
               return (
                 <div
                   key={u.id}
@@ -417,10 +421,22 @@ export function ContactsPanel({
                   className="group flex items-start justify-between gap-3 rounded-2xl border border-white/[0.06] bg-[#17212b] p-4 transition hover:border-white/[0.12] hover:bg-[#1b2733]"
                 >
                   <div className="flex min-w-0 flex-1 items-start gap-3.5">
-                    <div
-                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-sm font-semibold text-white shadow-sm ${getAvatarGradient(u.displayName)}`}
-                    >
-                      {getInitials(u.displayName)}
+                    <div className="relative shrink-0">
+                      <div
+                        className={`flex h-11 w-11 items-center justify-center rounded-full bg-gradient-to-br text-sm font-semibold text-white shadow-sm ${getAvatarGradient(u.displayName)}`}
+                      >
+                        {getInitials(u.displayName)}
+                      </div>
+                      {presenceStatus !== "offline" && (
+                        <span
+                          data-testid={`contact-presence-${u.id}`}
+                          data-presence={presenceStatus}
+                          title={presenceStatus === "in_call" ? "В звонке" : "В сети"}
+                          className={`absolute -right-0.5 -bottom-0.5 h-3.5 w-3.5 rounded-full border-2 border-[#17212b] ${
+                            presenceStatus === "in_call" ? "bg-sky-400" : "bg-emerald-400"
+                          }`}
+                        />
+                      )}
                     </div>
 
                     <div className="min-w-0 flex-1">
@@ -428,6 +444,16 @@ export function ContactsPanel({
                         <span className="truncate text-sm font-semibold text-slate-100">
                           {u.displayName}
                         </span>
+                        {presenceStatus === "in_call" && (
+                          <span className="inline-flex items-center rounded-full border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.25 text-[10px] font-medium text-sky-300">
+                            В звонке
+                          </span>
+                        )}
+                        {presenceStatus === "online" && (
+                          <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/15 px-1.5 py-0.25 text-[10px] font-medium text-emerald-300">
+                            В сети
+                          </span>
+                        )}
                         {u.role === "admin" && (
                           <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300">
                             <ShieldCheck className="h-3 w-3" />

@@ -1,16 +1,39 @@
-import type { FastifyInstance } from "fastify";
-import { and, asc, desc, eq, ilike, inArray, isNotNull, lt, or } from "drizzle-orm";
+import { timingSafeEqual } from "node:crypto";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  ilike,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import {
+  createPollSchema,
   createScheduledMessageSchema,
+  editMessageSchema,
+  extractUrlsFromText,
+  forwardMessagesSchema,
   pinMessageSchema,
   sendMessageSchema,
   toggleReactionSchema,
   updateScheduledMessageSchema,
+  votePollSchema,
   type AgentChatMentionRecentMessageDTO,
   type AttachmentDTO,
   type ChatMessageDTO,
+  type ForwardedFromDTO,
   type PinScope,
+  type PollDTO,
+  type PollOptionDTO,
   type ReactionSummaryDTO,
   type ReplyPreviewDTO,
   type ScheduledMessageDTO,
@@ -19,11 +42,16 @@ import {
 import { db } from "../db/index.js";
 import {
   aiAgents,
+  aiAgentSessions,
   attachments,
   callSessions,
+  conversationMembers,
   conversations,
   messages,
   personalMessagePins,
+  pollOptions,
+  polls,
+  pollVotes,
   reactions,
   scheduledMessages,
   users,
@@ -37,7 +65,12 @@ import {
   verifyAuthToken,
   type UserTokenPayload,
 } from "../services/auth.js";
+import {
+  extractPreviewCandidateUrls,
+  scheduleLinkPreviewUnfurl,
+} from "../services/link-preview.js";
 import { resolveSpeakerTierForMeeting } from "../services/meeting-security.js";
+import { deleteObjectFromS3 } from "../services/s3.js";
 import { dispatchScheduledMessageById } from "../services/scheduler.js";
 import { canAuthAccessMeetingTranscriptByConversation } from "./meetings.js";
 import {
@@ -98,8 +131,8 @@ async function dispatchChatMentionWebhook(params: {
       createdAt: messages.createdAt,
     })
     .from(messages)
-    .where(eq(messages.conversationId, conversation.id))
-    .orderBy(desc(messages.createdAt))
+    .where(and(eq(messages.conversationId, conversation.id), isNull(messages.deletedAt)))
+    .orderBy(desc(messages.createdAt), desc(messages.id))
     .limit(20);
 
   const recentMessages: AgentChatMentionRecentMessageDTO[] = recentDesc
@@ -226,6 +259,87 @@ export async function buildReactionsSummary(
   return aggregateReactions(rows, currentUserId);
 }
 
+function parseCompositeCursor(raw: string | undefined): { ts: Date; id: string | null } | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const pipeIdx = trimmed.indexOf("|");
+  if (pipeIdx > 0) {
+    const tsPart = trimmed.slice(0, pipeIdx);
+    const idPart = trimmed.slice(pipeIdx + 1);
+    const ts = new Date(tsPart);
+    if (Number.isNaN(ts.getTime())) return null;
+    return { ts, id: uuidSchema.safeParse(idPart).success ? idPart : null };
+  }
+  const ts = new Date(trimmed);
+  if (Number.isNaN(ts.getTime())) return null;
+  return { ts, id: null };
+}
+
+async function buildPollsMap(
+  rawPollIds: string[],
+  currentUserId: string | null,
+): Promise<Map<string, PollDTO>> {
+  const pollIds = Array.from(
+    new Set(rawPollIds.filter((id) => uuidSchema.safeParse(id).success)),
+  );
+  if (pollIds.length === 0) {
+    return new Map();
+  }
+
+  const [pollRows, optionRows, voteRows] = await Promise.all([
+    db.select().from(polls).where(inArray(polls.id, pollIds)),
+    db
+      .select()
+      .from(pollOptions)
+      .where(inArray(pollOptions.pollId, pollIds))
+      .orderBy(asc(pollOptions.position)),
+    db.select().from(pollVotes).where(inArray(pollVotes.pollId, pollIds)),
+  ]);
+
+  const optionsByPoll = new Map<string, Array<typeof pollOptions.$inferSelect>>();
+  for (const opt of optionRows) {
+    const list = optionsByPoll.get(opt.pollId) ?? [];
+    list.push(opt);
+    optionsByPoll.set(opt.pollId, list);
+  }
+
+  const votersByOption = new Map<string, string[]>();
+  const voteCountByPoll = new Map<string, number>();
+  for (const vote of voteRows) {
+    const list = votersByOption.get(vote.optionId) ?? [];
+    list.push(vote.userId);
+    votersByOption.set(vote.optionId, list);
+    voteCountByPoll.set(vote.pollId, (voteCountByPoll.get(vote.pollId) ?? 0) + 1);
+  }
+
+  const map = new Map<string, PollDTO>();
+  for (const poll of pollRows) {
+    const opts = optionsByPoll.get(poll.id) ?? [];
+    const optionDtos: PollOptionDTO[] = opts.map((opt) => {
+      const voterIds = votersByOption.get(opt.id) ?? [];
+      return {
+        id: opt.id,
+        text: opt.text,
+        voteCount: voterIds.length,
+        ...(poll.isAnonymous ? {} : { voterIds }),
+        votedByMe: currentUserId ? voterIds.includes(currentUserId) : false,
+      };
+    });
+
+    map.set(poll.id, {
+      id: poll.id,
+      question: poll.question,
+      allowMultiple: poll.allowMultiple,
+      isAnonymous: poll.isAnonymous,
+      totalVotes: voteCountByPoll.get(poll.id) ?? 0,
+      closedAt: poll.closedAt?.toISOString() ?? null,
+      options: optionDtos,
+    });
+  }
+
+  return map;
+}
+
 export async function hydrateMessages(
   rows: Array<typeof messages.$inferSelect>,
   currentUserId: string | null,
@@ -239,8 +353,15 @@ export async function hydrateMessages(
   const replyIds = Array.from(
     new Set(rows.map((row) => row.replyToId).filter((id): id is string => Boolean(id))),
   );
+  const pollIds = Array.from(
+    new Set(
+      rows
+        .filter((row) => !row.deletedAt && Boolean(row.pollId))
+        .map((row) => row.pollId!),
+    ),
+  );
 
-  const [attachmentRows, reactionRows, parentRows, personalPinRows] = await Promise.all([
+  const [attachmentRows, reactionRows, parentRows, personalPinRows, pollsById] = await Promise.all([
     db
       .select()
       .from(attachments)
@@ -264,6 +385,7 @@ export async function hydrateMessages(
             senderName: messages.senderName,
             content: messages.content,
             type: messages.type,
+            deletedAt: messages.deletedAt,
           })
           .from(messages)
           .where(inArray(messages.id, replyIds))
@@ -282,6 +404,7 @@ export async function hydrateMessages(
             ),
           )
       : Promise.resolve([]),
+    buildPollsMap(pollIds, currentUserId),
   ]);
 
   const personalPinsByMessage = new Map<string, string>();
@@ -321,13 +444,24 @@ export async function hydrateMessages(
     replyPreviewById.set(parent.id, {
       id: parent.id,
       senderName: parent.senderName,
-      content: parent.content,
+      content: parent.deletedAt ? "" : parent.content,
       type: parent.type,
     });
   }
 
   return rows.map((row) => {
+    const isDeleted = Boolean(row.deletedAt);
     const msgReactions = reactionRowsByMessage.get(row.id);
+    const forwardedFrom: ForwardedFromDTO | null =
+      !isDeleted &&
+      (row.forwardedFromSenderName || row.forwardedFromMessageId || row.forwardedFromChatTitle)
+        ? {
+            messageId: row.forwardedFromMessageId ?? null,
+            senderName: row.forwardedFromSenderName ?? "Пользователь",
+            chatTitle: row.forwardedFromChatTitle ?? null,
+          }
+        : null;
+
     return {
       id: row.id,
       conversationId: row.conversationId,
@@ -335,22 +469,67 @@ export async function hydrateMessages(
       senderName: row.senderName,
       senderRole: row.senderRole,
       type: row.type,
-      content: row.content,
+      content: isDeleted ? "" : row.content,
       replyToId: row.replyToId,
       pinnedAt: row.pinnedAt?.toISOString() ?? null,
       personalPinnedAt: personalPinsByMessage.get(row.id) ?? null,
       createdAt: row.createdAt.toISOString(),
-      attachments: attachmentsByMessage.get(row.id) ?? [],
+      editedAt: row.editedAt?.toISOString() ?? null,
+      deletedAt: row.deletedAt?.toISOString() ?? null,
+      forwardedFrom,
+      linkPreviews: isDeleted
+        ? []
+        : Array.isArray(row.linkPreviews)
+          ? row.linkPreviews
+          : [],
+      poll: !isDeleted && row.pollId ? (pollsById.get(row.pollId) ?? null) : null,
+      attachments: isDeleted ? [] : (attachmentsByMessage.get(row.id) ?? []),
       reactions: msgReactions ? aggregateReactions(msgReactions, currentUserId) : [],
       replyTo: row.replyToId ? (replyPreviewById.get(row.replyToId) ?? null) : null,
     };
   });
 }
 
+async function resolveAgentSecretAuth(
+  request: FastifyRequest,
+): Promise<typeof aiAgents.$inferSelect | null> {
+  const raw = request.headers["x-lsm-agent-secret"];
+  const secret = Array.isArray(raw) ? raw[0] : raw;
+  if (!secret || secret.length < 16) return null;
+
+  const enabledAgents = await db.select().from(aiAgents).where(eq(aiAgents.enabled, true));
+  const secretBuf = Buffer.from(secret, "utf8");
+  for (const agent of enabledAgents) {
+    const candidateBuf = Buffer.from(agent.webhookSecret, "utf8");
+    if (candidateBuf.length === secretBuf.length && timingSafeEqual(candidateBuf, secretBuf)) {
+      return agent;
+    }
+  }
+  return null;
+}
+
+async function emitConversationSummaryUpdatedForMembers(conversationId: string): Promise<void> {
+  const io = getSocketServer();
+  if (!io) return;
+  const members = await db
+    .select({ userId: conversationMembers.userId })
+    .from(conversationMembers)
+    .where(eq(conversationMembers.conversationId, conversationId));
+  for (const member of members) {
+    io.to(`user:${member.userId}`).emit("conversation:updated", { conversationId });
+  }
+}
+
 export async function registerConversationRoutes(app: FastifyInstance): Promise<void> {
   app.get<{
     Params: { id: string };
-    Querystring: { pinnedOnly?: string; q?: string; before?: string; limit?: string };
+    Querystring: {
+      pinnedOnly?: string;
+      q?: string;
+      before?: string;
+      after?: string;
+      limit?: string;
+    };
   }>(
     "/api/v1/conversations/:id/messages",
     async (request, reply) => {
@@ -369,7 +548,21 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       const q = request.query.q?.trim();
       const currentUserId = auth.kind === "user" ? auth.sub : null;
       const conditions = [eq(messages.conversationId, request.params.id)];
+
+      let hideAiSummary = false;
+      if (access.conversation.type === "meeting") {
+        const canReadTranscript = await canAuthAccessMeetingTranscriptByConversation(
+          auth,
+          access.conversation.id,
+        );
+        if (!canReadTranscript) {
+          hideAiSummary = true;
+          conditions.push(ne(messages.type, "ai_summary"));
+        }
+      }
+
       if (pinnedOnly) {
+        conditions.push(isNull(messages.deletedAt));
         if (currentUserId) {
           const personalPinRows = await db
             .select({ messageId: personalMessagePins.messageId })
@@ -391,12 +584,34 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
         }
       }
       if (q) {
+        conditions.push(isNull(messages.deletedAt));
         conditions.push(ilike(messages.content, `%${escapeLikePattern(q)}%`));
       }
-      if (request.query.before) {
-        const beforeDate = new Date(request.query.before);
-        if (!Number.isNaN(beforeDate.getTime())) {
-          conditions.push(lt(messages.createdAt, beforeDate));
+
+      const beforeCursor = parseCompositeCursor(request.query.before);
+      const afterCursor = !beforeCursor ? parseCompositeCursor(request.query.after) : null;
+
+      if (beforeCursor) {
+        if (beforeCursor.id) {
+          conditions.push(
+            or(
+              lt(messages.createdAt, beforeCursor.ts),
+              and(eq(messages.createdAt, beforeCursor.ts), lt(messages.id, beforeCursor.id)),
+            )!,
+          );
+        } else {
+          conditions.push(lt(messages.createdAt, beforeCursor.ts));
+        }
+      } else if (afterCursor) {
+        if (afterCursor.id) {
+          conditions.push(
+            or(
+              gt(messages.createdAt, afterCursor.ts),
+              and(eq(messages.createdAt, afterCursor.ts), gt(messages.id, afterCursor.id)),
+            )!,
+          );
+        } else {
+          conditions.push(gt(messages.createdAt, afterCursor.ts));
         }
       }
 
@@ -410,26 +625,23 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
         .select()
         .from(messages)
         .where(and(...conditions))
-        .orderBy(desc(messages.createdAt))
+        .orderBy(
+          afterCursor ? asc(messages.createdAt) : desc(messages.createdAt),
+          afterCursor ? asc(messages.id) : desc(messages.id),
+        )
         .limit(pageLimit + 1);
 
       const hasMore = rawRows.length > pageLimit;
-      let rows = (hasMore ? rawRows.slice(0, pageLimit) : rawRows).reverse();
-
-      let hideAiSummary = false;
-      if (access.conversation.type === "meeting") {
-        const canReadTranscript = await canAuthAccessMeetingTranscriptByConversation(
-          auth,
-          access.conversation.id,
-        );
-        if (!canReadTranscript) {
-          hideAiSummary = true;
-          rows = rows.filter((r) => r.type !== "ai_summary");
-        }
-      }
+      const rows = afterCursor
+        ? hasMore
+          ? rawRows.slice(0, pageLimit)
+          : rawRows
+        : (hasMore ? rawRows.slice(0, pageLimit) : rawRows).reverse();
 
       const hydrated = await hydrateMessages(rows, currentUserId, { hideAiSummary });
-      const nextCursor = hasMore && rows[0] ? rows[0].createdAt.toISOString() : null;
+      const edgeRow = afterCursor ? rows[rows.length - 1] : rows[0];
+      const nextCursor =
+        hasMore && edgeRow ? `${edgeRow.createdAt.toISOString()}|${edgeRow.id}` : null;
 
       return reply.send({ messages: hydrated, hasMore, nextCursor });
     },
@@ -493,6 +705,14 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       getSocketServer()?.to(`conversation:${request.params.id}`).emit("message:new", dto!);
       void markSenderReadAndNotifyNewMessage(request.params.id, dto!);
 
+      if (parsed.data.type === "text") {
+        scheduleLinkPreviewUnfurl({
+          messageId: inserted!.id,
+          conversationId: request.params.id,
+          content: parsed.data.content,
+        });
+      }
+
       if (
         auth.kind === "user" &&
         auth.role !== "guest" &&
@@ -510,6 +730,1045 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       }
 
       return reply.code(201).send({ message: dto });
+    },
+  );
+
+  app.patch<{ Params: { id: string; messageId: string } }>(
+    "/api/v1/conversations/:id/messages/:messageId",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (auth.kind !== "user") {
+        return reply
+          .code(403)
+          .send({ error: "Редактирование сообщений доступно только авторизованным пользователям" });
+      }
+
+      const access = await assertConversationAccess(auth, request.params.id, "post");
+      if (!access.ok) {
+        return reply.code(access.status).send({ error: access.error });
+      }
+
+      if (!uuidSchema.safeParse(request.params.messageId).success) {
+        return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+
+      const parsed = editMessageSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [existing] = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.id, request.params.messageId),
+            eq(messages.conversationId, request.params.id),
+          ),
+        )
+        .limit(1);
+
+      if (!existing) {
+        return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+      if (existing.deletedAt) {
+        return reply.code(400).send({ error: "Нельзя редактировать удалённое сообщение" });
+      }
+      if (existing.type !== "text") {
+        return reply.code(400).send({ error: "Редактировать можно только текстовые сообщения" });
+      }
+      if (!existing.senderId || existing.senderId !== auth.sub) {
+        return reply.code(403).send({ error: "Можно редактировать только собственные сообщения" });
+      }
+
+      if (existing.content === parsed.data.content) {
+        const [sameDto] = await hydrateMessages([existing], auth.sub);
+        return reply.send({ message: sameDto });
+      }
+
+      const prevUrls = extractPreviewCandidateUrls(existing.content);
+      const nextUrls = extractPreviewCandidateUrls(parsed.data.content);
+      const urlsChanged =
+        prevUrls.length !== nextUrls.length || prevUrls.some((u, idx) => u !== nextUrls[idx]);
+
+      const [updated] = await db
+        .update(messages)
+        .set({
+          content: parsed.data.content,
+          editedAt: new Date(),
+          ...(urlsChanged ? { linkPreviews: [] } : {}),
+        })
+        .where(
+          and(
+            eq(messages.id, existing.id),
+            eq(messages.conversationId, request.params.id),
+            isNull(messages.deletedAt),
+          ),
+        )
+        .returning();
+
+      if (!updated) {
+        return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+
+      const [userDto] = await hydrateMessages([updated], auth.sub);
+      const [broadcastDto] = await hydrateMessages([updated], null);
+
+      getSocketServer()
+        ?.to(`conversation:${request.params.id}`)
+        .emit("message:updated", broadcastDto ?? userDto!);
+      void emitConversationSummaryUpdatedForMembers(request.params.id);
+
+      if (urlsChanged && nextUrls.length > 0) {
+        scheduleLinkPreviewUnfurl({
+          messageId: updated.id,
+          conversationId: request.params.id,
+          content: updated.content,
+        });
+      }
+
+      return reply.send({ message: userDto });
+    },
+  );
+
+  app.delete<{ Params: { id: string; messageId: string } }>(
+    "/api/v1/conversations/:id/messages/:messageId",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (auth.kind !== "user") {
+        return reply
+          .code(403)
+          .send({ error: "Удаление сообщений доступно только авторизованным пользователям" });
+      }
+
+      const access = await assertConversationAccess(auth, request.params.id, "read");
+      if (!access.ok) {
+        return reply.code(access.status).send({ error: access.error });
+      }
+
+      if (!uuidSchema.safeParse(request.params.messageId).success) {
+        return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+
+      const [existing] = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.id, request.params.messageId),
+            eq(messages.conversationId, request.params.id),
+          ),
+        )
+        .limit(1);
+
+      if (!existing) {
+        return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+
+      const isAuthor = existing.senderId === auth.sub;
+      let canDelete = isAuthor;
+      if (!canDelete) {
+        const manageAccess = await assertConversationAccess(auth, request.params.id, "manage");
+        canDelete = manageAccess.ok;
+      }
+
+      if (!canDelete) {
+        return reply.code(403).send({ error: "Недостаточно прав для удаления этого сообщения" });
+      }
+
+      if (existing.deletedAt) {
+        return reply.send({
+          ok: true,
+          messageId: existing.id,
+          deletedAt: existing.deletedAt.toISOString(),
+        });
+      }
+
+      const now = new Date();
+      const deletedAttachmentRows = await db.transaction(async (tx) => {
+        const attRows = await tx
+          .select({ id: attachments.id, s3Key: attachments.s3Key })
+          .from(attachments)
+          .where(eq(attachments.messageId, existing.id));
+
+        await tx
+          .update(messages)
+          .set({
+            content: "",
+            deletedAt: now,
+            deletedById: auth.sub,
+            pinnedAt: null,
+            linkPreviews: [],
+          })
+          .where(eq(messages.id, existing.id));
+
+        await tx
+          .delete(personalMessagePins)
+          .where(eq(personalMessagePins.messageId, existing.id));
+
+        if (attRows.length > 0) {
+          await tx.delete(attachments).where(eq(attachments.messageId, existing.id));
+        }
+
+        return attRows;
+      });
+
+      const uniqueS3Keys = Array.from(new Set(deletedAttachmentRows.map((a) => a.s3Key)));
+      if (uniqueS3Keys.length > 0) {
+        await Promise.allSettled(
+          uniqueS3Keys.map(async (s3Key) => {
+            // Forwarded messages may reference the same S3 object; only delete if unreferenced
+            const [remaining] = await db
+              .select({ id: attachments.id })
+              .from(attachments)
+              .where(eq(attachments.s3Key, s3Key))
+              .limit(1);
+            if (!remaining) {
+              await deleteObjectFromS3(s3Key);
+            }
+          }),
+        );
+      }
+
+      const deletedAtIso = now.toISOString();
+      getSocketServer()?.to(`conversation:${request.params.id}`).emit("message:deleted", {
+        conversationId: request.params.id,
+        messageId: existing.id,
+        deletedAt: deletedAtIso,
+      });
+      void emitConversationSummaryUpdatedForMembers(request.params.id);
+
+      return reply.send({
+        ok: true,
+        messageId: existing.id,
+        deletedAt: deletedAtIso,
+      });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/conversations/:id/messages/forward",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (auth.kind !== "user") {
+        return reply
+          .code(403)
+          .send({ error: "Пересылка сообщений доступна только авторизованным пользователям" });
+      }
+
+      const sourceAccess = await assertConversationAccess(auth, request.params.id, "read");
+      if (!sourceAccess.ok) {
+        return reply.code(sourceAccess.status).send({ error: sourceAccess.error });
+      }
+
+      const parsed = forwardMessagesSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const uniqueMessageIds = Array.from(new Set(parsed.data.messageIds));
+      const uniqueTargetIds = Array.from(new Set(parsed.data.targetConversationIds));
+
+      if (auth.role === "guest" && !sourceAccess.conversation.isExternalAllowed) {
+        return reply.code(403).send({
+          error: "Внешним пользователям запрещено пересылать сообщения из внутренних чатов",
+        });
+      }
+
+      for (const targetId of uniqueTargetIds) {
+        const targetAccess = await assertConversationAccess(auth, targetId, "post");
+        if (!targetAccess.ok) {
+          return reply.code(targetAccess.status).send({ error: targetAccess.error });
+        }
+        if (auth.role === "guest" && !targetAccess.conversation.isExternalAllowed) {
+          return reply.code(403).send({
+            error: "Внешним пользователям запрещено пересылать сообщения во внутренние чаты",
+          });
+        }
+      }
+
+      let hideAiSummary = false;
+      if (sourceAccess.conversation.type === "meeting") {
+        const canReadTranscript = await canAuthAccessMeetingTranscriptByConversation(
+          auth,
+          sourceAccess.conversation.id,
+        );
+        hideAiSummary = !canReadTranscript;
+      }
+
+      const sourceMessages = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.conversationId, request.params.id),
+            inArray(messages.id, uniqueMessageIds),
+            isNull(messages.deletedAt),
+            ...(hideAiSummary ? [ne(messages.type, "ai_summary")] : []),
+          ),
+        )
+        .orderBy(asc(messages.createdAt), asc(messages.id));
+
+      if (sourceMessages.length === 0) {
+        return reply.code(404).send({ error: "Сообщения для пересылки не найдены" });
+      }
+
+      const sourceAtts = await db
+        .select()
+        .from(attachments)
+        .where(
+          inArray(
+            attachments.messageId,
+            sourceMessages.map((m) => m.id),
+          ),
+        )
+        .orderBy(asc(attachments.createdAt));
+
+      const attsBySourceMsg = new Map<string, Array<typeof attachments.$inferSelect>>();
+      for (const att of sourceAtts) {
+        const list = attsBySourceMsg.get(att.messageId) ?? [];
+        list.push(att);
+        attsBySourceMsg.set(att.messageId, list);
+      }
+
+      const defaultSourceChatTitle =
+        sourceAccess.conversation.type === "dm"
+          ? null
+          : sourceAccess.conversation.title || null;
+
+      const createdPairs = await db.transaction(async (tx) => {
+        const insertedRows: Array<{
+          targetId: string;
+          message: typeof messages.$inferSelect;
+        }> = [];
+
+        for (const targetId of uniqueTargetIds) {
+          for (const src of sourceMessages) {
+            const nextType =
+              src.type === "poll" ||
+              src.type === "system" ||
+              src.type === "call_log" ||
+              src.type === "ai_summary"
+                ? "text"
+                : src.type;
+            const [insertedMsg] = await tx
+              .insert(messages)
+              .values({
+                conversationId: targetId,
+                senderId: auth.sub,
+                senderName: auth.displayName,
+                senderRole: auth.role,
+                type: nextType,
+                content: src.content,
+                forwardedFromMessageId: src.forwardedFromMessageId ?? src.id,
+                forwardedFromSenderName: src.forwardedFromSenderName ?? src.senderName,
+                forwardedFromChatTitle: src.forwardedFromChatTitle ?? defaultSourceChatTitle,
+                linkPreviews: Array.isArray(src.linkPreviews) ? src.linkPreviews : [],
+              })
+              .returning();
+
+            const srcAtts = attsBySourceMsg.get(src.id) ?? [];
+            if (srcAtts.length > 0 && nextType !== "text") {
+              await tx.insert(attachments).values(
+                srcAtts.map((att) => ({
+                  messageId: insertedMsg!.id,
+                  conversationId: targetId,
+                  s3Key: att.s3Key,
+                  fileName: att.fileName,
+                  mimeType: att.mimeType,
+                  sizeBytes: att.sizeBytes,
+                  kind: att.kind,
+                  durationSec: att.durationSec,
+                  waveform: att.waveform,
+                })),
+              );
+            }
+
+            insertedRows.push({ targetId, message: insertedMsg! });
+          }
+        }
+        return insertedRows;
+      });
+
+      const hydratedAll = await hydrateMessages(
+        createdPairs.map((p) => p.message),
+        auth.sub,
+      );
+
+      const io = getSocketServer();
+      for (let idx = 0; idx < createdPairs.length; idx += 1) {
+        const targetId = createdPairs[idx]!.targetId;
+        const dto = hydratedAll[idx]!;
+        io?.to(`conversation:${targetId}`).emit("message:new", dto);
+        void markSenderReadAndNotifyNewMessage(targetId, dto);
+      }
+
+      return reply.code(201).send({ messages: hydratedAll });
+    },
+  );
+
+  app.get<{ Params: { id: string; messageId: string } }>(
+    "/api/v1/conversations/:id/messages/around/:messageId",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+
+      const access = await assertConversationAccess(auth, request.params.id, "read");
+      if (!access.ok) {
+        return reply.code(access.status).send({ error: access.error });
+      }
+
+      if (!uuidSchema.safeParse(request.params.messageId).success) {
+        return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+
+      let hideAiSummary = false;
+      if (access.conversation.type === "meeting") {
+        const canReadTranscript = await canAuthAccessMeetingTranscriptByConversation(
+          auth,
+          access.conversation.id,
+        );
+        hideAiSummary = !canReadTranscript;
+      }
+
+      const [anchor] = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.id, request.params.messageId),
+            eq(messages.conversationId, request.params.id),
+            ...(hideAiSummary ? [ne(messages.type, "ai_summary")] : []),
+          ),
+        )
+        .limit(1);
+
+      if (!anchor) {
+        return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+
+      const baseConditions = [
+        eq(messages.conversationId, request.params.id),
+        ...(hideAiSummary ? [ne(messages.type, "ai_summary")] : []),
+      ];
+
+      const halfWindow = 20;
+      const [olderRaw, newerRaw] = await Promise.all([
+        db
+          .select()
+          .from(messages)
+          .where(
+            and(
+              ...baseConditions,
+              or(
+                lt(messages.createdAt, anchor.createdAt),
+                and(eq(messages.createdAt, anchor.createdAt), lt(messages.id, anchor.id)),
+              )!,
+            ),
+          )
+          .orderBy(desc(messages.createdAt), desc(messages.id))
+          .limit(halfWindow + 1),
+        db
+          .select()
+          .from(messages)
+          .where(
+            and(
+              ...baseConditions,
+              or(
+                gt(messages.createdAt, anchor.createdAt),
+                and(eq(messages.createdAt, anchor.createdAt), gt(messages.id, anchor.id)),
+              )!,
+            ),
+          )
+          .orderBy(asc(messages.createdAt), asc(messages.id))
+          .limit(halfWindow + 1),
+      ]);
+
+      const hasMoreOlder = olderRaw.length > halfWindow;
+      const hasMoreNewer = newerRaw.length > halfWindow;
+      const olderRows = (hasMoreOlder ? olderRaw.slice(0, halfWindow) : olderRaw).reverse();
+      const newerRows = hasMoreNewer ? newerRaw.slice(0, halfWindow) : newerRaw;
+      const windowRows = [...olderRows, anchor, ...newerRows];
+
+      const currentUserId = auth.kind === "user" ? auth.sub : null;
+      const hydrated = await hydrateMessages(windowRows, currentUserId, { hideAiSummary });
+
+      const firstRow = windowRows[0];
+      const lastRow = windowRows[windowRows.length - 1];
+      const olderCursor =
+        hasMoreOlder && firstRow ? `${firstRow.createdAt.toISOString()}|${firstRow.id}` : null;
+      const newerCursor =
+        hasMoreNewer && lastRow ? `${lastRow.createdAt.toISOString()}|${lastRow.id}` : null;
+
+      return reply.send({
+        messages: hydrated,
+        anchorMessageId: anchor.id,
+        hasMoreOlder,
+        hasMoreNewer,
+        olderCursor,
+        newerCursor,
+      });
+    },
+  );
+
+  app.get<{
+    Querystring: {
+      q?: string;
+      conversationId?: string;
+      hasAttachment?: string;
+      limit?: string;
+    };
+  }>("/api/v1/messages/search", async (request, reply) => {
+    const token = extractBearerToken(request.headers.authorization);
+    const auth = token ? await verifyAuthToken(token) : null;
+    if (!auth) {
+      return reply.code(401).send({ error: "Unauthorized" });
+    }
+    if (auth.kind !== "user") {
+      return reply
+        .code(403)
+        .send({ error: "Глобальный поиск сообщений доступен только авторизованным пользователям" });
+    }
+
+    const q = request.query.q?.trim() ?? "";
+    const hasAttachment =
+      request.query.hasAttachment === "true" || request.query.hasAttachment === "1";
+    const convIdFilter = request.query.conversationId?.trim();
+
+    if (convIdFilter && !uuidSchema.safeParse(convIdFilter).success) {
+      return reply.code(400).send({ error: "Некорректный conversationId" });
+    }
+
+    if (!q && !hasAttachment) {
+      return reply.send({ messages: [] });
+    }
+
+    const requestedLimit = Number(request.query.limit);
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(Math.floor(requestedLimit), 100)
+        : 30;
+
+    const conditions = [
+      eq(conversationMembers.userId, auth.sub),
+      isNull(messages.deletedAt),
+      ne(messages.type, "ai_summary"),
+    ];
+
+    if (convIdFilter) {
+      conditions.push(eq(messages.conversationId, convIdFilter));
+    }
+    if (q) {
+      const pattern = `%${escapeLikePattern(q)}%`;
+      conditions.push(
+        or(
+          ilike(messages.content, pattern),
+          sql`EXISTS (
+            SELECT 1 FROM attachments a
+            WHERE a.message_id = ${messages.id}
+              AND a.file_name ILIKE ${pattern} ESCAPE '\\'
+          )`,
+        )!,
+      );
+    }
+    if (hasAttachment) {
+      conditions.push(
+        sql`EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = ${messages.id})`,
+      );
+    }
+
+    const rows = await db
+      .select({
+        message: messages,
+        conversationTitle: conversations.title,
+        conversationType: conversations.type,
+      })
+      .from(messages)
+      .innerJoin(
+        conversationMembers,
+        and(
+          eq(conversationMembers.conversationId, messages.conversationId),
+          eq(conversationMembers.userId, auth.sub),
+        ),
+      )
+      .innerJoin(conversations, eq(conversations.id, messages.conversationId))
+      .where(and(...conditions))
+      .orderBy(desc(messages.createdAt), desc(messages.id))
+      .limit(limit);
+
+    const dmConvIds = Array.from(
+      new Set(
+        rows
+          .filter((r) => r.conversationType === "dm")
+          .map((r) => r.message.conversationId),
+      ),
+    );
+    const dmTitles = new Map<string, string>();
+    if (dmConvIds.length > 0) {
+      const dmPeers = await db
+        .select({
+          conversationId: conversationMembers.conversationId,
+          displayName: users.displayName,
+        })
+        .from(conversationMembers)
+        .innerJoin(users, eq(conversationMembers.userId, users.id))
+        .where(
+          and(
+            inArray(conversationMembers.conversationId, dmConvIds),
+            ne(conversationMembers.userId, auth.sub),
+          ),
+        );
+      for (const peer of dmPeers) {
+        if (!dmTitles.has(peer.conversationId)) {
+          dmTitles.set(peer.conversationId, peer.displayName);
+        }
+      }
+    }
+
+    const hydrated = await hydrateMessages(
+      rows.map((r) => r.message),
+      auth.sub,
+      { hideAiSummary: true },
+    );
+
+    const enriched = hydrated.map((msg, idx) => {
+      const row = rows[idx]!;
+      const fallbackTitle =
+        row.conversationType === "dm"
+          ? dmTitles.get(msg.conversationId) || row.conversationTitle || "Личный чат"
+          : row.conversationTitle ||
+            (row.conversationType === "channel"
+              ? "Канал"
+              : row.conversationType === "group"
+                ? "Группа"
+                : "Встреча");
+      return {
+        ...msg,
+        conversationTitle: fallbackTitle,
+        conversationType: row.conversationType,
+      };
+    });
+
+    return reply.send({ messages: enriched });
+  });
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { kind?: string; limit?: string; before?: string };
+  }>("/api/v1/conversations/:id/attachments", async (request, reply) => {
+    const token = extractBearerToken(request.headers.authorization);
+    const auth = token ? await verifyAuthToken(token) : null;
+    if (!auth) {
+      return reply.code(401).send({ error: "Unauthorized" });
+    }
+
+    const access = await assertConversationAccess(auth, request.params.id, "read");
+    if (!access.ok) {
+      return reply.code(access.status).send({ error: access.error });
+    }
+
+    const rawKind = (request.query.kind ?? "media").trim().toLowerCase();
+    if (rawKind !== "media" && rawKind !== "files" && rawKind !== "links") {
+      return reply.code(400).send({ error: "kind должен быть media, files или links" });
+    }
+
+    const requestedLimit = Number(request.query.limit);
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(Math.floor(requestedLimit), 100)
+        : 40;
+    const beforeCursor = parseCompositeCursor(request.query.before);
+
+    if (rawKind === "links") {
+      const conditions = [
+        eq(messages.conversationId, request.params.id),
+        isNull(messages.deletedAt),
+        ne(messages.type, "ai_summary"),
+        sql`${messages.content} ~* 'https?://'`,
+      ];
+      if (beforeCursor) {
+        if (beforeCursor.id) {
+          conditions.push(
+            or(
+              lt(messages.createdAt, beforeCursor.ts),
+              and(eq(messages.createdAt, beforeCursor.ts), lt(messages.id, beforeCursor.id)),
+            )!,
+          );
+        } else {
+          conditions.push(lt(messages.createdAt, beforeCursor.ts));
+        }
+      }
+
+      const linkRows = await db
+        .select()
+        .from(messages)
+        .where(and(...conditions))
+        .orderBy(desc(messages.createdAt), desc(messages.id))
+        .limit(limit);
+
+      const items = linkRows
+        .map((row) => ({
+          id: row.id,
+          messageId: row.id,
+          urls: extractUrlsFromText(row.content),
+          linkPreviews: Array.isArray(row.linkPreviews) ? row.linkPreviews : [],
+          content: row.content,
+          senderId: row.senderId,
+          senderName: row.senderName,
+          createdAt: row.createdAt.toISOString(),
+        }))
+        .filter((item) => item.urls.length > 0);
+
+      return reply.send({ kind: "links" as const, items });
+    }
+
+    const targetKinds =
+      rawKind === "media" ? (["image", "video"] as const) : (["file", "audio"] as const);
+    const conditions = [
+      eq(attachments.conversationId, request.params.id),
+      isNull(messages.deletedAt),
+      inArray(attachments.kind, [...targetKinds]),
+    ];
+    if (beforeCursor) {
+      if (beforeCursor.id) {
+        conditions.push(
+          or(
+            lt(messages.createdAt, beforeCursor.ts),
+            and(eq(messages.createdAt, beforeCursor.ts), lt(attachments.id, beforeCursor.id)),
+          )!,
+        );
+      } else {
+        conditions.push(lt(messages.createdAt, beforeCursor.ts));
+      }
+    }
+
+    const rows = await db
+      .select({
+        att: attachments,
+        senderId: messages.senderId,
+        senderName: messages.senderName,
+        messageCreatedAt: messages.createdAt,
+      })
+      .from(attachments)
+      .innerJoin(messages, eq(attachments.messageId, messages.id))
+      .where(and(...conditions))
+      .orderBy(desc(messages.createdAt), desc(attachments.id))
+      .limit(limit);
+
+    const items = rows.map(({ att, senderId, senderName, messageCreatedAt }) => ({
+      id: att.id,
+      messageId: att.messageId,
+      fileName: att.fileName,
+      mimeType: att.mimeType,
+      sizeBytes: att.sizeBytes,
+      kind: att.kind,
+      url: `/api/v1/attachments/${att.id}`,
+      durationSec: att.durationSec,
+      waveform: att.waveform,
+      senderId,
+      senderName,
+      createdAt: messageCreatedAt.toISOString(),
+    }));
+
+    return reply.send({ kind: rawKind as "media" | "files", items });
+  });
+
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/conversations/:id/polls",
+    async (request, reply) => {
+      if (!uuidSchema.safeParse(request.params.id).success) {
+        return reply.code(404).send({ error: "Чат не найден" });
+      }
+
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+
+      let senderId: string | null = null;
+      let senderName = "Плюшкин (ИИ)";
+      let senderRole: UserTokenPayload["role"] | "ai_agent" = "ai_agent";
+
+      if (auth) {
+        if (auth.kind === "user") {
+          if (auth.role === "guest") {
+            return reply.code(403).send({ error: "Внешним пользователям запрещено создавать опросы" });
+          }
+          const access = await assertConversationAccess(auth, request.params.id, "post");
+          if (!access.ok) {
+            return reply.code(access.status).send({ error: access.error });
+          }
+          senderId = auth.sub;
+          senderName = auth.displayName;
+          senderRole = auth.role;
+        } else if (auth.kind === "connector") {
+          const reqTier = request.headers["x-lsm-requester-tier"];
+          const tierVal = Array.isArray(reqTier) ? reqTier[0] : reqTier;
+          if (tierVal === "external") {
+            return reply.code(403).send({ error: "Внешним гостям запрещено создавать опросы" });
+          }
+          if (
+            auth.conversationId !== request.params.id ||
+            (!auth.capabilities.includes("chat_write") && !auth.capabilities.includes("room_control"))
+          ) {
+            return reply.code(403).send({ error: "Forbidden for this agent session" });
+          }
+
+          const [agent] = await db
+            .select({ id: aiAgents.id, enabled: aiAgents.enabled })
+            .from(aiAgents)
+            .where(and(eq(aiAgents.id, auth.agentId), eq(aiAgents.enabled, true)))
+            .limit(1);
+          if (!agent) {
+            return reply.code(401).send({ error: "Agent is disabled or not found" });
+          }
+
+          if (auth.scope !== "chat_mention") {
+            const [session] = await db
+              .select({ status: aiAgentSessions.status, endedAt: aiAgentSessions.endedAt })
+              .from(aiAgentSessions)
+              .where(eq(aiAgentSessions.id, auth.sessionId))
+              .limit(1);
+            const isRecentDisconnect =
+              session?.status === "disconnected" &&
+              session.endedAt !== null &&
+              Date.now() - session.endedAt.getTime() <= 5_000;
+            if (!session || session.status === "error" || (session.status === "disconnected" && !isRecentDisconnect)) {
+              return reply.code(401).send({ error: "Agent session is no longer active" });
+            }
+          }
+
+          senderId = null;
+          senderName = auth.agentName;
+          senderRole = "ai_agent";
+        } else {
+          return reply.code(403).send({ error: "Внешним гостям запрещено создавать опросы" });
+        }
+      } else {
+        const agent = await resolveAgentSecretAuth(request);
+        if (!agent) {
+          return reply.code(401).send({ error: "Unauthorized" });
+        }
+        if (!agent.capabilities.includes("chat_write") && !agent.capabilities.includes("room_control")) {
+          return reply.code(403).send({ error: "Agent lacks chat_write capability" });
+        }
+        const [conv] = await db
+          .select({ id: conversations.id })
+          .from(conversations)
+          .where(eq(conversations.id, request.params.id))
+          .limit(1);
+        if (!conv) {
+          return reply.code(404).send({ error: "Чат не найден" });
+        }
+        senderId = null;
+        senderName = agent.displayName;
+        senderRole = "ai_agent";
+      }
+
+      const parsed = createPollSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const txResult = await db.transaction(async (tx) => {
+        const [createdPoll] = await tx
+          .insert(polls)
+          .values({
+            conversationId: request.params.id,
+            createdById: senderId,
+            question: parsed.data.question,
+            allowMultiple: parsed.data.allowMultiple,
+            isAnonymous: parsed.data.isAnonymous,
+          })
+          .returning();
+
+        await tx.insert(pollOptions).values(
+          parsed.data.options.map((text, idx) => ({
+            pollId: createdPoll!.id,
+            position: idx,
+            text,
+          })),
+        );
+
+        const [insertedMessage] = await tx
+          .insert(messages)
+          .values({
+            conversationId: request.params.id,
+            senderId,
+            senderName,
+            senderRole,
+            type: "poll",
+            content: parsed.data.question,
+            pollId: createdPoll!.id,
+          })
+          .returning();
+
+        return { poll: createdPoll!, message: insertedMessage! };
+      });
+
+      const [dto] = await hydrateMessages([txResult.message], senderId);
+
+      getSocketServer()?.to(`conversation:${request.params.id}`).emit("message:new", dto!);
+      void markSenderReadAndNotifyNewMessage(request.params.id, dto!);
+
+      return reply.code(201).send({
+        message: dto,
+        poll: dto!.poll ?? null,
+      });
+    },
+  );
+
+  app.post<{ Params: { pollId: string } }>(
+    "/api/v1/polls/:pollId/vote",
+    async (request, reply) => {
+      const token = extractBearerToken(request.headers.authorization);
+      const auth = token ? await verifyAuthToken(token) : null;
+      if (!auth) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (auth.kind !== "user") {
+        return reply.code(403).send({ error: "Голосование доступно только авторизованным пользователям" });
+      }
+
+      if (!uuidSchema.safeParse(request.params.pollId).success) {
+        return reply.code(404).send({ error: "Опрос не найден" });
+      }
+
+      const parsed = votePollSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [poll] = await db
+        .select()
+        .from(polls)
+        .where(eq(polls.id, request.params.pollId))
+        .limit(1);
+
+      if (!poll) {
+        return reply.code(404).send({ error: "Опрос не найден" });
+      }
+      if (poll.closedAt) {
+        return reply.code(400).send({ error: "Опрос уже закрыт" });
+      }
+
+      const [pollMsg] = await db
+        .select({ id: messages.id, deletedAt: messages.deletedAt })
+        .from(messages)
+        .where(eq(messages.pollId, poll.id))
+        .limit(1);
+      if (!pollMsg || pollMsg.deletedAt) {
+        return reply.code(404).send({ error: "Опрос не найден или удалён" });
+      }
+
+      const access = await assertConversationAccess(auth, poll.conversationId, "read");
+      if (!access.ok) {
+        return reply.code(access.status).send({ error: access.error });
+      }
+
+      const uniqueOptionIds = Array.from(new Set(parsed.data.optionIds));
+      if (!poll.allowMultiple && uniqueOptionIds.length > 1) {
+        return reply.code(400).send({ error: "В этом опросе можно выбрать только один вариант" });
+      }
+
+      if (uniqueOptionIds.length > 0) {
+        const validOpts = await db
+          .select({ id: pollOptions.id })
+          .from(pollOptions)
+          .where(and(eq(pollOptions.pollId, poll.id), inArray(pollOptions.id, uniqueOptionIds)));
+        if (validOpts.length !== uniqueOptionIds.length) {
+          return reply.code(400).send({ error: "Указан несуществующий вариант ответа" });
+        }
+      }
+
+      await db.transaction(async (tx) => {
+        if (!poll.allowMultiple || parsed.data.mode === "replace") {
+          await tx
+            .delete(pollVotes)
+            .where(and(eq(pollVotes.pollId, poll.id), eq(pollVotes.userId, auth.sub)));
+
+          if (uniqueOptionIds.length > 0) {
+            await tx
+              .insert(pollVotes)
+              .values(
+                uniqueOptionIds.map((optionId) => ({
+                  pollId: poll.id,
+                  optionId,
+                  userId: auth.sub,
+                })),
+              )
+              .onConflictDoNothing();
+          }
+          return;
+        }
+
+        // Multi-choice toggle
+        if (uniqueOptionIds.length === 0) {
+          await tx
+            .delete(pollVotes)
+            .where(and(eq(pollVotes.pollId, poll.id), eq(pollVotes.userId, auth.sub)));
+          return;
+        }
+
+        const existingVotes = await tx
+          .select({ id: pollVotes.id, optionId: pollVotes.optionId })
+          .from(pollVotes)
+          .where(
+            and(
+              eq(pollVotes.pollId, poll.id),
+              eq(pollVotes.userId, auth.sub),
+              inArray(pollVotes.optionId, uniqueOptionIds),
+            ),
+          );
+        const existingOptSet = new Set(existingVotes.map((v) => v.optionId));
+        const toRemove = existingVotes.map((v) => v.id);
+        const toAdd = uniqueOptionIds.filter((id) => !existingOptSet.has(id));
+
+        if (toRemove.length > 0) {
+          await tx.delete(pollVotes).where(inArray(pollVotes.id, toRemove));
+        }
+        if (toAdd.length > 0) {
+          await tx
+            .insert(pollVotes)
+            .values(
+              toAdd.map((optionId) => ({
+                pollId: poll.id,
+                optionId,
+                userId: auth.sub,
+              })),
+            )
+            .onConflictDoNothing();
+        }
+      });
+
+      const [userPollsMap, broadcastPollsMap] = await Promise.all([
+        buildPollsMap([poll.id], auth.sub),
+        buildPollsMap([poll.id], null),
+      ]);
+      const userPoll = userPollsMap.get(poll.id) ?? null;
+      const broadcastPoll = broadcastPollsMap.get(poll.id) ?? userPoll;
+
+      if (broadcastPoll) {
+        getSocketServer()?.to(`conversation:${poll.conversationId}`).emit("poll:updated", {
+          conversationId: poll.conversationId,
+          poll: broadcastPoll,
+        });
+      }
+
+      return reply.send({ poll: userPoll });
     },
   );
 
@@ -540,7 +1799,7 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       }
 
       const [existingMessage] = await db
-        .select({ id: messages.id })
+        .select({ id: messages.id, deletedAt: messages.deletedAt })
         .from(messages)
         .where(
           and(
@@ -552,6 +1811,9 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
 
       if (!existingMessage) {
         return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+      if (existingMessage.deletedAt) {
+        return reply.code(400).send({ error: "Нельзя оставлять реакции на удалённое сообщение" });
       }
 
       const { emoji } = parsed.data;
@@ -633,7 +1895,7 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       }
 
       const [existingMessage] = await db
-        .select({ id: messages.id, pinnedAt: messages.pinnedAt })
+        .select({ id: messages.id, pinnedAt: messages.pinnedAt, deletedAt: messages.deletedAt })
         .from(messages)
         .where(
           and(
@@ -645,6 +1907,9 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
 
       if (!existingMessage) {
         return reply.code(404).send({ error: "Сообщение не найдено" });
+      }
+      if (existingMessage.deletedAt) {
+        return reply.code(400).send({ error: "Нельзя закреплять удалённое сообщение" });
       }
 
       if (scope === "self") {

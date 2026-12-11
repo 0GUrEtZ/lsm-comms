@@ -256,7 +256,7 @@ export function EmojiStickerGifPicker({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept={uploadKind === "gif" ? "image/gif" : "image/png,image/webp,image/svg+xml"}
+                accept={uploadKind === "gif" ? "image/gif" : "image/png,image/webp,image/jpeg"}
                 onChange={handleFileChange}
                 className="hidden"
               />

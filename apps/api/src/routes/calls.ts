@@ -26,7 +26,7 @@ import {
   users,
 } from "../db/schema.js";
 import { env } from "../env.js";
-import { getSocketServer } from "../realtime/socket.js";
+import { clearCallPresence, getSocketServer } from "../realtime/socket.js";
 import { extractBearerToken, type UserTokenPayload } from "../services/auth.js";
 import { createLivekitParticipantToken } from "../services/livekit.js";
 import {
@@ -1150,6 +1150,7 @@ export async function registerCallRoutes(app: FastifyInstance): Promise<void> {
 
         if (updated) {
           callWithVideoMap.delete(call.id);
+          clearCallPresence(call.id);
           await cancelAllRingingInvitesForCall(call);
 
           const logContent = wasRinging

@@ -16,7 +16,7 @@ import { ApiError, mobileApi } from "./api";
 import { attachMobileAppStateRecovery } from "./callResilience";
 import { IncomingCallOverlay } from "./components/IncomingCallOverlay";
 import { UpdateModal } from "./components/UpdateModal";
-import { connectMobileSocket } from "./socket";
+import { connectMobileSocket, joinMobileConversationRoom } from "./socket";
 import {
   clearActiveCallRecovery,
   DEFAULT_SERVER_URL,
@@ -32,10 +32,14 @@ import type {
   ActiveCallState,
   CalendarEventDTO,
   ChatFolderDTO,
+  ChatMessageDTO,
+  ConversationReadEventDTO,
   ConversationSummaryDTO,
+  ConversationTypingEventDTO,
   IncomingCallPayload,
   MeetingSummary,
   PublicUser,
+  UserPresenceDTO,
 } from "./types";
 import { checkForMobileUpdate, type MobileUpdateCheckResult } from "./updater";
 import { AuthScreen } from "./screens/AuthScreen";
@@ -134,8 +138,11 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
 
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
+  const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
   const [activeMeetingConversation, setActiveMeetingConversation] =
     useState<ConversationSummaryDTO | null>(null);
+  const [presenceMap, setPresenceMap] = useState<Record<string, UserPresenceDTO>>({});
+  const [typingByConvId, setTypingByConvId] = useState<Record<string, Record<string, string>>>({});
   const [pendingMeetingSlug, setPendingMeetingSlug] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [isCallMinimized, setIsCallMinimized] = useState(false);
@@ -150,6 +157,7 @@ export default function App() {
   const activeCallRef = useRef<ActiveCallState | null>(null);
   const callRecoveryAttemptedRef = useRef(false);
   const deepLinkJoinInFlightRef = useRef<string | null>(null);
+  const typingExpireTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   activeCallRef.current = activeCall;
 
   useEffect(() => {
@@ -168,13 +176,18 @@ export default function App() {
 
   const signOutCleanly = useCallback(async (reasonMessage?: string) => {
     socketRef.current?.disconnect();
+    for (const t of typingExpireTimersRef.current.values()) clearTimeout(t);
+    typingExpireTimersRef.current.clear();
     await Promise.all([saveToken(null), saveStoredUser(null), clearActiveCallRecovery()]);
     callRecoveryAttemptedRef.current = false;
     setToken(null);
     setUser(null);
     setOfflineStartupPending(false);
     setSelectedConversationId(null);
+    setPendingJumpMessageId(null);
     setActiveMeetingConversation(null);
+    setPresenceMap({});
+    setTypingByConvId({});
     setActiveCall(null);
     setIsCallMinimized(false);
     setIncomingCall(null);
@@ -373,18 +386,28 @@ export default function App() {
         const from = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
         const to = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
 
-        const [convRes, folderRes, userRes, meetRes, calRes] = await Promise.all([
+        const [convRes, folderRes, userRes, meetRes, calRes, presenceRes] = await Promise.all([
           mobileApi.listConversations(baseUrl, authToken),
           mobileApi.listChatFolders(baseUrl, authToken).catch(() => ({ folders: [] })),
           mobileApi.listUsers(baseUrl, authToken).catch(() => ({ users: [] })),
           mobileApi.listMeetings(baseUrl, authToken).catch(() => ({ meetings: [] })),
           mobileApi.listCalendarEvents(baseUrl, authToken, from, to).catch(() => ({ events: [] })),
+          mobileApi.getUsersPresence(baseUrl, authToken).catch(() => ({ presences: [] })),
         ]);
         setConversations(convRes.conversations);
         setFolders(folderRes.folders);
         setUsers(userRes.users);
         setMeetings(meetRes.meetings);
         setCalendarEvents(calRes.events);
+        if (presenceRes.presences.length > 0) {
+          setPresenceMap((prev) => {
+            const next = { ...prev };
+            for (const p of presenceRes.presences) {
+              next[p.userId] = p;
+            }
+            return next;
+          });
+        }
         setOfflineStartupPending(false);
         return convRes.conversations;
       } catch (err) {
@@ -516,6 +539,89 @@ export default function App() {
       }, 200);
     });
 
+    socket.on("presence:update", (payload: UserPresenceDTO) => {
+      setPresenceMap((prev) => ({
+        ...prev,
+        [payload.userId]: payload,
+      }));
+    });
+
+    socket.on("conversation:typing", (payload: ConversationTypingEventDTO) => {
+      if (payload.userId === user.id) return;
+      const timerKey = `${payload.conversationId}:${payload.userId}`;
+      const prevTimer = typingExpireTimersRef.current.get(timerKey);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        typingExpireTimersRef.current.delete(timerKey);
+      }
+
+      if (!payload.isTyping) {
+        setTypingByConvId((prev) => {
+          const convMap = prev[payload.conversationId];
+          if (!convMap || !(payload.userId in convMap)) return prev;
+          const nextConv = { ...convMap };
+          delete nextConv[payload.userId];
+          return { ...prev, [payload.conversationId]: nextConv };
+        });
+        return;
+      }
+
+      setTypingByConvId((prev) => ({
+        ...prev,
+        [payload.conversationId]: {
+          ...(prev[payload.conversationId] ?? {}),
+          [payload.userId]: payload.displayName,
+        },
+      }));
+      const timer = setTimeout(() => {
+        typingExpireTimersRef.current.delete(timerKey);
+        setTypingByConvId((prev) => {
+          const convMap = prev[payload.conversationId];
+          if (!convMap || !(payload.userId in convMap)) return prev;
+          const nextConv = { ...convMap };
+          delete nextConv[payload.userId];
+          return { ...prev, [payload.conversationId]: nextConv };
+        });
+      }, 5000);
+      typingExpireTimersRef.current.set(timerKey, timer);
+    });
+
+    socket.on("message:new", (msg: ChatMessageDTO) => {
+      if (!msg.senderId) return;
+      const timerKey = `${msg.conversationId}:${msg.senderId}`;
+      const prevTimer = typingExpireTimersRef.current.get(timerKey);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        typingExpireTimersRef.current.delete(timerKey);
+      }
+      setTypingByConvId((prev) => {
+        const convMap = prev[msg.conversationId];
+        if (!convMap || !(msg.senderId! in convMap)) return prev;
+        const nextConv = { ...convMap };
+        delete nextConv[msg.senderId!];
+        return { ...prev, [msg.conversationId]: nextConv };
+      });
+    });
+
+    socket.on("conversation:read", (payload: ConversationReadEventDTO) => {
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== payload.conversationId) return c;
+          if (payload.userId === user.id) {
+            return { ...c, unreadCount: 0, markedUnread: false };
+          }
+          if (c.type === "dm") {
+            const existingTs = c.peerLastReadAt ? Date.parse(c.peerLastReadAt) : 0;
+            const incomingTs = Date.parse(payload.lastReadAt);
+            if (!c.peerLastReadAt || incomingTs >= existingTs) {
+              return { ...c, peerLastReadAt: payload.lastReadAt };
+            }
+          }
+          return c;
+        }),
+      );
+    });
+
     socket.on("call:incoming", (payload: IncomingCallPayload) => {
       if (activeCallRef.current) return;
       setIncomingCall(payload);
@@ -550,6 +656,8 @@ export default function App() {
     return () => {
       if (convRefreshTimer) clearTimeout(convRefreshTimer);
       if (meetingRefreshTimer) clearTimeout(meetingRefreshTimer);
+      for (const t of typingExpireTimersRef.current.values()) clearTimeout(t);
+      typingExpireTimersRef.current.clear();
       detachAppState();
       socket.disconnect();
       if (socketRef.current === socket) {
@@ -559,6 +667,27 @@ export default function App() {
       setSocketConnected(false);
     };
   }, [serverUrl, token, user, refreshWorkspace, signOutCleanly]);
+
+  const messengerRoomIdsKey = useMemo(
+    () =>
+      conversations
+        .filter((c) => c.type !== "meeting")
+        .slice(0, 50)
+        .map((c) => c.id)
+        .sort()
+        .join(","),
+    [conversations],
+  );
+
+  // Join active messenger conversation rooms so ChatsScreen receives live typing & read receipts
+  useEffect(() => {
+    if (!socketInstance || !messengerRoomIdsKey) return;
+    const ids = messengerRoomIdsKey.split(",").filter(Boolean);
+    const leaves = ids.map((id) => joinMobileConversationRoom(socketInstance, id));
+    return () => {
+      for (const leave of leaves) leave();
+    };
+  }, [socketInstance, messengerRoomIdsKey]);
 
   const selectedConversation = useMemo(() => {
     if (!selectedConversationId) return null;
@@ -573,8 +702,11 @@ export default function App() {
   const totalUnread = useMemo(
     () =>
       conversations
-        .filter((c) => c.type !== "meeting")
-        .reduce((acc, c) => acc + (c.unreadCount || 0), 0),
+        .filter((c) => c.type !== "meeting" && !c.isArchived)
+        .reduce(
+          (acc, c) => acc + (c.unreadCount > 0 ? c.unreadCount : c.markedUnread ? 1 : 0),
+          0,
+        ),
     [conversations],
   );
 
@@ -608,7 +740,10 @@ export default function App() {
     setUser(null);
     setOfflineStartupPending(false);
     setSelectedConversationId(null);
+    setPendingJumpMessageId(null);
     setActiveMeetingConversation(null);
+    setPresenceMap({});
+    setTypingByConvId({});
     setActiveCall(null);
     setIsCallMinimized(false);
   };
@@ -621,6 +756,7 @@ export default function App() {
       ...prev.filter((c) => c.id !== res.conversation.id),
     ]);
     setActiveMeetingConversation(null);
+    setPendingJumpMessageId(null);
     setSelectedConversationId(res.conversation.id);
     setActiveTab("chats");
   };
@@ -633,8 +769,79 @@ export default function App() {
       ...prev.filter((c) => c.id !== res.conversation.id),
     ]);
     setActiveMeetingConversation(null);
+    setPendingJumpMessageId(null);
     setSelectedConversationId(res.conversation.id);
     setActiveTab("chats");
+  };
+
+  const handleChannelJoinedOrCreated = (
+    conv: ConversationSummaryDTO,
+    openImmediately = true,
+  ) => {
+    setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
+    if (openImmediately) {
+      setActiveMeetingConversation(null);
+      setPendingJumpMessageId(null);
+      setSelectedConversationId(conv.id);
+      setActiveTab("chats");
+    }
+  };
+
+  const handleConversationUpdated = (updated: ConversationSummaryDTO) => {
+    setConversations((prev) =>
+      prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)),
+    );
+  };
+
+  const handleTogglePinConversation = async (conv: ConversationSummaryDTO) => {
+    if (!token) return;
+    const res = await mobileApi.pinConversation(serverUrl, token, conv.id, !conv.isPinned);
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === conv.id ? { ...c, isPinned: res.isPinned, pinOrder: res.pinOrder } : c,
+      ),
+    );
+  };
+
+  const handleUpdateConversationPreferences = async (
+    conversationId: string,
+    prefs: { mutedUntil?: string | null; isArchived?: boolean; markedUnread?: boolean },
+  ) => {
+    if (!token) return;
+    const res = await mobileApi.updateConversationPreferences(serverUrl, token, conversationId, prefs);
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === conversationId
+          ? {
+              ...c,
+              mutedUntil: res.preferences.mutedUntil,
+              isArchived: res.preferences.isArchived,
+              markedUnread: res.preferences.markedUnread,
+            }
+          : c,
+      ),
+    );
+  };
+
+  const handleMarkConversationRead = async (conversationId: string) => {
+    if (!token) return;
+    await mobileApi.markConversationRead(serverUrl, token, conversationId);
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === conversationId ? { ...c, unreadCount: 0, markedUnread: false } : c,
+      ),
+    );
+  };
+
+  const handleLeaveConversation = async (conversationId: string) => {
+    if (!token || !user) return;
+    await mobileApi.removeConversationMember(serverUrl, token, conversationId, user.id);
+    setConversations((prev) => prev.filter((c) => c.id !== conversationId));
+    if (selectedConversationId === conversationId) {
+      setSelectedConversationId(null);
+      setPendingJumpMessageId(null);
+      setActiveMeetingConversation(null);
+    }
   };
 
   const handleStartDirectCall = async (conversationId: string, withVideo: boolean) => {
@@ -655,12 +862,16 @@ export default function App() {
 
   const handleStartCallWithUser = async (targetUserId: string, withVideo: boolean) => {
     if (!token) return;
-    const res = await mobileApi.createDm(serverUrl, token, targetUserId);
-    setConversations((prev) => [
-      res.conversation,
-      ...prev.filter((c) => c.id !== res.conversation.id),
-    ]);
-    await handleStartDirectCall(res.conversation.id, withVideo);
+    try {
+      const res = await mobileApi.createDm(serverUrl, token, targetUserId);
+      setConversations((prev) => [
+        res.conversation,
+        ...prev.filter((c) => c.id !== res.conversation.id),
+      ]);
+      await handleStartDirectCall(res.conversation.id, withVideo);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : "Не удалось начать звонок");
+    }
   };
 
   const handleStartInstantMeeting = async (title?: string) => {
@@ -694,6 +905,7 @@ export default function App() {
 
   const handleOpenMeetingChat = async (meeting: MeetingSummary) => {
     if (!token) return;
+    setPendingJumpMessageId(null);
     const latestConvs = (await refreshWorkspace(serverUrl, token)) ?? conversations;
     const found = latestConvs.find((c) => c.id === meeting.conversationId);
     if (found) {
@@ -850,9 +1062,21 @@ export default function App() {
                 currentUserId={user.id}
                 currentUserRole={user.role}
                 conversation={selectedConversation}
+                conversations={conversations}
+                presenceMap={presenceMap}
                 socket={socketInstance}
+                initialJumpMessageId={pendingJumpMessageId}
+                onJumpHandled={() => setPendingJumpMessageId(null)}
+                onConversationUpdated={handleConversationUpdated}
+                onLeftConversation={(cid) => {
+                  setConversations((prev) => prev.filter((c) => c.id !== cid));
+                  setSelectedConversationId(null);
+                  setPendingJumpMessageId(null);
+                  setActiveMeetingConversation(null);
+                }}
                 onBack={() => {
                   setSelectedConversationId(null);
+                  setPendingJumpMessageId(null);
                   setActiveMeetingConversation(null);
                 }}
                 onStartDirectCall={(cid, v) => void handleStartDirectCall(cid, v)}
@@ -862,27 +1086,46 @@ export default function App() {
                 <View style={{ flex: 1 }}>
                   {activeTab === "chats" && (
                     <ChatsScreen
+                      serverUrl={serverUrl}
+                      token={token}
                       conversations={conversations}
                       folders={folders}
                       users={users}
                       currentUserId={user.id}
+                      currentUserRole={user.role}
+                      presenceMap={presenceMap}
+                      typingByConvId={typingByConvId}
                       refreshing={refreshing}
                       onRefresh={() => void refreshWorkspace(serverUrl, token)}
-                      onSelectConversation={(c) => {
-                        setActiveMeetingConversation(null);
+                      onSelectConversation={(c, targetMessageId) => {
+                        const exists = conversations.some((x) => x.id === c.id);
+                        setActiveMeetingConversation(exists ? null : c);
+                        setPendingJumpMessageId(targetMessageId ?? null);
                         setSelectedConversationId(c.id);
                       }}
                       onCreateDm={handleCreateDm}
                       onCreateGroup={handleCreateGroup}
+                      onChannelJoinedOrCreated={handleChannelJoinedOrCreated}
+                      onTogglePinConversation={handleTogglePinConversation}
+                      onUpdatePreferences={handleUpdateConversationPreferences}
+                      onMarkConversationRead={handleMarkConversationRead}
+                      onLeaveConversation={handleLeaveConversation}
                     />
                   )}
                   {activeTab === "contacts" && (
                     <ContactsScreen
                       users={users}
                       currentUserId={user.id}
+                      presenceMap={presenceMap}
                       refreshing={refreshing}
                       onRefresh={() => void refreshWorkspace(serverUrl, token)}
-                      onStartDm={(uid) => void handleCreateDm(uid)}
+                      onStartDm={(uid) => {
+                        void handleCreateDm(uid).catch((err) => {
+                          setGlobalError(
+                            err instanceof Error ? err.message : "Не удалось открыть личный чат",
+                          );
+                        });
+                      }}
                       onStartCall={(uid, v) => void handleStartCallWithUser(uid, v)}
                     />
                   )}

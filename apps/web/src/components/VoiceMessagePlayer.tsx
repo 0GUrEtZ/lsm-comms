@@ -29,6 +29,7 @@ export function VoiceMessagePlayer({
   isOutgoing = false,
 }: VoiceMessagePlayerProps) {
   const audioRef = useRef<HTMLAudioElement>(null);
+  const prevSrcRef = useRef(src);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [totalDuration, setTotalDuration] = useState<number>(durationSec ?? 0);
@@ -42,10 +43,46 @@ export function VoiceMessagePlayer({
   }, [waveform]);
 
   useEffect(() => {
+    if (prevSrcRef.current !== src) {
+      prevSrcRef.current = src;
+      const audio = audioRef.current;
+      if (audio) {
+        try {
+          audio.pause();
+          audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        if (activeVoiceAudio === audio) {
+          activeVoiceAudio = null;
+        }
+      }
+      setPlaying(false);
+      setCurrentTime(0);
+      setTotalDuration(durationSec && durationSec > 0 ? durationSec : 0);
+      return;
+    }
+
     if (durationSec && durationSec > 0 && totalDuration === 0) {
       setTotalDuration(durationSec);
     }
-  }, [durationSec, totalDuration]);
+  }, [src, durationSec, totalDuration]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    return () => {
+      if (audio) {
+        try {
+          audio.pause();
+        } catch {
+          // ignore
+        }
+        if (activeVoiceAudio === audio) {
+          activeVoiceAudio = null;
+        }
+      }
+    };
+  }, []);
 
   function handleTogglePlay() {
     const audio = audioRef.current;
