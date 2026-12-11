@@ -39,7 +39,7 @@ function CodeBlockView({ language, code }: { language: string | null; code: stri
   return (
     <div
       data-testid="markdown-code-block"
-      className="my-1.5 overflow-hidden rounded-xl border border-white/10 bg-[#0b121b]"
+      className="lsm-cinema-dark my-1.5 w-full min-w-0 max-w-full overflow-hidden rounded-xl border border-white/10 bg-[#0b121b] text-slate-100"
     >
       <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-white/[0.04] px-3 py-1.5">
         <span className="truncate font-mono text-[10px] font-medium uppercase tracking-wider text-slate-400">
@@ -64,7 +64,7 @@ function CodeBlockView({ language, code }: { language: string | null; code: stri
           )}
         </button>
       </div>
-      <pre className="lsm-scroll overflow-x-auto px-3 py-2.5 font-mono text-xs leading-relaxed text-slate-100">
+      <pre className="lsm-scroll max-w-full overflow-x-auto px-3 py-2.5 font-mono text-xs leading-relaxed text-slate-100">
         <code>{code}</code>
       </pre>
     </div>
@@ -232,9 +232,9 @@ export const MarkdownMessage = memo(function MarkdownMessage({
   );
 
   return (
-    <div className={`space-y-1.5 ${className}`}>
+    <div className={`min-w-0 max-w-full space-y-1.5 ${className}`}>
       {blocks.length > 0 ? (
-        <div className="space-y-1">
+        <div className="min-w-0 max-w-full space-y-1">
           {renderBlockNodes(blocks, { isOutgoing, currentUserName }, "md")}
         </div>
       ) : content ? (

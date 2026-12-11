@@ -184,9 +184,9 @@ export const MessageRow = memo(function MessageRow({
 
   const quickActionsPill = hasQuickActions ? (
     <div
-      className={`absolute -top-3 ${
+      className={`lsm-floating-surface absolute -top-3 ${
         isOutgoing ? "left-2" : "right-2"
-      } z-10 inline-flex items-center gap-0.5 rounded-full border border-white/10 bg-[#1c2a3a]/95 px-1 py-0.5 shadow-lg backdrop-blur-sm opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity duration-150`}
+      } z-10 inline-flex items-center gap-0.5 rounded-full border border-white/10 bg-[#1c2a3a]/95 px-1 py-0.5 shadow-lg backdrop-blur-sm opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150`}
     >
       {canPost && (
         <button
@@ -276,7 +276,7 @@ export const MessageRow = memo(function MessageRow({
     isReactionPickerOpen && isEmployee && !isDeleted ? (
       <div
         data-testid="reaction-picker-popover"
-        className={`animate-lsm-pop absolute -top-11 z-20 inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#1c2a3a]/95 px-1.5 py-1 shadow-xl backdrop-blur-md ${
+        className={`lsm-floating-surface animate-lsm-pop absolute -top-11 z-20 inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#1c2a3a]/95 px-1.5 py-1 shadow-xl backdrop-blur-md ${
           isOutgoing ? "right-0" : "left-0"
         }`}
       >
@@ -709,7 +709,7 @@ export const MessageRow = memo(function MessageRow({
           animateEntrance ? "animate-lsm-msg-in" : ""
         }`}
       >
-        <div className="flex max-w-[85%] items-end gap-2 sm:max-w-[78%]">
+        <div className="flex min-w-0 max-w-[85%] items-end gap-2 sm:max-w-[78%]">
           {!isSameNext ? (
             <div
               className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-[11px] font-semibold text-white shadow-sm ${

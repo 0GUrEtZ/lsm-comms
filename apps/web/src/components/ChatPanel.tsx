@@ -1712,8 +1712,8 @@ export function ChatPanel({
       )}
 
       {/* Telegram Header */}
-      <div className="flex items-center justify-between gap-2 sm:gap-3 border-b border-white/[0.06] bg-[#17212b] px-2.5 sm:px-4 py-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
+      <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 border-b border-white/[0.06] bg-[#17212b] px-2.5 sm:px-4 py-2 sm:py-2.5">
+        <div className="flex min-w-[160px] flex-1 items-center gap-2 sm:gap-3">
           {onMobileBack && (
             <button
               type="button"
@@ -1759,7 +1759,7 @@ export function ChatPanel({
             </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex w-full sm:w-auto flex-wrap sm:flex-nowrap justify-end sm:justify-start shrink-0 items-center gap-1 sm:gap-1.5 border-t border-white/[0.05] pt-1.5 sm:border-t-0 sm:pt-0">
           {headerActions}
           <button
             type="button"
