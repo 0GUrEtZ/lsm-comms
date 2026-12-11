@@ -15,6 +15,7 @@ const ROOT = process.cwd();
 const RELEASE_DIR = path.resolve(ROOT, "apps/desktop/release");
 const SCREENSHOT_DIR =
   process.env.SCREENSHOT_DIR || path.resolve(ROOT, "tmp-e2e-artifacts/desktop");
+const MAC_ONLY = process.env.MAC_ONLY === "1" || process.argv.includes("--mac-only");
 
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 
@@ -32,7 +33,7 @@ async function main() {
     consoleErrors: [],
   };
 
-  // 1. Verify packaged macOS & Windows artifacts on disk
+  // 1. Verify packaged macOS (& optional Windows) artifacts on disk
   const dmgPath = path.join(RELEASE_DIR, "LSM.Comms-0.1.0-arm64.dmg");
   const zipPath = path.join(RELEASE_DIR, "LSM.Comms-0.1.0-arm64-mac.zip");
   const appPath = path.join(RELEASE_DIR, "mac-arm64/LSM.Comms.app/Contents/MacOS/LSM.Comms");
@@ -42,28 +43,39 @@ async function main() {
   assert(fs.existsSync(dmgPath), `Missing DMG: ${dmgPath}`);
   assert(fs.existsSync(zipPath), `Missing mac ZIP: ${zipPath}`);
   assert(fs.existsSync(appPath), `Missing mac .app binary: ${appPath}`);
-  assert(fs.existsSync(winSetupPath), `Missing Windows NSIS installer: ${winSetupPath}`);
-  assert(fs.existsSync(winPortablePath), `Missing Windows Portable EXE: ${winPortablePath}`);
 
   execFileSync("hdiutil", ["verify", dmgPath], { stdio: "pipe" });
-  const winSetupType = execFileSync("file", [winSetupPath], { encoding: "utf8" }).trim();
-  const winPortableType = execFileSync("file", [winPortablePath], { encoding: "utf8" }).trim();
 
-  assert(winSetupType.includes("PE32"), `Unexpected Windows Setup file type: ${winSetupType}`);
-  assert(
-    winPortableType.includes("PE32"),
-    `Unexpected Windows Portable file type: ${winPortableType}`,
-  );
-  assert(fs.statSync(winSetupPath).size > 50 * 1024 * 1024, "Windows Setup EXE too small");
-  assert(fs.statSync(winPortablePath).size > 50 * 1024 * 1024, "Windows Portable EXE too small");
+  let winArtifacts = { windowsSkippedMacOnly: true };
+  if (!MAC_ONLY) {
+    assert(fs.existsSync(winSetupPath), `Missing Windows NSIS installer: ${winSetupPath}`);
+    assert(fs.existsSync(winPortablePath), `Missing Windows Portable EXE: ${winPortablePath}`);
+
+    const winSetupType = execFileSync("file", [winSetupPath], { encoding: "utf8" }).trim();
+    const winPortableType = execFileSync("file", [winPortablePath], { encoding: "utf8" }).trim();
+
+    assert(winSetupType.includes("PE32"), `Unexpected Windows Setup file type: ${winSetupType}`);
+    assert(
+      winPortableType.includes("PE32"),
+      `Unexpected Windows Portable file type: ${winPortableType}`,
+    );
+    assert(fs.statSync(winSetupPath).size > 50 * 1024 * 1024, "Windows Setup EXE too small");
+    assert(fs.statSync(winPortablePath).size > 50 * 1024 * 1024, "Windows Portable EXE too small");
+
+    winArtifacts = {
+      winSetupBytes: fs.statSync(winSetupPath).size,
+      winSetupType,
+      winPortableBytes: fs.statSync(winPortablePath).size,
+      winPortableType,
+    };
+  }
 
   report.checks.artifacts = {
+    macOnly: MAC_ONLY,
     dmgBytes: fs.statSync(dmgPath).size,
+    zipBytes: fs.statSync(zipPath).size,
     dmgVerified: true,
-    winSetupBytes: fs.statSync(winSetupPath).size,
-    winSetupType,
-    winPortableBytes: fs.statSync(winPortablePath).size,
-    winPortableType,
+    ...winArtifacts,
   };
 
   // 2. Launch packaged Electron .app with isolated userData
@@ -102,14 +114,21 @@ async function main() {
       if (!b) return null;
       const info = await b.getInfo();
       b.setUnreadCount(4);
+      const hasSetTheme = typeof b.setTheme === "function";
+      if (hasSetTheme) {
+        b.setTheme("light");
+        b.setTheme("dark");
+      }
       return {
         isDesktop: b.isDesktop,
         platform: b.platform,
         version: b.version,
+        hasSetTheme,
         info,
       };
     });
     assert(bridgeInfo && bridgeInfo.isDesktop === true, "window.lsmDesktop bridge missing");
+    assert(bridgeInfo.hasSetTheme === true, "window.lsmDesktop.setTheme missing");
     assert(
       bridgeInfo.info.serverUrl === "https://comms.countryclub.dev",
       `Unexpected serverUrl: ${JSON.stringify(bridgeInfo)}`,

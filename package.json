@@ -25,6 +25,7 @@
     "release:publish": "node scripts/publish-release.mjs",
     "test:unit": "node scripts/run-unit-tests.mjs",
     "test:e2e:desktop": "node scripts/e2e-desktop-verify.mjs",
+    "test:e2e:desktop:mac": "MAC_ONLY=1 node scripts/e2e-desktop-verify.mjs",
     "test:e2e:updates": "node scripts/e2e-updates.mjs",
     "test:audit": "node scripts/api-security-audit.mjs",
     "test:e2e": "node scripts/e2e-verify.mjs",
