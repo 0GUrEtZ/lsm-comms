@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Socket } from "socket.io-client";
 import {
   AlertTriangle,
   ArrowDown,
@@ -75,14 +76,7 @@ import {
   type UpdateMeetingOccurrenceInput,
 } from "@lsm/shared";
 import { api, ApiError, isLobbyWaitingResponse } from "./api";
-import { AdminPanel } from "./components/AdminPanel";
-import {
-  CalendarPanel,
-  CalendarSidebar,
-  getCalendarQueryRange,
-  type CalendarScope,
-  type CalendarViewMode,
-} from "./components/CalendarPanel";
+import type { CalendarScope, CalendarViewMode } from "./components/CalendarPanel";
 import {
   AssignConversationFoldersModal,
   ChatFolderModal,
@@ -90,7 +84,6 @@ import {
   FolderIconGlyph,
 } from "./components/ChatFoldersModal";
 import { ChatPanel } from "./components/ChatPanel";
-import { ContactsPanel } from "./components/ContactsPanel";
 import {
   DiscoverChannelsModal,
   ExternalInviteModal,
@@ -100,11 +93,9 @@ import {
 } from "./components/ConversationModals";
 import { ExchangeSettingsModal } from "./components/ExchangeSettingsModal";
 import { IncomingCallModal, type IncomingCallPayload } from "./components/IncomingCallModal";
-import { MailPanel, MailSidebar, type MailComposeInitial } from "./components/MailPanel";
-import { MeetingModal, type MeetingModalSubmitPayload } from "./components/MeetingModal";
-import { MeetingRoom } from "./components/MeetingRoom";
+import type { MailComposeInitial } from "./components/MailPanel";
+import type { MeetingModalSubmitPayload } from "./components/MeetingModal";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal";
-import { PreJoinScreen } from "./components/PreJoinScreen";
 import {
   attachSocketLifecycleRecovery,
   clearActiveCallRecovery,
@@ -112,6 +103,7 @@ import {
   loadActiveCallRecovery,
   saveActiveCallRecovery,
 } from "./lib/callResilience";
+import { acquireSharedSocket } from "./lib/sharedSocket";
 import { getDesktopBridge } from "./lib/desktopBridge";
 import {
   registerAppServiceWorker,
@@ -130,6 +122,63 @@ import {
   getTagBadgeClass,
 } from "./lib/uiHelpers";
 
+const AdminPanel = lazy(() =>
+  import("./components/AdminPanel").then((m) => ({ default: m.AdminPanel })),
+);
+const CalendarPanel = lazy(() =>
+  import("./components/CalendarPanel").then((m) => ({ default: m.CalendarPanel })),
+);
+const CalendarSidebar = lazy(() =>
+  import("./components/CalendarPanel").then((m) => ({ default: m.CalendarSidebar })),
+);
+const ContactsPanel = lazy(() =>
+  import("./components/ContactsPanel").then((m) => ({ default: m.ContactsPanel })),
+);
+const MailPanel = lazy(() =>
+  import("./components/MailPanel").then((m) => ({ default: m.MailPanel })),
+);
+const MailSidebar = lazy(() =>
+  import("./components/MailPanel").then((m) => ({ default: m.MailSidebar })),
+);
+const MeetingModal = lazy(() =>
+  import("./components/MeetingModal").then((m) => ({ default: m.MeetingModal })),
+);
+const MeetingRoom = lazy(() =>
+  import("./components/MeetingRoom").then((m) => ({ default: m.MeetingRoom })),
+);
+const PreJoinScreen = lazy(() =>
+  import("./components/PreJoinScreen").then((m) => ({ default: m.PreJoinScreen })),
+);
+
+function startOfIsoWeek(date: Date): Date {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const dow = d.getDay() === 0 ? 7 : d.getDay();
+  d.setDate(d.getDate() - (dow - 1));
+  return d;
+}
+
+function getCalendarQueryRange(anchorDate: Date, viewMode: CalendarViewMode): {
+  from: Date;
+  to: Date;
+} {
+  if (viewMode === "week") {
+    const start = startOfIsoWeek(anchorDate);
+    const from = new Date(start.getFullYear(), start.getMonth(), start.getDate() - 1, 0, 0, 0);
+    const to = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 8, 23, 59, 59);
+    return { from, to };
+  }
+  if (viewMode === "agenda") {
+    const from = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), anchorDate.getDate() - 3, 0, 0, 0);
+    const to = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), anchorDate.getDate() + 45, 23, 59, 59);
+    return { from, to };
+  }
+  const firstOfMonth = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1);
+  const gridStart = startOfIsoWeek(firstOfMonth);
+  const from = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() - 1, 0, 0, 0);
+  const to = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + 43, 23, 59, 59);
+  return { from, to };
+}
+
 const TOKEN_STORAGE_KEY = "lsm_comms_token";
 const SOUND_STORAGE_KEY = "lsm_comms_sound_enabled";
 
@@ -142,13 +191,28 @@ interface MessageNotificationToast {
   createdAt: string;
 }
 
+let notificationAudioCtx: AudioContext | null = null;
+
+function getNotificationAudioContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  if (notificationAudioCtx && notificationAudioCtx.state !== "closed") {
+    return notificationAudioCtx;
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  notificationAudioCtx = new AudioCtx();
+  return notificationAudioCtx;
+}
+
 function playNotificationChime(): void {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getNotificationAudioContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
+    }
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -160,11 +224,16 @@ function playNotificationChime(): void {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // ignore
+      }
+    };
     osc.start(now);
     osc.stop(now + 0.24);
-    window.setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 350);
   } catch {
     // Ignore autoplay / audio context restrictions
   }
@@ -432,6 +501,8 @@ export function App() {
   const activeCallRef = useRef(activeCall);
   const isCallMinimizedRef = useRef(isCallMinimized);
   const selectedConversationIdRef = useRef(selectedConversationId);
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
   const effectiveNavRef = useRef<NavSection>("chats");
   const soundEnabledRef = useRef(soundEnabled);
 
@@ -655,6 +726,25 @@ export function App() {
     });
   }, []);
 
+  const isInCall = Boolean(activeCall);
+  useEffect(() => {
+    getDesktopBridge()?.setCallActive?.(isInCall);
+    return () => {
+      if (isInCall) {
+        getDesktopBridge()?.setCallActive?.(false);
+      }
+    };
+  }, [isInCall]);
+
+  const hadIncomingCallRef = useRef(false);
+  useEffect(() => {
+    const hasIncoming = Boolean(incomingCall);
+    if (hadIncomingCallRef.current && !hasIncoming) {
+      getDesktopBridge()?.dismissIncomingCall?.();
+    }
+    hadIncomingCallRef.current = hasIncoming;
+  }, [incomingCall]);
+
   const filteredMeetings = useMemo(() => {
     if (!normalizedSidebarSearch) return meetings;
     return meetings.filter(
@@ -668,6 +758,7 @@ export function App() {
     if (!selectedConversationId) return null;
     return conversations.find((c) => c.id === selectedConversationId) ?? null;
   }, [conversations, selectedConversationId]);
+  const selectedConversationUnreadCount = selectedConversation?.unreadCount ?? 0;
 
   const refreshConversations = useCallback(async (authToken: string) => {
     try {
@@ -1029,17 +1120,18 @@ export function App() {
       !user ||
       effectiveNav !== "chats" ||
       !selectedConversationId ||
+      selectedConversationUnreadCount <= 0 ||
       (activeCall && !isCallMinimized)
     )
       return;
     const isMobileViewport =
       typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
     if (isMobileViewport && !mobileDetailOpen) return;
-    const conv = conversations.find((c) => c.id === selectedConversationId);
-    if (!conv || !conv.unreadCount) return;
 
     const markNow = () => {
       if (document.hidden || (activeCallRef.current && !isCallMinimizedRef.current)) return;
+      const conv = conversationsRef.current.find((c) => c.id === selectedConversationId);
+      if (!conv || !conv.unreadCount) return;
       setConversations((prev) =>
         prev.map((c) => (c.id === selectedConversationId ? { ...c, unreadCount: 0 } : c)),
       );
@@ -1057,7 +1149,7 @@ export function App() {
     user,
     effectiveNav,
     selectedConversationId,
-    conversations,
+    selectedConversationUnreadCount,
     activeCall,
     isCallMinimized,
     mobileDetailOpen,
@@ -1213,26 +1305,63 @@ export function App() {
 
     syncIncomingCalls();
 
-    const socket = createResilientSocket({ token });
+    const { socket, release } = acquireSharedSocket(token);
 
-    socket.on("connect", () => {
+    let convRefreshTimer: number | null = null;
+    let meetingRefreshTimer: number | null = null;
+    const toastTimers = new Set<number>();
+
+    const scheduleConversationsRefresh = () => {
+      if (!active) return;
+      if (convRefreshTimer !== null) {
+        window.clearTimeout(convRefreshTimer);
+      }
+      convRefreshTimer = window.setTimeout(() => {
+        convRefreshTimer = null;
+        if (active) {
+          void refreshConversations(token);
+        }
+      }, 150);
+    };
+
+    const scheduleMeetingsAndCalendarRefresh = () => {
+      if (!active || user.role === "guest") return;
+      if (meetingRefreshTimer !== null) {
+        window.clearTimeout(meetingRefreshTimer);
+      }
+      meetingRefreshTimer = window.setTimeout(() => {
+        meetingRefreshTimer = null;
+        if (!active || user.role === "guest") return;
+        void refreshMeetings(token);
+        if (effectiveNavRef.current === "calendar") {
+          const { anchorDate, viewMode, scope, includeInstant } = calendarRefreshArgsRef.current;
+          void refreshCalendar(token, anchorDate, viewMode, scope, includeInstant);
+        }
+      }, 150);
+    };
+
+    const onConnect = () => {
       if (!active) return;
       syncIncomingCalls();
       void refreshConversations(token);
-    });
+    };
 
-    socket.on("conversation:updated", (payload) => {
+    const onConversationUpdated: ServerToClientEvents["conversation:updated"] = () => {
       if (!active) return;
-      void refreshConversations(token);
+      scheduleConversationsRefresh();
+    };
+
+    const onConversationMembersUpdated = (payload: { conversationId?: string }) => {
+      if (!active) return;
       if (
-        payload.conversationId &&
+        payload?.conversationId &&
         payload.conversationId === selectedConversationIdRef.current
       ) {
         void refreshMembers(token, payload.conversationId);
       }
-    });
+    };
 
-    socket.on("call:incoming", (payload) => {
+    const onCallIncoming: ServerToClientEvents["call:incoming"] = (payload) => {
       if (!active || activeCallRef.current) return;
       getDesktopBridge()?.notifyIncomingCall({
         callId: payload.callId,
@@ -1250,21 +1379,23 @@ export function App() {
         callKind: payload.callKind,
         inviteId: payload.inviteId ?? null,
       });
-    });
+    };
 
-    socket.on("call:answered_elsewhere", (payload) => {
+    const onCallAnsweredElsewhere: ServerToClientEvents["call:answered_elsewhere"] = (
+      payload,
+    ) => {
       if (!active) return;
       setIncomingCall((prev) => (prev?.callId === payload.callId ? null : prev));
-    });
+    };
 
-    socket.on("call:accepted", (payload) => {
+    const onCallAccepted: ServerToClientEvents["call:accepted"] = (payload) => {
       if (!active) return;
       setActiveCall((prev) =>
         prev?.directCallId === payload.callId ? { ...prev, directCallRinging: false } : prev,
       );
-    });
+    };
 
-    socket.on("call:ended", (payload) => {
+    const onCallEnded: ServerToClientEvents["call:ended"] = (payload) => {
       if (!active) return;
       setIncomingCall((prev) => (prev?.callId === payload.callId ? null : prev));
       setActiveCall((prev) => {
@@ -1279,15 +1410,15 @@ export function App() {
         }
         return prev;
       });
-      void refreshConversations(token);
-    });
+      scheduleConversationsRefresh();
+    };
 
-    socket.on("folders:updated", () => {
+    const onFoldersUpdated: ServerToClientEvents["folders:updated"] = () => {
       if (!active) return;
       void refreshChatFolders(token);
-    });
+    };
 
-    socket.on("conversation:message_notify", (payload) => {
+    const onMessageNotify: ServerToClientEvents["conversation:message_notify"] = (payload) => {
       if (!active) return;
       const isMobileViewport =
         typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches;
@@ -1328,9 +1459,12 @@ export function App() {
         ];
         return next.slice(-3);
       });
-      window.setTimeout(() => {
+      const toastTimerId = window.setTimeout(() => {
+        toastTimers.delete(toastTimerId);
+        if (!active) return;
         setMessageToasts((prev) => prev.filter((t) => t.id !== toastId));
       }, 6000);
+      toastTimers.add(toastTimerId);
 
       const title =
         payload.conversationType === "dm"
@@ -1366,36 +1500,45 @@ export function App() {
           // Ignore browser notification errors
         }
       }
-    });
+    };
 
-    socket.on("meeting:updated", () => {
-      if (!active || user.role === "guest") return;
-      void refreshMeetings(token);
-      const { anchorDate, viewMode, scope, includeInstant } = calendarRefreshArgsRef.current;
-      void refreshCalendar(token, anchorDate, viewMode, scope, includeInstant);
-    });
+    const onMeetingUpdated: ServerToClientEvents["meeting:updated"] = () => {
+      scheduleMeetingsAndCalendarRefresh();
+    };
 
-    socket.on("meeting:deleted", (payload) => {
+    const onMeetingDeleted: ServerToClientEvents["meeting:deleted"] = (payload) => {
       if (!active || user.role === "guest") return;
       setSelectedCalendarEvent((prev) => (prev?.meetingId === payload.meetingId ? null : prev));
-      void refreshMeetings(token);
-      const { anchorDate, viewMode, scope, includeInstant } = calendarRefreshArgsRef.current;
-      void refreshCalendar(token, anchorDate, viewMode, scope, includeInstant);
-    });
+      scheduleMeetingsAndCalendarRefresh();
+    };
 
-    socket.on("exchange:updated", (payload) => {
+    const onExchangeUpdated: ServerToClientEvents["exchange:updated"] = (payload) => {
       if (!active || user.role === "guest") return;
       void refreshExchangeAccount(token);
       if (payload.scope === "calendar" || payload.scope === "account") {
-        const { anchorDate, viewMode, scope, includeInstant } = calendarRefreshArgsRef.current;
-        void refreshCalendar(token, anchorDate, viewMode, scope, includeInstant);
-        void refreshMeetings(token);
+        scheduleMeetingsAndCalendarRefresh();
       }
-      if (payload.scope === "mail" || payload.scope === "account") {
+      if (
+        (payload.scope === "mail" || payload.scope === "account") &&
+        effectiveNavRef.current === "mail"
+      ) {
         const { folder, search } = mailRefreshArgsRef.current;
         void refreshMail(token, folder, search.trim() || undefined);
       }
-    });
+    };
+
+    socket.on("connect", onConnect);
+    socket.on("conversation:updated", onConversationUpdated);
+    (socket as Socket).on("conversation:members_updated", onConversationMembersUpdated);
+    socket.on("call:incoming", onCallIncoming);
+    socket.on("call:answered_elsewhere", onCallAnsweredElsewhere);
+    socket.on("call:accepted", onCallAccepted);
+    socket.on("call:ended", onCallEnded);
+    socket.on("folders:updated", onFoldersUpdated);
+    socket.on("conversation:message_notify", onMessageNotify);
+    socket.on("meeting:updated", onMeetingUpdated);
+    socket.on("meeting:deleted", onMeetingDeleted);
+    socket.on("exchange:updated", onExchangeUpdated);
 
     const detachLifecycle = attachSocketLifecycleRecovery(socket, () => {
       if (!active) return;
@@ -1405,8 +1548,32 @@ export function App() {
 
     return () => {
       active = false;
+      if (convRefreshTimer !== null) {
+        window.clearTimeout(convRefreshTimer);
+        convRefreshTimer = null;
+      }
+      if (meetingRefreshTimer !== null) {
+        window.clearTimeout(meetingRefreshTimer);
+        meetingRefreshTimer = null;
+      }
+      for (const timerId of toastTimers) {
+        window.clearTimeout(timerId);
+      }
+      toastTimers.clear();
       detachLifecycle();
-      socket.disconnect();
+      socket.off("connect", onConnect);
+      socket.off("conversation:updated", onConversationUpdated);
+      (socket as Socket).off("conversation:members_updated", onConversationMembersUpdated);
+      socket.off("call:incoming", onCallIncoming);
+      socket.off("call:answered_elsewhere", onCallAnsweredElsewhere);
+      socket.off("call:accepted", onCallAccepted);
+      socket.off("call:ended", onCallEnded);
+      socket.off("folders:updated", onFoldersUpdated);
+      socket.off("conversation:message_notify", onMessageNotify);
+      socket.off("meeting:updated", onMeetingUpdated);
+      socket.off("meeting:deleted", onMeetingDeleted);
+      socket.off("exchange:updated", onExchangeUpdated);
+      release();
     };
   }, [
     token,
@@ -1538,8 +1705,14 @@ export function App() {
       }
     };
 
-    const intervalId = window.setInterval(() => {
+    socket.on("connect", () => {
       void pollStatus();
+    });
+
+    const intervalId = window.setInterval(() => {
+      if (!socket.connected) {
+        void pollStatus();
+      }
     }, 2500);
 
     const detachLifecycle = attachSocketLifecycleRecovery(socket, () => {
@@ -2093,16 +2266,18 @@ export function App() {
 
       // Jump calendar anchor to newly scheduled meeting date if user is on calendar
       const targetAnchor = saved.scheduledAt ? new Date(saved.scheduledAt) : calendarAnchorDate;
-      if (effectiveNav === "calendar" && saved.scheduledAt) {
-        setCalendarAnchorDate(targetAnchor);
+      if (effectiveNav === "calendar") {
+        if (saved.scheduledAt) {
+          setCalendarAnchorDate(targetAnchor);
+        }
+        await refreshCalendar(
+          token,
+          targetAnchor,
+          calendarViewMode,
+          calendarScope,
+          calendarIncludeInstant,
+        );
       }
-      await refreshCalendar(
-        token,
-        targetAnchor,
-        calendarViewMode,
-        calendarScope,
-        calendarIncludeInstant,
-      );
 
       setMeetingModalOpen(false);
       setMeetingModalInitial(null);
@@ -2132,13 +2307,15 @@ export function App() {
       setMeetings((prev) => prev.filter((m) => m.id !== meetingId));
       setSelectedMeeting((prev) => (prev?.id === meetingId ? null : prev));
       setSelectedCalendarEvent((prev) => (prev?.meetingId === meetingId ? null : prev));
-      await refreshCalendar(
-        token,
-        calendarAnchorDate,
-        calendarViewMode,
-        calendarScope,
-        calendarIncludeInstant,
-      );
+      if (effectiveNav === "calendar") {
+        await refreshCalendar(
+          token,
+          calendarAnchorDate,
+          calendarViewMode,
+          calendarScope,
+          calendarIncludeInstant,
+        );
+      }
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : "Не удалось удалить встречу");
     } finally {
@@ -2191,16 +2368,18 @@ export function App() {
       setMeetings((prev) => prev.map((m) => (m.id === saved.id ? saved : m)));
       setSelectedMeeting((prev) => (prev?.id === saved.id ? saved : prev));
       const targetAnchor = saved.scheduledAt ? new Date(saved.scheduledAt) : calendarAnchorDate;
-      if (effectiveNav === "calendar" && saved.scheduledAt) {
-        setCalendarAnchorDate(targetAnchor);
+      if (effectiveNav === "calendar") {
+        if (saved.scheduledAt) {
+          setCalendarAnchorDate(targetAnchor);
+        }
+        await refreshCalendar(
+          token,
+          targetAnchor,
+          calendarViewMode,
+          calendarScope,
+          calendarIncludeInstant,
+        );
       }
-      await refreshCalendar(
-        token,
-        targetAnchor,
-        calendarViewMode,
-        calendarScope,
-        calendarIncludeInstant,
-      );
       setSelectedCalendarEvent(null);
     } finally {
       setReschedulingMeetingId(null);
@@ -2838,65 +3017,79 @@ export function App() {
   const renderActiveMeetingRoom = (canMinimize: boolean) => {
     if (!activeCall) return null;
     return (
-      <MeetingRoom
-        session={activeCall.session}
-        userToken={token}
-        userRole={user?.role}
-        initialMediaConfig={activeCall.mediaConfig}
-        directCallId={activeCall.directCallId ?? null}
-        directCallRinging={activeCall.directCallRinging ?? false}
-        canMinimize={canMinimize}
-        isMinimized={canMinimize ? isCallMinimized : false}
-        onMinimize={canMinimize ? () => setIsCallMinimized(true) : undefined}
-        onExpand={canMinimize ? () => setIsCallMinimized(false) : undefined}
-        desktopHeaderSlot={canMinimize ? desktopCallHeaderSlot : null}
-        mobileHeaderSlot={canMinimize ? mobileCallHeaderSlot : null}
-        onSessionRefreshed={(freshSession, directCallStatus) => {
-          setActiveCall((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  session: freshSession,
-                  ...(directCallStatus !== undefined
-                    ? { directCallRinging: directCallStatus === "ringing" }
-                    : {}),
-                }
-              : prev,
-          );
-        }}
-        onCallEndedRemotely={(reasonMessage) => {
-          clearActiveCallRecovery();
-          setIsCallMinimized(false);
-          if (reasonMessage) {
-            setWorkspaceError(reasonMessage);
-          }
-          setActiveCall(null);
-          setRecordingsRefreshNonce((n) => n + 1);
-          if (token) {
-            void refreshConversations(token);
-          }
-        }}
-        onLeave={() => {
-          clearActiveCallRecovery();
-          setIsCallMinimized(false);
-          setActiveCall(null);
-          setRecordingsRefreshNonce((n) => n + 1);
-          if (token) {
-            void refreshConversations(token);
-            if (user && user.role !== "guest") {
-              api
-                .listMeetings(token)
-                .then((res) => {
-                  setMeetings(res.meetings);
-                  setSelectedMeeting((prev) =>
-                    prev ? (res.meetings.find((m) => m.id === prev.id) ?? prev) : prev,
-                  );
-                })
-                .catch(() => {});
+      <Suspense
+        fallback={
+          <div
+            className={
+              canMinimize
+                ? "fixed inset-0 z-50 flex h-[100dvh] w-full items-center justify-center bg-[#18191B] text-zinc-300"
+                : "flex min-h-screen items-center justify-center bg-[#18191B] text-zinc-300"
             }
-          }
-        }}
-      />
+          >
+            <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+          </div>
+        }
+      >
+        <MeetingRoom
+          session={activeCall.session}
+          userToken={token}
+          userRole={user?.role}
+          initialMediaConfig={activeCall.mediaConfig}
+          directCallId={activeCall.directCallId ?? null}
+          directCallRinging={activeCall.directCallRinging ?? false}
+          canMinimize={canMinimize}
+          isMinimized={canMinimize ? isCallMinimized : false}
+          onMinimize={canMinimize ? () => setIsCallMinimized(true) : undefined}
+          onExpand={canMinimize ? () => setIsCallMinimized(false) : undefined}
+          desktopHeaderSlot={canMinimize ? desktopCallHeaderSlot : null}
+          mobileHeaderSlot={canMinimize ? mobileCallHeaderSlot : null}
+          onSessionRefreshed={(freshSession, directCallStatus) => {
+            setActiveCall((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    session: freshSession,
+                    ...(directCallStatus !== undefined
+                      ? { directCallRinging: directCallStatus === "ringing" }
+                      : {}),
+                  }
+                : prev,
+            );
+          }}
+          onCallEndedRemotely={(reasonMessage) => {
+            clearActiveCallRecovery();
+            setIsCallMinimized(false);
+            if (reasonMessage) {
+              setWorkspaceError(reasonMessage);
+            }
+            setActiveCall(null);
+            setRecordingsRefreshNonce((n) => n + 1);
+            if (token) {
+              void refreshConversations(token);
+            }
+          }}
+          onLeave={() => {
+            clearActiveCallRecovery();
+            setIsCallMinimized(false);
+            setActiveCall(null);
+            setRecordingsRefreshNonce((n) => n + 1);
+            if (token) {
+              void refreshConversations(token);
+              if (user && user.role !== "guest") {
+                api
+                  .listMeetings(token)
+                  .then((res) => {
+                    setMeetings(res.meetings);
+                    setSelectedMeeting((prev) =>
+                      prev ? (res.meetings.find((m) => m.id === prev.id) ?? prev) : prev,
+                    );
+                  })
+                  .catch(() => {});
+              }
+            }
+          }}
+        />
+      </Suspense>
     );
   };
 
@@ -2939,20 +3132,31 @@ export function App() {
   // 3. Pre-Join экран для сотрудника (из дашборда)
   if (preJoinMeeting && user && token && !activeCall) {
     return (
-      <PreJoinScreen
-        isGuest={false}
-        meetingTitle={preJoinMeeting.title}
-        meetingSlug={preJoinMeeting.inviteSlug}
-        lobbyEnabled={preJoinMeeting.lobbyEnabled}
-        initialDisplayName={user.displayName}
-        error={joinError}
-        joining={joiningMeeting}
-        onBack={() => {
-          setPreJoinMeeting(null);
-          setJoinError(null);
-        }}
-        onJoin={(mediaConfig) => handleEmployeePreJoinJoin(mediaConfig, preJoinMeeting.id)}
-      />
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-zinc-950 p-4 text-zinc-300">
+            <div className="inline-flex items-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900 px-5 py-4 text-sm">
+              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+              Загрузка экрана подключения...
+            </div>
+          </div>
+        }
+      >
+        <PreJoinScreen
+          isGuest={false}
+          meetingTitle={preJoinMeeting.title}
+          meetingSlug={preJoinMeeting.inviteSlug}
+          lobbyEnabled={preJoinMeeting.lobbyEnabled}
+          initialDisplayName={user.displayName}
+          error={joinError}
+          joining={joiningMeeting}
+          onBack={() => {
+            setPreJoinMeeting(null);
+            setJoinError(null);
+          }}
+          onJoin={(mediaConfig) => handleEmployeePreJoinJoin(mediaConfig, preJoinMeeting.id)}
+        />
+      </Suspense>
     );
   }
 
@@ -2992,21 +3196,32 @@ export function App() {
     }
 
     return (
-      <PreJoinScreen
-        isGuest={false}
-        meetingTitle={guestMeetingInfo.title}
-        meetingSlug={guestMeetingInfo.inviteSlug}
-        lobbyEnabled={guestMeetingInfo.lobbyEnabled}
-        initialDisplayName={user.displayName}
-        error={joinError}
-        joining={joiningMeeting}
-        onBack={() => {
-          window.history.replaceState(null, "", "/");
-          setGuestSlug(null);
-          setJoinError(null);
-        }}
-        onJoin={(mediaConfig) => handleEmployeePreJoinJoin(mediaConfig, guestMeetingInfo.id)}
-      />
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-zinc-950 p-4 text-zinc-300">
+            <div className="inline-flex items-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900 px-5 py-4 text-sm">
+              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+              Загрузка экрана подключения...
+            </div>
+          </div>
+        }
+      >
+        <PreJoinScreen
+          isGuest={false}
+          meetingTitle={guestMeetingInfo.title}
+          meetingSlug={guestMeetingInfo.inviteSlug}
+          lobbyEnabled={guestMeetingInfo.lobbyEnabled}
+          initialDisplayName={user.displayName}
+          error={joinError}
+          joining={joiningMeeting}
+          onBack={() => {
+            window.history.replaceState(null, "", "/");
+            setGuestSlug(null);
+            setJoinError(null);
+          }}
+          onJoin={(mediaConfig) => handleEmployeePreJoinJoin(mediaConfig, guestMeetingInfo.id)}
+        />
+      </Suspense>
     );
   }
 
@@ -3075,15 +3290,26 @@ export function App() {
     }
 
     return (
-      <PreJoinScreen
-        isGuest={true}
-        meetingTitle={guestMeetingInfo?.title ?? `Встреча ${guestSlug}`}
-        meetingSlug={guestSlug}
-        lobbyEnabled={guestMeetingInfo?.lobbyEnabled}
-        error={guestError || lobbyRejectedReason}
-        joining={joiningGuest}
-        onJoin={handleGuestPreJoinJoin}
-      />
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-zinc-950 p-4 text-zinc-300">
+            <div className="inline-flex items-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900 px-5 py-4 text-sm">
+              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+              Загрузка экрана подключения...
+            </div>
+          </div>
+        }
+      >
+        <PreJoinScreen
+          isGuest={true}
+          meetingTitle={guestMeetingInfo?.title ?? `Встреча ${guestSlug}`}
+          meetingSlug={guestSlug}
+          lobbyEnabled={guestMeetingInfo?.lobbyEnabled}
+          error={guestError || lobbyRejectedReason}
+          joining={joiningGuest}
+          onJoin={handleGuestPreJoinJoin}
+        />
+      </Suspense>
     );
   }
 
@@ -4274,74 +4500,90 @@ export function App() {
 
           {/* Содержимое вкладки КАЛЕНДАРЬ (только для сотрудников) */}
           {effectiveNav === "calendar" && !isExternalUser && (
-            <CalendarSidebar
-              anchorDate={calendarAnchorDate}
-              onSelectDate={(d) => setCalendarAnchorDate(d)}
-              scope={calendarScope}
-              onScopeChange={setCalendarScope}
-              includeInstant={calendarIncludeInstant}
-              onIncludeInstantChange={setCalendarIncludeInstant}
-              events={calendarEvents}
-              externalEvents={externalCalendarEvents}
-              selectedOccurrenceId={selectedCalendarEvent?.occurrenceId ?? null}
-              selectedExternalEventId={selectedExternalEvent?.id ?? null}
-              onSelectEvent={(ev) => {
-                setSelectedExternalEvent(null);
-                setSelectedCalendarEvent(ev);
-                setCalendarAnchorDate(new Date(ev.startAt));
-              }}
-              onSelectExternalEvent={(ext) => {
-                setSelectedCalendarEvent(null);
-                setSelectedExternalEvent(ext);
-                setCalendarAnchorDate(new Date(ext.startAt));
-              }}
-              onCreateMeeting={handleOpenCreateMeetingModal}
-              onJoinMeeting={handleOpenPreJoin}
-            />
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center p-4 text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                </div>
+              }
+            >
+              <CalendarSidebar
+                anchorDate={calendarAnchorDate}
+                onSelectDate={(d) => setCalendarAnchorDate(d)}
+                scope={calendarScope}
+                onScopeChange={setCalendarScope}
+                includeInstant={calendarIncludeInstant}
+                onIncludeInstantChange={setCalendarIncludeInstant}
+                events={calendarEvents}
+                externalEvents={externalCalendarEvents}
+                selectedOccurrenceId={selectedCalendarEvent?.occurrenceId ?? null}
+                selectedExternalEventId={selectedExternalEvent?.id ?? null}
+                onSelectEvent={(ev) => {
+                  setSelectedExternalEvent(null);
+                  setSelectedCalendarEvent(ev);
+                  setCalendarAnchorDate(new Date(ev.startAt));
+                }}
+                onSelectExternalEvent={(ext) => {
+                  setSelectedCalendarEvent(null);
+                  setSelectedExternalEvent(ext);
+                  setCalendarAnchorDate(new Date(ext.startAt));
+                }}
+                onCreateMeeting={handleOpenCreateMeetingModal}
+                onJoinMeeting={handleOpenPreJoin}
+              />
+            </Suspense>
           )}
 
           {/* Содержимое вкладки ПОЧТА (Exchange EWS) */}
           {effectiveNav === "mail" && !isExternalUser && (
-            <MailSidebar
-              account={exchangeAccount}
-              folder={mailFolder}
-              folders={mailFolders}
-              onFolderChange={(f) => {
-                setMailFolder(f);
-                setSelectedMailMessage(null);
-                setSelectedMailThread([]);
-              }}
-              onCreateFolder={handleCreateMailFolder}
-              onRenameFolder={handleRenameMailFolder}
-              onDeleteFolder={handleDeleteMailFolder}
-              unreadInboxCount={unreadInboxCount}
-              searchQuery={mailSearch}
-              onSearchChange={setMailSearch}
-              messages={mailMessages}
-              selectedMessageId={selectedMailMessage?.id ?? null}
-              selectedThreadKey={selectedMailMessage?.threadKey ?? null}
-              loading={mailLoading}
-              syncing={mailSyncing}
-              mailSettings={mailSettings}
-              onToggleGroupByConversation={handleToggleGroupByConversation}
-              onSelectMessage={(m) => {
-                setMobileDetailOpen(true);
-                void handleSelectMailMessage(m);
-              }}
-              onSyncMail={() => void handleSyncExchangeMailNow()}
-              onOpenCompose={() => {
-                if (token && !isExternalUser && directoryUsers.length === 0) {
-                  void loadDirectoryUsers(token);
-                }
-                setMailComposeInitial(null);
-                setMailComposeOpen(true);
-              }}
-              onOpenExchangeSettings={() => {
-                setExchangeModalTab("ews");
-                setExchangeModalOpen(true);
-              }}
-              onOpenMailSettings={() => setMailSettingsOpen(true)}
-            />
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center p-4 text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                </div>
+              }
+            >
+              <MailSidebar
+                account={exchangeAccount}
+                folder={mailFolder}
+                folders={mailFolders}
+                onFolderChange={(f) => {
+                  setMailFolder(f);
+                  setSelectedMailMessage(null);
+                  setSelectedMailThread([]);
+                }}
+                onCreateFolder={handleCreateMailFolder}
+                onRenameFolder={handleRenameMailFolder}
+                onDeleteFolder={handleDeleteMailFolder}
+                unreadInboxCount={unreadInboxCount}
+                searchQuery={mailSearch}
+                onSearchChange={setMailSearch}
+                messages={mailMessages}
+                selectedMessageId={selectedMailMessage?.id ?? null}
+                selectedThreadKey={selectedMailMessage?.threadKey ?? null}
+                loading={mailLoading}
+                syncing={mailSyncing}
+                mailSettings={mailSettings}
+                onToggleGroupByConversation={handleToggleGroupByConversation}
+                onSelectMessage={(m) => {
+                  setMobileDetailOpen(true);
+                  void handleSelectMailMessage(m);
+                }}
+                onSyncMail={() => void handleSyncExchangeMailNow()}
+                onOpenCompose={() => {
+                  if (token && !isExternalUser && directoryUsers.length === 0) {
+                    void loadDirectoryUsers(token);
+                  }
+                  setMailComposeInitial(null);
+                  setMailComposeOpen(true);
+                }}
+                onOpenExchangeSettings={() => {
+                  setExchangeModalTab("ews");
+                  setExchangeModalOpen(true);
+                }}
+                onOpenMailSettings={() => setMailSettingsOpen(true)}
+              />
+            </Suspense>
           )}
 
           {effectiveNav === "admin" && user.role === "admin" && (
@@ -4453,6 +4695,7 @@ export function App() {
                           >
                             {m.scheduledAt ? (
                               <>
+                                Код: {m.inviteSlug} •{" "}
                                 {new Date(m.scheduledAt).toLocaleString("ru-RU", {
                                   day: "2-digit",
                                   month: "2-digit",
@@ -4539,68 +4782,76 @@ export function App() {
           } flex-1 min-w-0 min-h-0 flex-col bg-[#0e1621]`}
         >
           {effectiveNav === "calendar" && !isExternalUser ? (
-            <CalendarPanel
-              token={token}
-              users={directoryUsers}
-              availableTags={availableTags}
-              currentUserId={user.id}
-              anchorDate={calendarAnchorDate}
-              onAnchorDateChange={setCalendarAnchorDate}
-              viewMode={calendarViewMode}
-              onViewModeChange={setCalendarViewMode}
-              events={calendarEvents}
-              externalEvents={externalCalendarEvents}
-              exchangeAccount={exchangeAccount}
-              exchangeSyncing={exchangeSyncing}
-              loading={calendarLoading}
-              selectedEvent={selectedCalendarEvent}
-              selectedExternalEvent={selectedExternalEvent}
-              onSelectEvent={(ev) => {
-                setSelectedExternalEvent(null);
-                setSelectedCalendarEvent(ev);
-              }}
-              onSelectExternalEvent={(ext) => {
-                setSelectedCalendarEvent(null);
-                setSelectedExternalEvent(ext);
-              }}
-              copiedMeetingId={copiedId}
-              rsvpBusyMeetingId={rsvpBusyMeetingId}
-              deletingMeetingId={deletingMeetingId}
-              reschedulingMeetingId={reschedulingMeetingId}
-              syncingMeetingId={syncingMeetingId}
-              onCreateMeetingAt={handleOpenCreateMeetingModal}
-              onCreateMeetingFromAssistant={({
-                startDate,
-                durationMinutes,
-                participantIds,
-                externalAttendeeEmails,
-              }) => {
-                setMeetingModalInitial(null);
-                setMeetingModalDate(startDate);
-                setMeetingModalDraft({
+            <Suspense
+              fallback={
+                <div className="flex flex-1 min-h-0 items-center justify-center bg-[#0e1621] text-slate-400">
+                  <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                </div>
+              }
+            >
+              <CalendarPanel
+                token={token}
+                users={directoryUsers}
+                availableTags={availableTags}
+                currentUserId={user.id}
+                anchorDate={calendarAnchorDate}
+                onAnchorDateChange={setCalendarAnchorDate}
+                viewMode={calendarViewMode}
+                onViewModeChange={setCalendarViewMode}
+                events={calendarEvents}
+                externalEvents={externalCalendarEvents}
+                exchangeAccount={exchangeAccount}
+                exchangeSyncing={exchangeSyncing}
+                loading={calendarLoading}
+                selectedEvent={selectedCalendarEvent}
+                selectedExternalEvent={selectedExternalEvent}
+                onSelectEvent={(ev) => {
+                  setSelectedExternalEvent(null);
+                  setSelectedCalendarEvent(ev);
+                }}
+                onSelectExternalEvent={(ext) => {
+                  setSelectedCalendarEvent(null);
+                  setSelectedExternalEvent(ext);
+                }}
+                copiedMeetingId={copiedId}
+                rsvpBusyMeetingId={rsvpBusyMeetingId}
+                deletingMeetingId={deletingMeetingId}
+                reschedulingMeetingId={reschedulingMeetingId}
+                syncingMeetingId={syncingMeetingId}
+                onCreateMeetingAt={handleOpenCreateMeetingModal}
+                onCreateMeetingFromAssistant={({
+                  startDate,
                   durationMinutes,
                   participantIds,
                   externalAttendeeEmails,
-                });
-                setMeetingModalOpen(true);
-              }}
-              onEditMeeting={handleOpenEditMeetingModal}
-              onDeleteMeeting={handleDeleteMeeting}
-              onRescheduleOccurrence={handleRescheduleOccurrence}
-              onRescheduleSeries={handleRescheduleSeries}
-              onCancelOccurrence={handleCancelOccurrence}
-              onUpdateRsvp={handleUpdateMeetingRsvp}
-              onJoinMeeting={handleOpenPreJoin}
-              onCopyLink={(m) => void copyLink(m)}
-              onDownloadIcs={handleDownloadMeetingIcs}
-              onSyncMeetingToExchange={(m) => void handleSyncMeetingToExchange(m)}
-              onOpenExchangeSettings={() => {
-                setExchangeModalTab("ews");
-                setExchangeModalOpen(true);
-              }}
-              onSyncExchangeCalendar={() => void handleSyncExchangeCalendarNow()}
-              onOpenMeetingWorkspace={handleOpenMeetingFromCalendar}
-            />
+                }) => {
+                  setMeetingModalInitial(null);
+                  setMeetingModalDate(startDate);
+                  setMeetingModalDraft({
+                    durationMinutes,
+                    participantIds,
+                    externalAttendeeEmails,
+                  });
+                  setMeetingModalOpen(true);
+                }}
+                onEditMeeting={handleOpenEditMeetingModal}
+                onDeleteMeeting={handleDeleteMeeting}
+                onRescheduleOccurrence={handleRescheduleOccurrence}
+                onRescheduleSeries={handleRescheduleSeries}
+                onCancelOccurrence={handleCancelOccurrence}
+                onUpdateRsvp={handleUpdateMeetingRsvp}
+                onJoinMeeting={handleOpenPreJoin}
+                onCopyLink={(m) => void copyLink(m)}
+                onDownloadIcs={handleDownloadMeetingIcs}
+                onSyncMeetingToExchange={(m) => void handleSyncMeetingToExchange(m)}
+                onOpenExchangeSettings={() => {
+                  setExchangeModalTab("ews");
+                  setExchangeModalOpen(true);
+                }}
+                onSyncExchangeCalendar={() => void handleSyncExchangeCalendarNow()}
+                onOpenMeetingWorkspace={handleOpenMeetingFromCalendar}
+              />
+            </Suspense>
           ) : effectiveNav === "mail" && !isExternalUser ? (
             <div className="flex flex-1 min-h-0 flex-col">
               <div className="md:hidden shrink-0 flex items-center gap-2 border-b border-white/[0.06] bg-[#17212b] px-3 py-2">
@@ -4615,71 +4866,95 @@ export function App() {
                 </button>
               </div>
               <div className="flex flex-1 min-h-0 flex-col">
-                <MailPanel
-              account={exchangeAccount}
-              selectedMessage={selectedMailMessage}
-              threadMessages={selectedMailThread}
-              threadLoading={mailThreadLoading}
-              folders={mailFolders}
-              contacts={directoryUsers}
-              recentMessages={mailMessages}
-              mailSettings={mailSettings}
-              mailSettingsOpen={mailSettingsOpen}
-              mailSettingsSaving={mailSettingsSaving}
-              onCloseMailSettings={() => setMailSettingsOpen(false)}
-              onSaveMailSettings={handleSaveMailSettings}
-              composeOpen={mailComposeOpen}
-              composeInitial={mailComposeInitial}
-              sending={mailSending}
-              onCloseCompose={() => {
-                setMailComposeOpen(false);
-                setMailComposeInitial(null);
-              }}
-              onSendMail={handleSendExchangeMail}
-              onReply={handleReplyToMail}
-              onComposeToEmail={handleComposeToEmail}
-              onToggleRead={(m) => void handleToggleMailRead(m)}
-              onMoveMessage={handleMoveMailMessage}
-              onDeleteMessage={handleDeleteMailMessage}
-              onScheduleMeetingFromMail={handleScheduleMeetingFromMail}
-              onOpenExchangeSettings={() => {
-                setExchangeModalTab("ews");
-                setExchangeModalOpen(true);
-              }}
-            />
+                <Suspense
+                  fallback={
+                    <div className="flex flex-1 min-h-0 items-center justify-center bg-[#0e1621] text-slate-400">
+                      <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                    </div>
+                  }
+                >
+                  <MailPanel
+                    account={exchangeAccount}
+                    selectedMessage={selectedMailMessage}
+                    threadMessages={selectedMailThread}
+                    threadLoading={mailThreadLoading}
+                    folders={mailFolders}
+                    contacts={directoryUsers}
+                    recentMessages={mailMessages}
+                    mailSettings={mailSettings}
+                    mailSettingsOpen={mailSettingsOpen}
+                    mailSettingsSaving={mailSettingsSaving}
+                    onCloseMailSettings={() => setMailSettingsOpen(false)}
+                    onSaveMailSettings={handleSaveMailSettings}
+                    composeOpen={mailComposeOpen}
+                    composeInitial={mailComposeInitial}
+                    sending={mailSending}
+                    onCloseCompose={() => {
+                      setMailComposeOpen(false);
+                      setMailComposeInitial(null);
+                    }}
+                    onSendMail={handleSendExchangeMail}
+                    onReply={handleReplyToMail}
+                    onComposeToEmail={handleComposeToEmail}
+                    onToggleRead={(m) => void handleToggleMailRead(m)}
+                    onMoveMessage={handleMoveMailMessage}
+                    onDeleteMessage={handleDeleteMailMessage}
+                    onScheduleMeetingFromMail={handleScheduleMeetingFromMail}
+                    onOpenExchangeSettings={() => {
+                      setExchangeModalTab("ews");
+                      setExchangeModalOpen(true);
+                    }}
+                  />
+                </Suspense>
               </div>
             </div>
           ) : effectiveNav === "admin" && user.role === "admin" ? (
             <div className="flex-1 min-h-0">
-              <AdminPanel
-                token={token}
-                currentUser={user}
-                onResetUserPassword={handleResetUserPassword}
-                onUsersChanged={() => void loadDirectoryUsers(token)}
-              />
+              <Suspense
+                fallback={
+                  <div className="flex h-full flex-1 min-h-0 items-center justify-center bg-[#0e1621] text-slate-400">
+                    <Loader2 className="h-5 w-5 animate-spin text-violet-400" />
+                  </div>
+                }
+              >
+                <AdminPanel
+                  token={token}
+                  currentUser={user}
+                  onResetUserPassword={handleResetUserPassword}
+                  onUsersChanged={() => void loadDirectoryUsers(token)}
+                />
+              </Suspense>
             </div>
           ) : effectiveNav === "contacts" && !isExternalUser ? (
             <div className="flex-1 min-h-0">
-              <ContactsPanel
-                users={directoryUsers}
-                availableTags={availableTags}
-                currentUser={user}
-                searchQuery={contactsSearch}
-                onSearchChange={setContactsSearch}
-                selectedTag={contactsTagFilter}
-                onSelectTag={setContactsTagFilter}
-                loading={contactsLoading}
-                busyUserId={contactBusyUserId}
-                onStartDm={handleStartDmFromContact}
-                onStartCall={handleStartCallFromContact}
-                onSendEmail={
-                  exchangeAccount && exchangeAccount.status !== "disconnected"
-                    ? handleComposeToEmail
-                    : undefined
+              <Suspense
+                fallback={
+                  <div className="flex h-full flex-1 min-h-0 items-center justify-center bg-[#0e1621] text-slate-400">
+                    <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                  </div>
                 }
-                onUpdateUserTags={user.role === "admin" ? handleUpdateContactTags : undefined}
-                onResetUserPassword={user.role === "admin" ? handleResetUserPassword : undefined}
-              />
+              >
+                <ContactsPanel
+                  users={directoryUsers}
+                  availableTags={availableTags}
+                  currentUser={user}
+                  searchQuery={contactsSearch}
+                  onSearchChange={setContactsSearch}
+                  selectedTag={contactsTagFilter}
+                  onSelectTag={setContactsTagFilter}
+                  loading={contactsLoading}
+                  busyUserId={contactBusyUserId}
+                  onStartDm={handleStartDmFromContact}
+                  onStartCall={handleStartCallFromContact}
+                  onSendEmail={
+                    exchangeAccount && exchangeAccount.status !== "disconnected"
+                      ? handleComposeToEmail
+                      : undefined
+                  }
+                  onUpdateUserTags={user.role === "admin" ? handleUpdateContactTags : undefined}
+                  onResetUserPassword={user.role === "admin" ? handleResetUserPassword : undefined}
+                />
+              </Suspense>
             </div>
           ) : effectiveNav === "meetings" ? (
             selectedMeeting ? (
@@ -5030,15 +5305,17 @@ export function App() {
                   </div>
                 ) : (
                   <div className="flex-1 min-h-0">
-                    <ChatPanel
-                      key={selectedMeeting.conversationId}
-                      conversationId={selectedMeeting.conversationId}
-                      token={token}
-                      title={`Чат: ${selectedMeeting.title}`}
-                      isEmployee={true}
-                      currentUserId={user.id}
-                      currentUserName={user.displayName}
-                    />
+                    {!(activeCall && !isCallMinimized) && (
+                      <ChatPanel
+                        key={selectedMeeting.conversationId}
+                        conversationId={selectedMeeting.conversationId}
+                        token={token}
+                        title={`Чат: ${selectedMeeting.title}`}
+                        isEmployee={true}
+                        currentUserId={user.id}
+                        currentUserName={user.displayName}
+                      />
+                    )}
                   </div>
                 )}
               </>
@@ -5050,21 +5327,23 @@ export function App() {
             )
           ) : activeConversation ? (
             <div className="flex-1 min-h-0">
-              <ChatPanel
-                key={activeConversation.id}
-                conversationId={activeConversation.id}
-                token={token}
-                title={activeConversation.title}
-                subtitle={conversationSubtitle}
-                isEmployee={!isExternalUser}
-                currentUserId={user.id}
-                currentUserName={user.displayName}
-                canPost={canPostToConversation}
-                readOnlyReason={conversationReadOnlyReason}
-                members={selectedMembers}
-                headerActions={conversationHeaderActions}
-                onMobileBack={() => setMobileDetailOpen(false)}
-              />
+              {!(activeCall && !isCallMinimized) && (
+                <ChatPanel
+                  key={activeConversation.id}
+                  conversationId={activeConversation.id}
+                  token={token}
+                  title={activeConversation.title}
+                  subtitle={conversationSubtitle}
+                  isEmployee={!isExternalUser}
+                  currentUserId={user.id}
+                  currentUserName={user.displayName}
+                  canPost={canPostToConversation}
+                  readOnlyReason={conversationReadOnlyReason}
+                  members={selectedMembers}
+                  headerActions={conversationHeaderActions}
+                  onMobileBack={() => setMobileDetailOpen(false)}
+                />
+              )}
             </div>
           ) : (
             <div className="flex h-full items-center justify-center p-6 text-center text-sm text-slate-400">
@@ -5255,27 +5534,29 @@ export function App() {
           />
 
           {meetingModalOpen && (
-            <MeetingModal
-              open={meetingModalOpen}
-              onClose={() => {
-                setMeetingModalOpen(false);
-                setMeetingModalInitial(null);
-                setMeetingModalDate(null);
-                setMeetingModalDraft(null);
-              }}
-              token={token}
-              users={directoryUsers}
-              availableTags={availableTags}
-              currentUserId={user.id}
-              initialMeeting={meetingModalInitial}
-              initialDate={meetingModalDate}
-              initialDraft={meetingModalDraft}
-              defaultScheduled={true}
-              exchangeConnected={exchangeAccount?.status === "connected"}
-              defaultSyncToExchange={exchangeAccount?.pushMeetingsEnabled ?? true}
-              busy={meetingModalBusy}
-              onSubmit={handleSubmitMeetingModal}
-            />
+            <Suspense fallback={null}>
+              <MeetingModal
+                open={meetingModalOpen}
+                onClose={() => {
+                  setMeetingModalOpen(false);
+                  setMeetingModalInitial(null);
+                  setMeetingModalDate(null);
+                  setMeetingModalDraft(null);
+                }}
+                token={token}
+                users={directoryUsers}
+                availableTags={availableTags}
+                currentUserId={user.id}
+                initialMeeting={meetingModalInitial}
+                initialDate={meetingModalDate}
+                initialDraft={meetingModalDraft}
+                defaultScheduled={true}
+                exchangeConnected={exchangeAccount?.status === "connected"}
+                defaultSyncToExchange={exchangeAccount?.pushMeetingsEnabled ?? true}
+                busy={meetingModalBusy}
+                onSubmit={handleSubmitMeetingModal}
+              />
+            </Suspense>
           )}
 
           <ExchangeSettingsModal
@@ -5296,14 +5577,18 @@ export function App() {
             }}
             onSyncCompleted={() => {
               void refreshMeetings(token);
-              void refreshCalendar(
-                token,
-                calendarAnchorDate,
-                calendarViewMode,
-                calendarScope,
-                calendarIncludeInstant,
-              );
-              void refreshMail(token, mailFolder, mailSearch.trim() || undefined);
+              if (effectiveNav === "calendar") {
+                void refreshCalendar(
+                  token,
+                  calendarAnchorDate,
+                  calendarViewMode,
+                  calendarScope,
+                  calendarIncludeInstant,
+                );
+              }
+              if (effectiveNav === "mail") {
+                void refreshMail(token, mailFolder, mailSearch.trim() || undefined);
+              }
             }}
           />
         </>

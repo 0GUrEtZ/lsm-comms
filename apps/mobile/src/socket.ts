@@ -32,7 +32,20 @@ export function joinMobileConversationRoom(socket: Socket, conversationId: strin
   };
 }
 
-export function connectMobileSocket(serverUrl: string, token: string): Socket {
+export interface ConnectMobileSocketOptions {
+  onAuthError?: (error: Error) => void;
+}
+
+export function isSocketAuthError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return msg === "Invalid token" || msg === "Unauthorized" || msg === "Invalid lobby token";
+}
+
+export function connectMobileSocket(
+  serverUrl: string,
+  token: string,
+  options?: ConnectMobileSocketOptions,
+): Socket {
   const baseUrl = serverUrl.replace(/\/+$/, "");
   const socket = io(baseUrl, {
     auth: { token },
@@ -44,6 +57,8 @@ export function connectMobileSocket(serverUrl: string, token: string): Socket {
     randomizationFactor: 0.4,
     timeout: 15000,
   });
+
+  let authErrorNotified = false;
 
   // Re-join all active ref-counted conversation rooms on every reconnect
   socket.on("connect", () => {
@@ -57,10 +72,13 @@ export function connectMobileSocket(serverUrl: string, token: string): Socket {
   });
 
   socket.on("connect_error", (err) => {
-    const msg = err?.message ?? "";
-    if (msg === "Invalid token" || msg === "Unauthorized") {
+    if (isSocketAuthError(err)) {
       socket.io.opts.reconnection = false;
       socket.disconnect();
+      if (!authErrorNotified) {
+        authErrorNotified = true;
+        options?.onAuthError?.(err instanceof Error ? err : new Error(String(err)));
+      }
     }
   });
 

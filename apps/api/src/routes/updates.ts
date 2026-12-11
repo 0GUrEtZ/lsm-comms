@@ -426,14 +426,25 @@ export async function registerUpdateRoutes(app: FastifyInstance): Promise<void> 
     },
   );
 
-  app.get<{ Params: { channel: string } }>(
+  app.get<{ Params: { channel: string }; Querystring: { arch?: string } }>(
     "/api/v1/updates/electron/:channel/latest-mac.yml",
     async (request, reply) => {
       const parsed = electronFeedParamsSchema.safeParse(request.params);
       if (!parsed.success) {
         return reply.code(400).send({ error: "Invalid update channel" });
       }
-      return sendElectronManifest(parsed.data.channel, "desktop_mac_arm64", reply);
+      const rawArch = request.query.arch?.trim().toLowerCase();
+      let platform: ClientReleasePlatform = "desktop_mac_arm64";
+      if (rawArch) {
+        if (rawArch === "x64" || rawArch === "x86_64") {
+          platform = "desktop_mac_x64";
+        } else if (rawArch === "arm64" || rawArch === "aarch64") {
+          platform = "desktop_mac_arm64";
+        } else {
+          return reply.code(400).send({ error: "Invalid macOS architecture" });
+        }
+      }
+      return sendElectronManifest(parsed.data.channel, platform, reply);
     },
   );
 
@@ -445,7 +456,13 @@ export async function registerUpdateRoutes(app: FastifyInstance): Promise<void> 
         return reply.code(400).send({ error: "Invalid electron feed parameters" });
       }
       const { channel, fileName } = parsed.data;
-      const safeName = sanitizeReleaseFileName(decodeURIComponent(fileName));
+      let decodedFileName: string;
+      try {
+        decodedFileName = decodeURIComponent(fileName);
+      } catch {
+        return reply.code(400).send({ error: "Invalid file name encoding" });
+      }
+      const safeName = sanitizeReleaseFileName(decodedFileName);
 
       const [row] = await db
         .select()

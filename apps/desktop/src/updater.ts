@@ -12,6 +12,8 @@ export type DesktopPlatformKey =
   | "desktop_win_x64"
   | "desktop_win_portable";
 
+export type DetectedDesktopPlatform = DesktopPlatformKey | "unsupported";
+
 export type UpdaterStatus =
   | "idle"
   | "checking"
@@ -41,7 +43,8 @@ export interface UpdaterReleaseInfo {
 
 export interface UpdaterState {
   status: UpdaterStatus;
-  platform: DesktopPlatformKey;
+  platform: DetectedDesktopPlatform;
+  unsupportedPlatform: boolean;
   currentVersion: string;
   serverUrl: string;
   release: UpdaterReleaseInfo | null;
@@ -55,14 +58,20 @@ export interface UpdaterState {
   lastCheckedAt: string | null;
 }
 
-export function detectDesktopPlatform(): DesktopPlatformKey {
+/**
+ * Detect the desktop release platform key for auto-updates.
+ * Returns "unsupported" on non-macOS/non-Windows platforms (e.g. Linux) instead of spoofing.
+ */
+export function detectDesktopPlatform(): DetectedDesktopPlatform {
   if (process.platform === "darwin") {
-    return process.arch === "arm64" ? "desktop_mac_arm64" : "desktop_mac_x64";
+    if (process.arch === "arm64") return "desktop_mac_arm64";
+    if (process.arch === "x64") return "desktop_mac_x64";
+    return "unsupported";
   }
   if (process.platform === "win32") {
     return process.env.PORTABLE_EXECUTABLE_FILE ? "desktop_win_portable" : "desktop_win_x64";
   }
-  return process.arch === "arm64" ? "desktop_mac_arm64" : "desktop_win_x64";
+  return "unsupported";
 }
 
 export async function verifyFileSha256(
@@ -116,6 +125,7 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
   let state: UpdaterState = {
     status: "idle",
     platform,
+    unsupportedPlatform: platform === "unsupported",
     currentVersion: deps.appVersion,
     serverUrl: deps.getServerUrl(),
     release: null,
@@ -129,7 +139,15 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
     lastCheckedAt: null,
   };
 
+  let activeCheckPromise: Promise<UpdaterState> | null = null;
+  let activeCheckSilent = true;
+  let activeCheckController: AbortController | null = null;
+
   let activeDownloadPromise: Promise<UpdaterState> | null = null;
+  let activeDownloadController: AbortController | null = null;
+  let activeDownloadStream: fs.WriteStream | null = null;
+  let activeDownloadPartPath: string | null = null;
+  let abortingForQuit = false;
 
   function emit(patch: Partial<UpdaterState>): UpdaterState {
     state = {
@@ -148,112 +166,221 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
     };
   }
 
-  async function checkForUpdates(opts?: { silent?: boolean }): Promise<UpdaterState> {
-    const silent = Boolean(opts?.silent);
-    const serverUrl = deps.getServerUrl().replace(/\/+$/, "");
+  function getUpdatesDir(): string {
+    return path.join(app.getPath("userData"), "updates");
+  }
 
-    if (state.status === "downloading" || state.status === "verifying") {
+  /**
+   * Remove stale installers and orphaned .part files from userData/updates,
+   * preserving only keepFilePath (or the single newest installer file when omitted).
+   */
+  async function pruneStaleInstallers(keepFilePath?: string | null): Promise<void> {
+    const updatesDir = getUpdatesDir();
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(updatesDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    const resolvedKeep = keepFilePath ? path.resolve(keepFilePath) : null;
+    if (resolvedKeep) {
+      await Promise.all(
+        entries.map(async (entry) => {
+          const fullPath = path.resolve(updatesDir, entry.name);
+          if (fullPath === resolvedKeep) return;
+          await fsp.rm(fullPath, { recursive: true, force: true }).catch(() => {});
+        }),
+      );
+      return;
+    }
+
+    const candidates: Array<{ path: string; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      const fullPath = path.resolve(updatesDir, entry.name);
+      if (!entry.isFile() || entry.name.endsWith(".part")) {
+        await fsp.rm(fullPath, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      try {
+        const st = await fsp.stat(fullPath);
+        candidates.push({ path: fullPath, mtimeMs: st.mtimeMs });
+      } catch {
+        await fsp.rm(fullPath, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    if (candidates.length <= 1) return;
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (let i = 1; i < candidates.length; i++) {
+      await fsp.rm(candidates[i].path, { force: true }).catch(() => {});
+    }
+  }
+
+  async function checkForUpdates(opts?: { silent?: boolean }): Promise<UpdaterState> {
+    const requestedSilent = Boolean(opts?.silent);
+
+    if (
+      state.status === "downloading" ||
+      state.status === "verifying" ||
+      state.status === "installing"
+    ) {
       return getState();
     }
 
-    emit({
-      status: "checking",
-      errorMessage: null,
-    });
+    if (platform === "unsupported") {
+      return emit({
+        status: requestedSilent ? "idle" : "error",
+        release: null,
+        mandatory: false,
+        lastCheckedAt: new Date().toISOString(),
+        errorMessage: requestedSilent
+          ? null
+          : `Автообновления не поддерживаются для платформы ${process.platform} (${process.arch}).`,
+      });
+    }
 
-    try {
-      const checkUrl = new URL("/api/v1/updates/check", serverUrl);
-      checkUrl.searchParams.set("platform", platform);
-      checkUrl.searchParams.set("version", deps.appVersion);
-      checkUrl.searchParams.set("channel", "stable");
+    if (activeCheckPromise) {
+      if (!requestedSilent) {
+        activeCheckSilent = false;
+      }
+      return activeCheckPromise;
+    }
 
-      const res = await fetch(checkUrl.toString(), {
-        signal: AbortSignal.timeout(10000),
+    activeCheckSilent = requestedSilent;
+    const runPromise = (async (): Promise<UpdaterState> => {
+      const serverUrl = deps.getServerUrl().replace(/\/+$/, "");
+
+      emit({
+        status: "checking",
+        errorMessage: null,
       });
 
-      if (res.status === 404) {
-        return emit({
-          status: silent ? "idle" : "error",
-          release: null,
-          mandatory: false,
-          lastCheckedAt: new Date().toISOString(),
-          errorMessage: silent
-            ? null
-            : "Сервер пока не поддерживает автообновления (/api/v1/updates/check вернул 404).",
+      if (!activeDownloadPromise) {
+        await pruneStaleInstallers(state.downloadedFilePath);
+      }
+
+      const controller = new AbortController();
+      activeCheckController = controller;
+      const timeoutId = setTimeout(() => {
+        controller.abort(new Error("Таймаут проверки обновлений"));
+      }, 10_000);
+
+      try {
+        const checkUrl = new URL("/api/v1/updates/check", serverUrl);
+        checkUrl.searchParams.set("platform", platform);
+        checkUrl.searchParams.set("version", deps.appVersion);
+        checkUrl.searchParams.set("channel", "stable");
+
+        const res = await fetch(checkUrl.toString(), {
+          signal: controller.signal,
         });
-      }
 
-      if (!res.ok) {
-        throw new Error(`Сервер вернул HTTP ${res.status}`);
-      }
+        const isSilent = activeCheckSilent;
 
-      const data = (await res.json()) as {
-        updateAvailable?: boolean;
-        mandatory?: boolean;
-        latest?: UpdaterReleaseInfo | null;
-      };
+        if (res.status === 404) {
+          return emit({
+            status: isSilent ? "idle" : "error",
+            release: null,
+            mandatory: false,
+            lastCheckedAt: new Date().toISOString(),
+            errorMessage: isSilent
+              ? null
+              : "Сервер пока не поддерживает автообновления (/api/v1/updates/check вернул 404).",
+          });
+        }
 
-      const checkedAt = new Date().toISOString();
+        if (!res.ok) {
+          throw new Error(`Сервер вернул HTTP ${res.status}`);
+        }
 
-      if (!data.updateAvailable || !data.latest) {
-        return emit({
-          status: "up-to-date",
-          release: data.latest ?? null,
-          mandatory: false,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          percent: 0,
-          downloadedFilePath: null,
-          sha256Verified: false,
+        const data = (await res.json()) as {
+          updateAvailable?: boolean;
+          mandatory?: boolean;
+          latest?: UpdaterReleaseInfo | null;
+        };
+
+        const checkedAt = new Date().toISOString();
+
+        if (!data.updateAvailable || !data.latest) {
+          return emit({
+            status: "up-to-date",
+            release: data.latest ?? null,
+            mandatory: false,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            percent: 0,
+            downloadedFilePath: null,
+            sha256Verified: false,
+            errorMessage: null,
+            lastCheckedAt: checkedAt,
+          });
+        }
+
+        const alreadyDownloaded =
+          state.downloadedFilePath &&
+          state.release?.id === data.latest.id &&
+          state.sha256Verified &&
+          fs.existsSync(state.downloadedFilePath);
+
+        const nextState = emit({
+          status: alreadyDownloaded ? "downloaded" : "available",
+          release: data.latest,
+          mandatory: Boolean(data.mandatory),
+          totalBytes: data.latest.sizeBytes,
+          downloadedBytes: alreadyDownloaded ? data.latest.sizeBytes : 0,
+          percent: alreadyDownloaded ? 100 : 0,
+          downloadedFilePath: alreadyDownloaded ? state.downloadedFilePath : null,
+          sha256Verified: Boolean(alreadyDownloaded),
           errorMessage: null,
           lastCheckedAt: checkedAt,
         });
+
+        if (Boolean(data.mandatory) || !isSilent) {
+          deps.onOpenUpdaterWindow();
+        } else {
+          deps.onNotifyAvailable(data.latest, Boolean(data.mandatory));
+        }
+
+        return nextState;
+      } catch (err) {
+        const isSilent = activeCheckSilent || abortingForQuit;
+        const msg = err instanceof Error ? err.message : "Ошибка проверки обновлений";
+        return emit({
+          status: isSilent ? "idle" : "error",
+          lastCheckedAt: new Date().toISOString(),
+          errorMessage: isSilent ? null : msg,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        if (activeCheckController === controller) {
+          activeCheckController = null;
+        }
       }
-
-      const alreadyDownloaded =
-        state.downloadedFilePath &&
-        state.release?.id === data.latest.id &&
-        state.sha256Verified &&
-        fs.existsSync(state.downloadedFilePath);
-
-      const nextState = emit({
-        status: alreadyDownloaded ? "downloaded" : "available",
-        release: data.latest,
-        mandatory: Boolean(data.mandatory),
-        totalBytes: data.latest.sizeBytes,
-        downloadedBytes: alreadyDownloaded ? data.latest.sizeBytes : 0,
-        percent: alreadyDownloaded ? 100 : 0,
-        downloadedFilePath: alreadyDownloaded ? state.downloadedFilePath : null,
-        sha256Verified: Boolean(alreadyDownloaded),
-        errorMessage: null,
-        lastCheckedAt: checkedAt,
-      });
-
-      if (Boolean(data.mandatory) || !silent) {
-        deps.onOpenUpdaterWindow();
-      } else {
-        deps.onNotifyAvailable(data.latest, Boolean(data.mandatory));
+    })().finally(() => {
+      if (activeCheckPromise === runPromise) {
+        activeCheckPromise = null;
       }
+    });
 
-      return nextState;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Ошибка проверки обновлений";
-      return emit({
-        status: silent ? "idle" : "error",
-        lastCheckedAt: new Date().toISOString(),
-        errorMessage: silent ? null : msg,
-      });
-    }
+    activeCheckPromise = runPromise;
+    return runPromise;
   }
 
   async function downloadUpdate(): Promise<UpdaterState> {
     if (activeDownloadPromise) return activeDownloadPromise;
+    if (platform === "unsupported") {
+      return emit({
+        status: "error",
+        errorMessage: `Автообновления не поддерживаются для платформы ${process.platform} (${process.arch}).`,
+      });
+    }
     const release = state.release;
     if (!release) {
       return emit({ status: "error", errorMessage: "Нет информации о доступном обновлении" });
     }
 
-    activeDownloadPromise = (async () => {
+    const runPromise = (async (): Promise<UpdaterState> => {
       const serverOrigin = new URL(deps.getServerUrl()).origin;
       const resolvedUrl = new URL(release.downloadUrl, serverOrigin);
       if (resolvedUrl.origin !== serverOrigin) {
@@ -263,7 +390,7 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
         });
       }
 
-      const updatesDir = path.join(app.getPath("userData"), "updates");
+      const updatesDir = getUpdatesDir();
       await fsp.mkdir(updatesDir, { recursive: true });
       const safeName = sanitizeLocalFileName(release.fileName);
       const finalPath = path.join(updatesDir, safeName);
@@ -280,6 +407,10 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
       });
 
       const controller = new AbortController();
+      activeDownloadController = controller;
+      activeDownloadPartPath = partPath;
+      abortingForQuit = false;
+
       let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
       const resetInactivityTimer = () => {
         if (inactivityTimer) clearTimeout(inactivityTimer);
@@ -308,6 +439,7 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
 
         const hash = createHash("sha256");
         const outStream = fs.createWriteStream(partPath);
+        activeDownloadStream = outStream;
         let streamFatalError: Error | null = null;
         outStream.on("error", (err) => {
           streamFatalError = err instanceof Error ? err : new Error(String(err));
@@ -332,16 +464,38 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
                   reject(streamFatalError);
                   return;
                 }
-                const onDrain = () => {
+                if (controller.signal.aborted) {
+                  reject(
+                    controller.signal.reason instanceof Error
+                      ? controller.signal.reason
+                      : new Error("Загрузка прервана"),
+                  );
+                  return;
+                }
+                const cleanupListeners = () => {
+                  outStream.off("drain", onDrain);
                   outStream.off("error", onErr);
+                  controller.signal.removeEventListener("abort", onAbort);
+                };
+                const onDrain = () => {
+                  cleanupListeners();
                   resolve();
                 };
                 const onErr = (err: Error) => {
-                  outStream.off("drain", onDrain);
+                  cleanupListeners();
                   reject(err);
+                };
+                const onAbort = () => {
+                  cleanupListeners();
+                  reject(
+                    controller.signal.reason instanceof Error
+                      ? controller.signal.reason
+                      : new Error("Загрузка прервана"),
+                  );
                 };
                 outStream.once("drain", onDrain);
                 outStream.once("error", onErr);
+                controller.signal.addEventListener("abort", onAbort, { once: true });
               });
             }
 
@@ -373,6 +527,10 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
           outStream.destroy();
           void reader.cancel().catch(() => {});
           throw streamErr;
+        } finally {
+          if (activeDownloadStream === outStream) {
+            activeDownloadStream = null;
+          }
         }
 
         emit({
@@ -395,6 +553,7 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
 
         await fsp.rm(finalPath, { force: true }).catch(() => {});
         await fsp.rename(partPath, finalPath);
+        await pruneStaleInstallers(finalPath);
 
         return emit({
           status: "downloaded",
@@ -407,6 +566,16 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
         });
       } catch (err) {
         await fsp.rm(partPath, { force: true }).catch(() => {});
+        if (abortingForQuit) {
+          return emit({
+            status: state.release ? "available" : "idle",
+            downloadedBytes: 0,
+            percent: 0,
+            downloadedFilePath: null,
+            sha256Verified: false,
+            errorMessage: null,
+          });
+        }
         return emit({
           status: "error",
           downloadedFilePath: null,
@@ -418,14 +587,56 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
           clearTimeout(inactivityTimer);
           inactivityTimer = null;
         }
+        if (activeDownloadController === controller) {
+          activeDownloadController = null;
+        }
+        if (activeDownloadPartPath === partPath) {
+          activeDownloadPartPath = null;
+        }
+        abortingForQuit = false;
+      }
+    })().finally(() => {
+      if (activeDownloadPromise === runPromise) {
         activeDownloadPromise = null;
       }
-    })();
+    });
 
-    return activeDownloadPromise;
+    activeDownloadPromise = runPromise;
+    return runPromise;
+  }
+
+  /**
+   * Abort any active update check or installer download and remove partial files on quit.
+   */
+  function abortDownload(): void {
+    abortingForQuit = true;
+    if (activeCheckController) {
+      activeCheckController.abort(new Error("Проверка обновлений прервана при выходе"));
+    }
+    if (activeDownloadController) {
+      activeDownloadController.abort(new Error("Загрузка обновления прервана при выходе"));
+    }
+    if (activeDownloadStream) {
+      try {
+        activeDownloadStream.destroy();
+      } catch {
+        // Ignore stream destroy errors during shutdown
+      }
+      activeDownloadStream = null;
+    }
+    if (activeDownloadPartPath) {
+      try {
+        fs.rmSync(activeDownloadPartPath, { force: true });
+      } catch {
+        // Ignore cleanup failure if OS still holds file handle briefly
+      }
+    }
   }
 
   async function installDownloadedUpdate(): Promise<{ ok: boolean; error?: string }> {
+    if (platform === "unsupported") {
+      return { ok: false, error: "Установка автообновлений для этой ОС не поддерживается" };
+    }
     const filePath = state.downloadedFilePath;
     if (!filePath || !state.sha256Verified || !fs.existsSync(filePath)) {
       return { ok: false, error: "Проверенный файл обновления не найден" };
@@ -523,5 +734,6 @@ export function createDesktopUpdater(deps: DesktopUpdaterDeps) {
     checkForUpdates,
     downloadUpdate,
     installDownloadedUpdate,
+    abortDownload,
   };
 }

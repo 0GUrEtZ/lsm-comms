@@ -273,21 +273,44 @@ export function MinimizedCallOverlay({
   useEffect(() => {
     if (!isDragging) return;
 
+    let rafId = 0;
+    let pendingPos: { x: number; y: number } | null = null;
+
+    const flushPosition = () => {
+      rafId = 0;
+      if (pendingPos) {
+        const next = pendingPos;
+        pendingPos = null;
+        setPosition(next);
+      }
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       const drag = dragStateRef.current;
       if (!drag || e.pointerId !== drag.pointerId) return;
-      const next = clampPosition(
+      pendingPos = clampPosition(
         e.clientX - drag.offsetX,
         e.clientY - drag.offsetY,
         floatingWidth,
         floatingHeight,
       );
-      setPosition(next);
+      if (rafId === 0) {
+        rafId = window.requestAnimationFrame(flushPosition);
+      }
     };
 
     const handlePointerUp = (e: PointerEvent) => {
       const drag = dragStateRef.current;
       if (!drag || e.pointerId !== drag.pointerId) return;
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingPos) {
+        const next = pendingPos;
+        pendingPos = null;
+        setPosition(next);
+      }
       dragStateRef.current = null;
       setIsDragging(false);
     };
@@ -296,6 +319,9 @@ export function MinimizedCallOverlay({
     window.addEventListener("pointerup", handlePointerUp);
     window.addEventListener("pointercancel", handlePointerUp);
     return () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", handlePointerUp);
       window.removeEventListener("pointercancel", handlePointerUp);

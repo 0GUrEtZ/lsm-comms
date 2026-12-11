@@ -24,6 +24,38 @@ interface MeetingsScreenProps {
   onOpenMeetingChat: (meeting: MeetingSummary) => void;
 }
 
+function getCalendarEventKey(ev: CalendarEventDTO, index: number): string {
+  return (
+    ev.occurrenceId ||
+    ev.eventId ||
+    `${ev.meetingId ?? ev.meeting?.id ?? "cal"}-${ev.startAt || index}-${index}`
+  );
+}
+
+function getCalendarEventTitle(ev: CalendarEventDTO): string {
+  return ev.effectiveTitle || ev.title || ev.meeting?.title || "Встреча";
+}
+
+function getCalendarEventDurationMinutes(ev: CalendarEventDTO): number {
+  const raw =
+    ev.effectiveDurationMinutes ?? ev.durationMinutes ?? ev.meeting?.durationMinutes;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw);
+  }
+  const startMs = Date.parse(ev.startAt);
+  const endMs = Date.parse(ev.endAt);
+  if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+    return Math.max(1, Math.round((endMs - startMs) / 60_000));
+  }
+  return 30;
+}
+
+function getCalendarEventStatus(
+  ev: CalendarEventDTO,
+): "ringing" | "active" | "ended" | "cancelled" {
+  return ev.meeting?.status ?? ev.status ?? "active";
+}
+
 export function MeetingsScreen({
   serverUrl,
   meetings,
@@ -109,27 +141,41 @@ export function MeetingsScreen({
           upcomingEvents.length > 0 ? (
             <View style={styles.calSection}>
               <Text style={styles.sectionTitle}>Ближайшие события календаря</Text>
-              {upcomingEvents.map((ev) => (
-                <View key={ev.eventId} style={styles.calRow}>
-                  <Ionicons name="calendar-outline" size={16} color={COLORS.primary} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.calTitle} numberOfLines={1}>
-                      {ev.title}
-                    </Text>
-                    <Text style={styles.calTime}>
-                      {formatShortDateTime(ev.startAt)} · {ev.durationMinutes} мин
-                    </Text>
+              {upcomingEvents.map((ev, index) => {
+                const eventKey = getCalendarEventKey(ev, index);
+                const eventTitle = getCalendarEventTitle(ev);
+                const durationMinutes = getCalendarEventDurationMinutes(ev);
+                const status = getCalendarEventStatus(ev);
+                const meetingId = ev.meetingId ?? ev.meeting?.id ?? null;
+                const statusLabel =
+                  status === "ended"
+                    ? " · Завершена"
+                    : status === "cancelled"
+                      ? " · Отменена"
+                      : "";
+
+                return (
+                  <View key={eventKey} style={styles.calRow}>
+                    <Ionicons name="calendar-outline" size={16} color={COLORS.primary} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.calTitle} numberOfLines={1}>
+                        {eventTitle}
+                      </Text>
+                      <Text style={styles.calTime}>
+                        {formatShortDateTime(ev.startAt)} · {durationMinutes} мин{statusLabel}
+                      </Text>
+                    </View>
+                    {meetingId && status !== "ended" && status !== "cancelled" && (
+                      <Pressable
+                        style={styles.calJoinBtn}
+                        onPress={() => void handleJoin(meetingId)}
+                      >
+                        <Text style={styles.calJoinText}>Войти</Text>
+                      </Pressable>
+                    )}
                   </View>
-                  {ev.meetingId && ev.status !== "ended" && ev.status !== "cancelled" && (
-                    <Pressable
-                      style={styles.calJoinBtn}
-                      onPress={() => void handleJoin(ev.meetingId!)}
-                    >
-                      <Text style={styles.calJoinText}>Войти</Text>
-                    </Pressable>
-                  )}
-                </View>
-              ))}
+                );
+              })}
             </View>
           ) : null
         }

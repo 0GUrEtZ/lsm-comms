@@ -350,23 +350,29 @@ export async function issueGuestJoinSession(
   };
 }
 
-export async function buildMeetingSummary(
-  row: typeof callSessions.$inferSelect,
+export async function buildMeetingSummariesBatch(
+  rows: Array<typeof callSessions.$inferSelect>,
   viewer?: UserTokenPayload | null,
-): Promise<MeetingSummary> {
-  const recAccessIds = Array.isArray(row.recordingAccessUserIds)
-    ? row.recordingAccessUserIds
-    : [];
-  const transAccessIds = Array.isArray(row.transcriptAccessUserIds)
-    ? row.transcriptAccessUserIds
-    : [];
-  const accessLookupIds = Array.from(
-    new Set([
-      ...recAccessIds,
-      ...transAccessIds,
-      ...(row.createdById ? [row.createdById] : []),
-    ]),
-  );
+): Promise<MeetingSummary[]> {
+  if (rows.length === 0) {
+    return [];
+  }
+
+  const meetingIds = Array.from(new Set(rows.map((r) => r.id)));
+  const conversationIds = Array.from(new Set(rows.map((r) => r.conversationId)));
+  const accessLookupSet = new Set<string>();
+  for (const row of rows) {
+    if (Array.isArray(row.recordingAccessUserIds)) {
+      for (const uid of row.recordingAccessUserIds) accessLookupSet.add(uid);
+    }
+    if (Array.isArray(row.transcriptAccessUserIds)) {
+      for (const uid of row.transcriptAccessUserIds) accessLookupSet.add(uid);
+    }
+    if (row.createdById) {
+      accessLookupSet.add(row.createdById);
+    }
+  }
+  const accessLookupIds = Array.from(accessLookupSet);
 
   const [activeRecRows, activeAgentRows, participantRows, memberRows, lookupUsers, exchangeLinks] =
     await Promise.all([
@@ -375,14 +381,14 @@ export async function buildMeetingSummary(
         .from(recordings)
         .where(
           and(
-            eq(recordings.callSessionId, row.id),
+            inArray(recordings.callSessionId, meetingIds),
             inArray(recordings.status, ["starting", "active"]),
           ),
         )
-        .orderBy(desc(recordings.createdAt))
-        .limit(1),
+        .orderBy(desc(recordings.createdAt)),
       db
         .select({
+          callSessionId: aiAgentSessions.callSessionId,
           sessionId: aiAgentSessions.id,
           agentId: aiAgentSessions.agentId,
           mode: aiAgentSessions.mode,
@@ -393,7 +399,7 @@ export async function buildMeetingSummary(
         .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
         .where(
           and(
-            eq(aiAgentSessions.callSessionId, row.id),
+            inArray(aiAgentSessions.callSessionId, meetingIds),
             inArray(aiAgentSessions.status, [
               "requested",
               "joining",
@@ -405,10 +411,10 @@ export async function buildMeetingSummary(
             ]),
           ),
         )
-        .orderBy(desc(aiAgentSessions.createdAt))
-        .limit(1),
+        .orderBy(desc(aiAgentSessions.createdAt)),
       db
         .select({
+          callSessionId: meetingParticipants.callSessionId,
           userId: meetingParticipants.userId,
           role: meetingParticipants.role,
           rsvpStatus: meetingParticipants.rsvpStatus,
@@ -419,12 +425,15 @@ export async function buildMeetingSummary(
         })
         .from(meetingParticipants)
         .innerJoin(users, eq(meetingParticipants.userId, users.id))
-        .where(eq(meetingParticipants.callSessionId, row.id))
+        .where(inArray(meetingParticipants.callSessionId, meetingIds))
         .orderBy(asc(meetingParticipants.addedAt)),
       db
-        .select({ userId: conversationMembers.userId })
+        .select({
+          conversationId: conversationMembers.conversationId,
+          userId: conversationMembers.userId,
+        })
         .from(conversationMembers)
-        .where(eq(conversationMembers.conversationId, row.conversationId)),
+        .where(inArray(conversationMembers.conversationId, conversationIds)),
       accessLookupIds.length > 0
         ? db
             .select({
@@ -437,117 +446,178 @@ export async function buildMeetingSummary(
         : Promise.resolve([]),
       viewer
         ? db
-            .select({ id: exchangeMeetingLinks.id, syncStatus: exchangeMeetingLinks.syncStatus })
+            .select({
+              callSessionId: exchangeMeetingLinks.callSessionId,
+              syncStatus: exchangeMeetingLinks.syncStatus,
+            })
             .from(exchangeMeetingLinks)
             .where(
               and(
-                eq(exchangeMeetingLinks.callSessionId, row.id),
+                inArray(exchangeMeetingLinks.callSessionId, meetingIds),
                 eq(exchangeMeetingLinks.userId, viewer.sub),
               ),
             )
-            .limit(1)
         : Promise.resolve([]),
     ]);
 
-  const activeRec = activeRecRows[0];
-  const activeAgent = activeAgentRows[0];
+  const activeRecByMeeting = new Map<string, (typeof activeRecRows)[number]>();
+  for (const rec of activeRecRows) {
+    if (!activeRecByMeeting.has(rec.callSessionId)) {
+      activeRecByMeeting.set(rec.callSessionId, rec);
+    }
+  }
+
+  const activeAgentByMeeting = new Map<
+    string,
+    NonNullable<MeetingSummary["activeAgentSession"]>
+  >();
+  for (const ag of activeAgentRows) {
+    if (!activeAgentByMeeting.has(ag.callSessionId)) {
+      activeAgentByMeeting.set(ag.callSessionId, {
+        sessionId: ag.sessionId,
+        agentId: ag.agentId,
+        mode: ag.mode,
+        status: ag.status,
+        displayName: ag.displayName,
+      });
+    }
+  }
+
+  const participantsByMeeting = new Map<string, MeetingParticipantDTO[]>();
+  for (const p of participantRows) {
+    const list = participantsByMeeting.get(p.callSessionId) ?? [];
+    list.push({
+      userId: p.userId,
+      displayName: p.displayName,
+      email: p.email,
+      avatarUrl: p.avatarUrl,
+      role: p.role,
+      rsvpStatus: p.rsvpStatus,
+      tags: Array.isArray(p.tags) ? p.tags : [],
+    });
+    participantsByMeeting.set(p.callSessionId, list);
+  }
+
+  const memberIdsByConv = new Map<string, Set<string>>();
+  for (const m of memberRows) {
+    let set = memberIdsByConv.get(m.conversationId);
+    if (!set) {
+      set = new Set<string>();
+      memberIdsByConv.set(m.conversationId, set);
+    }
+    set.add(m.userId);
+  }
+
   const userById = new Map(lookupUsers.map((u) => [u.id, u]));
-
-  const participants: MeetingParticipantDTO[] = participantRows.map((p) => ({
-    userId: p.userId,
-    displayName: p.displayName,
-    email: p.email,
-    avatarUrl: p.avatarUrl,
-    role: p.role,
-    rsvpStatus: p.rsvpStatus,
-    tags: Array.isArray(p.tags) ? p.tags : [],
-  }));
-
-  const participantUserIds = new Set(participants.map((p) => p.userId));
-  const conversationMemberIds = new Set(memberRows.map((m) => m.userId));
-
-  const recordingAccessUsers: MeetingAccessUserDTO[] = recAccessIds
-    .map((uid) => userById.get(uid))
-    .filter((u): u is { id: string; displayName: string; email: string | null } => Boolean(u))
-    .map((u) => ({ userId: u.id, displayName: u.displayName, email: u.email }));
-
-  const transcriptAccessUsers: MeetingAccessUserDTO[] = transAccessIds
-    .map((uid) => userById.get(uid))
-    .filter((u): u is { id: string; displayName: string; email: string | null } => Boolean(u))
-    .map((u) => ({ userId: u.id, displayName: u.displayName, email: u.email }));
-
-  const organizerFromParticipants = participants.find((p) => p.role === "organizer");
-  const organizerName =
-    organizerFromParticipants?.displayName ??
-    (row.createdById ? (userById.get(row.createdById)?.displayName ?? null) : null);
-
-  const isOrganizer = Boolean(
-    viewer && (viewer.role === "admin" || (row.createdById && row.createdById === viewer.sub)),
-  );
-  const myParticipantRow = viewer ? participants.find((p) => p.userId === viewer.sub) : undefined;
-  const isParticipant = Boolean(
-    viewer &&
-      ((row.createdById && row.createdById === viewer.sub) ||
-        participantUserIds.has(viewer.sub) ||
-        conversationMemberIds.has(viewer.sub)),
+  const exchangeStatusByMeeting = new Map(
+    exchangeLinks.map((l) => [l.callSessionId, l.syncStatus]),
   );
 
-  const canAccessRecordings = evaluateArtifactAccess({
-    viewer,
-    meeting: row,
-    policy: row.recordingAccess,
-    selectedUserIds: recAccessIds,
-    participantUserIds,
-    conversationMemberIds,
-  });
+  return rows.map((row) => {
+    const recAccessIds = Array.isArray(row.recordingAccessUserIds)
+      ? row.recordingAccessUserIds
+      : [];
+    const transAccessIds = Array.isArray(row.transcriptAccessUserIds)
+      ? row.transcriptAccessUserIds
+      : [];
 
-  const canAccessTranscript = evaluateArtifactAccess({
-    viewer,
-    meeting: row,
-    policy: row.transcriptAccess,
-    selectedUserIds: transAccessIds,
-    participantUserIds,
-    conversationMemberIds,
-  });
+    const activeRec = activeRecByMeeting.get(row.id);
+    const activeAgent = activeAgentByMeeting.get(row.id) ?? null;
+    const participants = participantsByMeeting.get(row.id) ?? [];
+    const participantUserIds = new Set(participants.map((p) => p.userId));
+    const conversationMemberIds = memberIdsByConv.get(row.conversationId) ?? new Set<string>();
 
-  return {
-    id: row.id,
-    conversationId: row.conversationId,
-    title: row.title,
-    description: row.description ?? null,
-    inviteSlug: row.inviteSlug,
-    livekitRoomName: row.livekitRoomName,
-    status: row.status,
-    scheduledAt: row.scheduledAt ? row.scheduledAt.toISOString() : null,
-    durationMinutes: row.durationMinutes,
-    timezone: row.timezone,
-    recurrence: row.recurrence ?? null,
-    allowExternalGuests: row.allowExternalGuests,
-    lobbyEnabled: row.lobbyEnabled,
-    recordingMode: row.recordingMode,
-    recordingAccess: row.recordingAccess,
-    recordingAccessUserIds: recAccessIds,
-    recordingAccessUsers,
-    transcriptAccess: row.transcriptAccess,
-    transcriptAccessUserIds: transAccessIds,
-    transcriptAccessUsers,
-    participants,
-    externalAttendeeEmails: Array.isArray(row.externalAttendeeEmails)
-      ? row.externalAttendeeEmails
-      : [],
-    organizerName,
-    createdById: row.createdById,
-    createdAt: row.createdAt.toISOString(),
-    isOrganizer,
-    isParticipant,
-    myRsvpStatus: myParticipantRow?.rsvpStatus ?? null,
-    canAccessRecordings,
-    canAccessTranscript,
-    exchangeSynced: exchangeLinks[0]?.syncStatus === "synced",
-    activeRecordingId: activeRec?.id ?? null,
-    activeRecordingMode: activeRec?.mode ?? null,
-    activeAgentSession: activeAgent ?? null,
-  };
+    const recordingAccessUsers: MeetingAccessUserDTO[] = recAccessIds
+      .map((uid) => userById.get(uid))
+      .filter((u): u is { id: string; displayName: string; email: string | null } => Boolean(u))
+      .map((u) => ({ userId: u.id, displayName: u.displayName, email: u.email }));
+
+    const transcriptAccessUsers: MeetingAccessUserDTO[] = transAccessIds
+      .map((uid) => userById.get(uid))
+      .filter((u): u is { id: string; displayName: string; email: string | null } => Boolean(u))
+      .map((u) => ({ userId: u.id, displayName: u.displayName, email: u.email }));
+
+    const organizerFromParticipants = participants.find((p) => p.role === "organizer");
+    const organizerName =
+      organizerFromParticipants?.displayName ??
+      (row.createdById ? (userById.get(row.createdById)?.displayName ?? null) : null);
+
+    const isOrganizer = Boolean(
+      viewer && (viewer.role === "admin" || (row.createdById && row.createdById === viewer.sub)),
+    );
+    const myParticipantRow = viewer ? participants.find((p) => p.userId === viewer.sub) : undefined;
+    const isParticipant = Boolean(
+      viewer &&
+        ((row.createdById && row.createdById === viewer.sub) ||
+          participantUserIds.has(viewer.sub) ||
+          conversationMemberIds.has(viewer.sub)),
+    );
+
+    const canAccessRecordings = evaluateArtifactAccess({
+      viewer,
+      meeting: row,
+      policy: row.recordingAccess,
+      selectedUserIds: recAccessIds,
+      participantUserIds,
+      conversationMemberIds,
+    });
+
+    const canAccessTranscript = evaluateArtifactAccess({
+      viewer,
+      meeting: row,
+      policy: row.transcriptAccess,
+      selectedUserIds: transAccessIds,
+      participantUserIds,
+      conversationMemberIds,
+    });
+
+    return {
+      id: row.id,
+      conversationId: row.conversationId,
+      title: row.title,
+      description: row.description ?? null,
+      inviteSlug: row.inviteSlug,
+      livekitRoomName: row.livekitRoomName,
+      status: row.status,
+      scheduledAt: row.scheduledAt ? row.scheduledAt.toISOString() : null,
+      durationMinutes: row.durationMinutes,
+      timezone: row.timezone,
+      recurrence: row.recurrence ?? null,
+      allowExternalGuests: row.allowExternalGuests,
+      lobbyEnabled: row.lobbyEnabled,
+      recordingMode: row.recordingMode,
+      recordingAccess: row.recordingAccess,
+      recordingAccessUserIds: recAccessIds,
+      recordingAccessUsers,
+      transcriptAccess: row.transcriptAccess,
+      transcriptAccessUserIds: transAccessIds,
+      transcriptAccessUsers,
+      participants,
+      externalAttendeeEmails: Array.isArray(row.externalAttendeeEmails)
+        ? row.externalAttendeeEmails
+        : [],
+      organizerName,
+      createdById: row.createdById,
+      createdAt: row.createdAt.toISOString(),
+      isOrganizer,
+      isParticipant,
+      myRsvpStatus: myParticipantRow?.rsvpStatus ?? null,
+      canAccessRecordings,
+      canAccessTranscript,
+      exchangeSynced: exchangeStatusByMeeting.get(row.id) === "synced",
+      activeRecordingId: activeRec?.id ?? null,
+      activeRecordingMode: activeRec?.mode ?? null,
+      activeAgentSession: activeAgent,
+    };
+  });
+}
+
+export async function buildMeetingSummary(
+  row: typeof callSessions.$inferSelect,
+  viewer?: UserTokenPayload | null,
+): Promise<MeetingSummary> {
+  const [summary] = await buildMeetingSummariesBatch([row], viewer);
+  return summary!;
 }
 
 export async function postSystemMessage(
@@ -692,7 +762,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       if (!auth) return;
 
       const rows = await listVisibleMeetingsForUser(auth.sub, 200);
-      let summaries = await Promise.all(rows.map((r) => buildMeetingSummary(r, auth)));
+      let summaries = await buildMeetingSummariesBatch(rows, auth);
 
       const scope = request.query.scope;
       if (scope === "organized") {
@@ -739,7 +809,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         : parsedTo;
 
     const rows = await listVisibleMeetingsForUser(auth.sub, 300);
-    let summaries = await Promise.all(rows.map((r) => buildMeetingSummary(r, auth)));
+    let summaries = await buildMeetingSummariesBatch(rows, auth);
 
     const scope = request.query.scope ?? "mine";
     if (scope === "organized") {

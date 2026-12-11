@@ -47,7 +47,7 @@ import type {
   ServerToClientEvents,
 } from "@lsm/shared";
 import { api } from "../api";
-import { attachSocketLifecycleRecovery, createResilientSocket } from "../lib/callResilience";
+import { acquireSharedSocket, retainSharedRoom } from "../lib/sharedSocket";
 import { prepareFileForUpload, type PhotoUploadQuality } from "../lib/imageUpload";
 import {
   formatDateSeparator,
@@ -228,6 +228,23 @@ function renderTextWithMentions(content: string, mentionRegex: RegExp): ReactNod
     nodes.push(content.slice(lastIndex));
   }
   return nodes;
+}
+
+function mergeFetchedMessages(
+  fetched: ChatMessageDTO[],
+  prev: ChatMessageDTO[],
+): ChatMessageDTO[] {
+  if (prev.length === 0) return fetched;
+  const fetchedIds = new Set(fetched.map((m) => m.id));
+  const oldestFetchedTs =
+    fetched.length > 0 ? new Date(fetched[0]!.createdAt).getTime() : 0;
+  const extra = prev.filter(
+    (m) => !fetchedIds.has(m.id) && new Date(m.createdAt).getTime() >= oldestFetchedTs,
+  );
+  if (extra.length === 0) return fetched;
+  return [...fetched, ...extra].sort(
+    (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+  );
 }
 
 interface ChatPanelProps {
@@ -503,7 +520,7 @@ export function ChatPanel({
       .listMessages(token, conversationId, { limit: 100 })
       .then((res) => {
         if (active) {
-          setMessages(res.messages);
+          setMessages((prev) => mergeFetchedMessages(res.messages, prev));
           setHasMoreOlder(Boolean(res.hasMore));
           setOlderCursor(res.nextCursor ?? null);
           setLoadedConversationId(conversationId);
@@ -515,28 +532,35 @@ export function ChatPanel({
 
     loadScheduled();
 
-    const socket = createResilientSocket({ token });
+    const { socket, release } = acquireSharedSocket(token);
+    const releaseRoom = retainSharedRoom(
+      socket,
+      "conversation:join",
+      "conversation:leave",
+      conversationId,
+    );
 
     const refreshOnReconnect = () => {
       if (!active || activeSearchQueryRef.current) return;
       api
         .listMessages(token, conversationId)
         .then((res) => {
-          if (active) setMessages(res.messages);
+          if (active) {
+            setMessages((prev) => mergeFetchedMessages(res.messages, prev));
+          }
         })
         .catch(() => {});
     };
 
-    let hasConnectedOnce = false;
-    socket.on("connect", () => {
-      socket.emit("conversation:join", conversationId);
+    let hasConnectedOnce = socket.connected;
+    const onConnect = () => {
       if (hasConnectedOnce) {
         refreshOnReconnect();
       }
       hasConnectedOnce = true;
-    });
+    };
 
-    socket.on("message:new", (msg) => {
+    const onMessageNew: ServerToClientEvents["message:new"] = (msg) => {
       if (msg.conversationId !== conversationId) return;
       if (activeSearchQueryRef.current) return;
       setMessages((prev) => {
@@ -546,9 +570,9 @@ export function ChatPanel({
         }
         return [...prev, msg];
       });
-    });
+    };
 
-    socket.on("message:reaction", (payload) => {
+    const onMessageReaction: ServerToClientEvents["message:reaction"] = (payload) => {
       if (payload.conversationId !== conversationId) return;
       const myId = currentUserIdRef.current;
       const myName = currentUserNameRef.current;
@@ -564,9 +588,9 @@ export function ChatPanel({
       setMessages((prev) =>
         prev.map((m) => (m.id === payload.messageId ? { ...m, reactions: normalized } : m)),
       );
-    });
+    };
 
-    socket.on("message:pinned", (payload) => {
+    const onMessagePinned: ServerToClientEvents["message:pinned"] = (payload) => {
       if (payload.conversationId !== conversationId) return;
       const scope = payload.scope ?? "all";
       setMessages((prev) =>
@@ -577,28 +601,40 @@ export function ChatPanel({
             : { ...m, pinnedAt: payload.pinnedAt };
         }),
       );
-    });
+    };
 
-    socket.on("scheduled:updated", (payload) => {
+    const onScheduledUpdated: ServerToClientEvents["scheduled:updated"] = (payload) => {
       if (payload.conversationId !== conversationId) return;
       loadScheduled();
-    });
+    };
 
-    socket.on("meeting:recording", (payload) => {
+    const onMeetingRecording: ServerToClientEvents["meeting:recording"] = (payload) => {
       onRecordingEventRef.current?.(payload);
-    });
+    };
 
-    socket.on("meeting:agent_status", (payload) => {
+    const onMeetingAgentStatus: ServerToClientEvents["meeting:agent_status"] = (payload) => {
       onAgentStatusEventRef.current?.(payload);
-    });
+    };
 
-    const detachLifecycle = attachSocketLifecycleRecovery(socket, refreshOnReconnect);
+    socket.on("connect", onConnect);
+    socket.on("message:new", onMessageNew);
+    socket.on("message:reaction", onMessageReaction);
+    socket.on("message:pinned", onMessagePinned);
+    socket.on("scheduled:updated", onScheduledUpdated);
+    socket.on("meeting:recording", onMeetingRecording);
+    socket.on("meeting:agent_status", onMeetingAgentStatus);
 
     return () => {
       active = false;
-      detachLifecycle();
-      socket.emit("conversation:leave", conversationId);
-      socket.disconnect();
+      socket.off("connect", onConnect);
+      socket.off("message:new", onMessageNew);
+      socket.off("message:reaction", onMessageReaction);
+      socket.off("message:pinned", onMessagePinned);
+      socket.off("scheduled:updated", onScheduledUpdated);
+      socket.off("meeting:recording", onMeetingRecording);
+      socket.off("meeting:agent_status", onMeetingAgentStatus);
+      releaseRoom();
+      release();
     };
   }, [conversationId, token]);
 

@@ -10,6 +10,7 @@ import type {
   ConversationSummaryDTO,
   DirectCallDTO,
   JoinMeetingResponse,
+  MeetingSlugInfoDTO,
   MeetingSummary,
   PublicUser,
   RegisteredAgentDTO,
@@ -113,6 +114,41 @@ export function resolveLivekitUrlForDevice(serverUrl: string, rawLivekitUrl: str
     // Keep original URL
   }
   return rawLivekitUrl;
+}
+
+export function normalizeCalendarEvent(raw: CalendarEventDTO): CalendarEventDTO {
+  const meetingId = raw.meetingId ?? raw.meeting?.id ?? null;
+  const title = raw.effectiveTitle || raw.title || raw.meeting?.title || "Встреча";
+  const startMs = Date.parse(raw.startAt);
+  const endMs = Date.parse(raw.endAt);
+  const fallbackDuration =
+    Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+      ? Math.max(1, Math.round((endMs - startMs) / 60_000))
+      : 30;
+  const durationMinutes =
+    typeof raw.effectiveDurationMinutes === "number" && Number.isFinite(raw.effectiveDurationMinutes)
+      ? raw.effectiveDurationMinutes
+      : typeof raw.durationMinutes === "number" && Number.isFinite(raw.durationMinutes)
+        ? raw.durationMinutes
+        : raw.meeting?.durationMinutes ?? fallbackDuration;
+  const occurrenceId =
+    raw.occurrenceId ||
+    raw.eventId ||
+    `${meetingId ?? "event"}-${raw.startAt || "0"}-${raw.occurrenceIndex ?? 0}`;
+  const status = raw.meeting?.status ?? raw.status ?? "active";
+
+  return {
+    ...raw,
+    occurrenceId,
+    meetingId,
+    effectiveTitle: title,
+    effectiveDurationMinutes: durationMinutes,
+    eventId: raw.eventId ?? occurrenceId,
+    title: raw.title ?? title,
+    durationMinutes: raw.durationMinutes ?? durationMinutes,
+    status,
+    inviteSlug: raw.inviteSlug ?? raw.meeting?.inviteSlug ?? null,
+  };
 }
 
 export const mobileApi = {
@@ -286,6 +322,12 @@ export const mobileApi = {
       token,
     ),
 
+  getMeetingBySlug: (baseUrl: string, slug: string) =>
+    request<{ meeting: MeetingSlugInfoDTO }>(
+      baseUrl,
+      `/api/v1/meetings/slug/${encodeURIComponent(slug)}`,
+    ),
+
   joinMeeting: (baseUrl: string, token: string, meetingId: string) =>
     request<JoinMeetingResponse>(
       baseUrl,
@@ -297,13 +339,23 @@ export const mobileApi = {
   endMeeting: (baseUrl: string, token: string, meetingId: string) =>
     request<{ ok: boolean }>(baseUrl, `/api/v1/meetings/${meetingId}/end`, { method: "POST" }, token),
 
-  listCalendarEvents: (baseUrl: string, token: string, fromIso: string, toIso: string) =>
-    request<{ events: CalendarEventDTO[] }>(
+  listCalendarEvents: async (baseUrl: string, token: string, fromIso: string, toIso: string) => {
+    const res = await request<{
+      from?: string;
+      to?: string;
+      events?: CalendarEventDTO[];
+      meetings?: MeetingSummary[];
+    }>(
       baseUrl,
       `/api/v1/calendar/events?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&includeInstant=true`,
       {},
       token,
-    ),
+    );
+    return {
+      ...res,
+      events: Array.isArray(res.events) ? res.events.map(normalizeCalendarEvent) : [],
+    };
+  },
 
   startDirectCall: (
     baseUrl: string,

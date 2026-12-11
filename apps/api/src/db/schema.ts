@@ -165,24 +165,31 @@ export const conversationMembers = pgTable(
     lastReadAt: timestamp("last_read_at", { withTimezone: true }).defaultNow().notNull(),
     joinedAt: timestamp("joined_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("conv_member_unique").on(table.conversationId, table.userId)],
+  (table) => [
+    uniqueIndex("conv_member_unique").on(table.conversationId, table.userId),
+    index("conv_members_user_pin_idx").on(table.userId, table.isPinned, table.pinOrder),
+  ],
 );
 
-export const chatFolders = pgTable("chat_folders", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => users.id, { onDelete: "cascade" }),
-  name: text("name").notNull(),
-  icon: text("icon").$type<ChatFolderIcon>().notNull().default("folder"),
-  position: integer("position").notNull().default(0),
-  includeTypes: jsonb("include_types")
-    .$type<ChatFolderConversationType[]>()
-    .notNull()
-    .default([]),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const chatFolders = pgTable(
+  "chat_folders",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    icon: text("icon").$type<ChatFolderIcon>().notNull().default("folder"),
+    position: integer("position").notNull().default(0),
+    includeTypes: jsonb("include_types")
+      .$type<ChatFolderConversationType[]>()
+      .notNull()
+      .default([]),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index("chat_folders_user_pos_idx").on(table.userId, table.position)],
+);
 
 export const chatFolderItems = pgTable(
   "chat_folder_items",
@@ -196,23 +203,35 @@ export const chatFolderItems = pgTable(
       .references(() => conversations.id, { onDelete: "cascade" }),
     addedAt: timestamp("added_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("chat_folder_item_unique").on(table.folderId, table.conversationId)],
+  (table) => [
+    uniqueIndex("chat_folder_item_unique").on(table.folderId, table.conversationId),
+    index("chat_folder_items_conv_idx").on(table.conversationId),
+  ],
 );
 
-export const messages = pgTable("messages", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  conversationId: uuid("conversation_id")
-    .notNull()
-    .references(() => conversations.id, { onDelete: "cascade" }),
-  senderId: uuid("sender_id").references(() => users.id, { onDelete: "set null" }),
-  senderName: text("sender_name").notNull(),
-  senderRole: userRoleEnum("sender_role").notNull().default("employee"),
-  type: messageTypeEnum("type").notNull().default("text"),
-  content: text("content").notNull(),
-  replyToId: uuid("reply_to_id"),
-  pinnedAt: timestamp("pinned_at", { withTimezone: true }),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const messages = pgTable(
+  "messages",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    senderId: uuid("sender_id").references(() => users.id, { onDelete: "set null" }),
+    senderName: text("sender_name").notNull(),
+    senderRole: userRoleEnum("sender_role").notNull().default("employee"),
+    type: messageTypeEnum("type").notNull().default("text"),
+    content: text("content").notNull(),
+    replyToId: uuid("reply_to_id"),
+    pinnedAt: timestamp("pinned_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("messages_conv_created_id_idx").on(table.conversationId, table.createdAt, table.id),
+    index("messages_sender_idx").on(table.senderId),
+    index("messages_conv_type_idx").on(table.conversationId, table.type),
+    index("messages_conv_pinned_idx").on(table.conversationId, table.pinnedAt),
+  ],
+);
 
 export const personalMessagePins = pgTable(
   "personal_message_pins",
@@ -229,7 +248,10 @@ export const personalMessagePins = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     pinnedAt: timestamp("pinned_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("personal_pin_unique").on(table.messageId, table.userId)],
+  (table) => [
+    uniqueIndex("personal_pin_unique").on(table.messageId, table.userId),
+    index("personal_pins_conv_user_idx").on(table.conversationId, table.userId),
+  ],
 );
 
 export const reactions = pgTable(
@@ -291,6 +313,9 @@ export const callSessions = pgTable(
   (table) => [
     uniqueIndex("call_sessions_slug_unique").on(table.inviteSlug),
     uniqueIndex("call_sessions_room_unique").on(table.livekitRoomName),
+    index("call_sessions_conv_idx").on(table.conversationId),
+    index("call_sessions_creator_idx").on(table.createdById),
+    index("call_sessions_kind_status_created_idx").on(table.kind, table.status, table.createdAt),
   ],
 );
 
@@ -310,6 +335,7 @@ export const meetingParticipants = pgTable(
   },
   (table) => [
     uniqueIndex("meeting_participant_unique").on(table.callSessionId, table.userId),
+    index("meeting_participants_user_idx").on(table.userId),
   ],
 );
 
@@ -360,21 +386,28 @@ export const meetingOccurrenceOverrides = pgTable(
   ],
 );
 
-export const recordings = pgTable("recordings", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  callSessionId: uuid("call_session_id")
-    .notNull()
-    .references(() => callSessions.id, { onDelete: "cascade" }),
-  egressId: text("egress_id").notNull(),
-  mode: recordingModeEnum("mode").notNull().default("audio_video"),
-  status: recordingStatusEnum("status").notNull().default("starting"),
-  s3Key: text("s3_key").notNull(),
-  sizeBytes: bigint("size_bytes", { mode: "number" }),
-  durationSec: integer("duration_sec"),
-  startedById: uuid("started_by_id").references(() => users.id, { onDelete: "set null" }),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-  completedAt: timestamp("completed_at", { withTimezone: true }),
-});
+export const recordings = pgTable(
+  "recordings",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    callSessionId: uuid("call_session_id")
+      .notNull()
+      .references(() => callSessions.id, { onDelete: "cascade" }),
+    egressId: text("egress_id").notNull(),
+    mode: recordingModeEnum("mode").notNull().default("audio_video"),
+    status: recordingStatusEnum("status").notNull().default("starting"),
+    s3Key: text("s3_key").notNull(),
+    sizeBytes: bigint("size_bytes", { mode: "number" }),
+    durationSec: integer("duration_sec"),
+    startedById: uuid("started_by_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("recordings_session_status_idx").on(table.callSessionId, table.status, table.createdAt),
+    index("recordings_started_by_idx").on(table.startedById),
+  ],
+);
 
 export const aiAgents = pgTable(
   "ai_agents",
@@ -393,71 +426,97 @@ export const aiAgents = pgTable(
   (table) => [uniqueIndex("ai_agents_slug_unique").on(table.slug)],
 );
 
-export const aiAgentSessions = pgTable("ai_agent_sessions", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  agentId: uuid("agent_id")
-    .notNull()
-    .references(() => aiAgents.id, { onDelete: "cascade" }),
-  callSessionId: uuid("call_session_id")
-    .notNull()
-    .references(() => callSessions.id, { onDelete: "cascade" }),
-  mode: text("mode").$type<AgentMode>().notNull().default("passive_notetaker"),
-  status: text("status").$type<AgentSessionStatus>().notNull().default("requested"),
-  livekitIdentity: text("livekit_identity").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-  endedAt: timestamp("ended_at", { withTimezone: true }),
-});
+export const aiAgentSessions = pgTable(
+  "ai_agent_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    agentId: uuid("agent_id")
+      .notNull()
+      .references(() => aiAgents.id, { onDelete: "cascade" }),
+    callSessionId: uuid("call_session_id")
+      .notNull()
+      .references(() => callSessions.id, { onDelete: "cascade" }),
+    mode: text("mode").$type<AgentMode>().notNull().default("passive_notetaker"),
+    status: text("status").$type<AgentSessionStatus>().notNull().default("requested"),
+    livekitIdentity: text("livekit_identity").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("ai_agent_sessions_call_status_idx").on(table.callSessionId, table.status, table.createdAt),
+  ],
+);
 
-export const attachments = pgTable("attachments", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  messageId: uuid("message_id")
-    .notNull()
-    .references(() => messages.id, { onDelete: "cascade" }),
-  conversationId: uuid("conversation_id")
-    .notNull()
-    .references(() => conversations.id, { onDelete: "cascade" }),
-  s3Key: text("s3_key").notNull(),
-  fileName: text("file_name").notNull(),
-  mimeType: text("mime_type").notNull(),
-  sizeBytes: integer("size_bytes").notNull(),
-  kind: attachmentKindEnum("kind").notNull(),
-  durationSec: integer("duration_sec"),
-  waveform: jsonb("waveform").$type<number[] | null>(),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const attachments = pgTable(
+  "attachments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    messageId: uuid("message_id")
+      .notNull()
+      .references(() => messages.id, { onDelete: "cascade" }),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    s3Key: text("s3_key").notNull(),
+    fileName: text("file_name").notNull(),
+    mimeType: text("mime_type").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    kind: attachmentKindEnum("kind").notNull(),
+    durationSec: integer("duration_sec"),
+    waveform: jsonb("waveform").$type<number[] | null>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("attachments_message_idx").on(table.messageId),
+    index("attachments_conv_idx").on(table.conversationId),
+  ],
+);
 
-export const scheduledMessages = pgTable("scheduled_messages", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  conversationId: uuid("conversation_id")
-    .notNull()
-    .references(() => conversations.id, { onDelete: "cascade" }),
-  senderId: uuid("sender_id")
-    .notNull()
-    .references(() => users.id, { onDelete: "cascade" }),
-  senderName: text("sender_name").notNull(),
-  senderRole: userRoleEnum("sender_role").notNull().default("employee"),
-  type: messageTypeEnum("type").notNull().default("text"),
-  content: text("content").notNull(),
-  replyToId: uuid("reply_to_id"),
-  scheduledFor: timestamp("scheduled_for", { withTimezone: true }).notNull(),
-  status: scheduledMessageStatusEnum("status").notNull().default("pending"),
-  sentMessageId: uuid("sent_message_id").references(() => messages.id, { onDelete: "set null" }),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-  sentAt: timestamp("sent_at", { withTimezone: true }),
-});
+export const scheduledMessages = pgTable(
+  "scheduled_messages",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    senderId: uuid("sender_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    senderName: text("sender_name").notNull(),
+    senderRole: userRoleEnum("sender_role").notNull().default("employee"),
+    type: messageTypeEnum("type").notNull().default("text"),
+    content: text("content").notNull(),
+    replyToId: uuid("reply_to_id"),
+    scheduledFor: timestamp("scheduled_for", { withTimezone: true }).notNull(),
+    status: scheduledMessageStatusEnum("status").notNull().default("pending"),
+    sentMessageId: uuid("sent_message_id").references(() => messages.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("scheduled_messages_pending_idx").on(table.status, table.scheduledFor),
+    index("scheduled_messages_conv_sender_idx").on(table.conversationId, table.senderId, table.status),
+  ],
+);
 
-export const lobbyRequests = pgTable("lobby_requests", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  callSessionId: uuid("call_session_id")
-    .notNull()
-    .references(() => callSessions.id, { onDelete: "cascade" }),
-  displayName: text("display_name").notNull(),
-  waitingTokenHash: text("waiting_token_hash").notNull(),
-  status: lobbyStatusEnum("status").notNull().default("waiting"),
-  guestIdentity: text("guest_identity"),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
-});
+export const lobbyRequests = pgTable(
+  "lobby_requests",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    callSessionId: uuid("call_session_id")
+      .notNull()
+      .references(() => callSessions.id, { onDelete: "cascade" }),
+    displayName: text("display_name").notNull(),
+    waitingTokenHash: text("waiting_token_hash").notNull(),
+    status: lobbyStatusEnum("status").notNull().default("waiting"),
+    guestIdentity: text("guest_identity"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("lobby_requests_session_status_idx").on(table.callSessionId, table.status, table.createdAt),
+  ],
+);
 
 export const externalChatInvites = pgTable(
   "external_chat_invites",
@@ -531,7 +590,11 @@ export const exchangeAccounts = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("exchange_accounts_user_unique").on(table.userId)],
+  (table) => [
+    uniqueIndex("exchange_accounts_user_unique").on(table.userId),
+    index("exchange_accounts_email_idx").on(table.email),
+    index("exchange_accounts_status_idx").on(table.status),
+  ],
 );
 
 export const exchangeMeetingLinks = pgTable(
@@ -552,6 +615,7 @@ export const exchangeMeetingLinks = pgTable(
   },
   (table) => [
     uniqueIndex("exchange_meeting_links_unique").on(table.callSessionId, table.userId),
+    index("exchange_meeting_links_user_idx").on(table.userId),
   ],
 );
 
@@ -580,6 +644,7 @@ export const exchangeExternalEvents = pgTable(
   },
   (table) => [
     uniqueIndex("exchange_external_events_unique").on(table.userId, table.ewsItemId),
+    index("exchange_ext_events_user_time_idx").on(table.userId, table.startAt, table.endAt),
   ],
 );
 
@@ -632,7 +697,12 @@ export const exchangeMailMessages = pgTable(
     receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
     syncedAt: timestamp("synced_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("exchange_mail_messages_unique").on(table.userId, table.ewsItemId)],
+  (table) => [
+    uniqueIndex("exchange_mail_messages_unique").on(table.userId, table.ewsItemId),
+    index("exchange_mail_user_folder_recv_idx").on(table.userId, table.folder, table.receivedAt),
+    index("exchange_mail_user_folder_read_idx").on(table.userId, table.folder, table.isRead),
+    index("exchange_mail_user_thread_idx").on(table.userId, table.threadKey),
+  ],
 );
 
 export const pushVapidKeys = pgTable("push_vapid_keys", {
@@ -664,7 +734,10 @@ export const pushSubscriptions = pgTable(
     lastSuccessAt: timestamp("last_success_at", { withTimezone: true }),
     lastErrorAt: timestamp("last_error_at", { withTimezone: true }),
   },
-  (table) => [uniqueIndex("push_subscriptions_endpoint_unique").on(table.endpoint)],
+  (table) => [
+    uniqueIndex("push_subscriptions_endpoint_unique").on(table.endpoint),
+    index("push_subscriptions_user_idx").on(table.userId),
+  ],
 );
 
 export const systemSettings = pgTable("system_settings", {
@@ -678,19 +751,26 @@ export const systemSettings = pgTable("system_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
-export const auditLogs = pgTable("audit_logs", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  actorId: uuid("actor_id").references(() => users.id, { onDelete: "set null" }),
-  actorName: text("actor_name").notNull(),
-  actorRole: text("actor_role").notNull().default("system"),
-  action: text("action").notNull(),
-  targetType: text("target_type"),
-  targetId: text("target_id"),
-  summary: text("summary").notNull(),
-  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
-  ipAddress: text("ip_address"),
-  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const auditLogs = pgTable(
+  "audit_logs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    actorId: uuid("actor_id").references(() => users.id, { onDelete: "set null" }),
+    actorName: text("actor_name").notNull(),
+    actorRole: text("actor_role").notNull().default("system"),
+    action: text("action").notNull(),
+    targetType: text("target_type"),
+    targetId: text("target_id"),
+    summary: text("summary").notNull(),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    ipAddress: text("ip_address"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("audit_logs_created_idx").on(table.createdAt),
+    index("audit_logs_action_created_idx").on(table.action, table.createdAt),
+  ],
+);
 
 export const webhookDeliveries = pgTable(
   "webhook_deliveries",
@@ -716,7 +796,11 @@ export const webhookDeliveries = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("webhook_deliveries_dedupe_unique").on(table.dedupeKey)],
+  (table) => [
+    uniqueIndex("webhook_deliveries_dedupe_unique").on(table.dedupeKey),
+    index("webhook_deliveries_retry_idx").on(table.status, table.nextRetryAt),
+    index("webhook_deliveries_created_idx").on(table.createdAt),
+  ],
 );
 
 export const deviceTokens = pgTable(

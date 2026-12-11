@@ -211,6 +211,7 @@ export function PlushkinDrawer({
           <div className="space-y-2">
             {agents.length > 1 && (
               <select
+                data-testid="plushkin-agent-select"
                 value={effectiveAgentId}
                 onChange={(e) => setSelectedAgentId(e.target.value)}
                 className="h-8 w-full min-w-0 rounded-lg border border-white/10 bg-black/30 px-2.5 text-xs text-zinc-200"

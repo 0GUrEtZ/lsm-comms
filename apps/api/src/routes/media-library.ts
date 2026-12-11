@@ -245,6 +245,8 @@ export async function registerMediaLibraryRoutes(app: FastifyInstance): Promise<
         reply,
         fallbackContentType: row.mimeType,
         fileName: row.title,
+        cacheControl: "private, max-age=31536000, immutable",
+        etag: `"${row.id}"`,
       });
     },
   );

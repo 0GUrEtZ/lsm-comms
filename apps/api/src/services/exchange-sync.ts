@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   computeMailThreadKey,
   DEFAULT_EXCHANGE_MAIL_SETTINGS,
@@ -417,19 +417,40 @@ export async function syncUserCalendarFromExchange(
   const rangeEnd = new Date(now + 90 * 86_400_000).toISOString();
 
   try {
-    const [ewsEvents, linkedRows, lsmMeetings] = await Promise.all([
+    const [ewsEvents, linkedRows] = await Promise.all([
       ewsFindCalendarEvents(config, rangeStart, rangeEnd),
       db
         .select({ ewsItemId: exchangeMeetingLinks.ewsItemId })
         .from(exchangeMeetingLinks)
         .where(eq(exchangeMeetingLinks.userId, userId)),
-      db
-        .select({ inviteSlug: callSessions.inviteSlug })
-        .from(callSessions)
-        .where(eq(callSessions.kind, "meeting")),
     ]);
 
     const linkedItemIds = new Set(linkedRows.map((r) => r.ewsItemId));
+
+    const candidateSlugSet = new Set<string>();
+    for (const ev of ewsEvents) {
+      if (linkedItemIds.has(ev.ewsItemId)) continue;
+      const slugMatch = `${ev.location ?? ""} ${ev.bodyPreview ?? ""}`.match(
+        /\/m\/([a-z0-9-]{6,32})/i,
+      );
+      if (slugMatch?.[1]) {
+        candidateSlugSet.add(slugMatch[1]);
+      }
+    }
+
+    const candidateSlugs = Array.from(candidateSlugSet);
+    const lsmMeetings =
+      candidateSlugs.length > 0
+        ? await db
+            .select({ inviteSlug: callSessions.inviteSlug })
+            .from(callSessions)
+            .where(
+              and(
+                eq(callSessions.kind, "meeting"),
+                inArray(callSessions.inviteSlug, candidateSlugs),
+              ),
+            )
+        : [];
     const knownSlugs = new Set(lsmMeetings.map((m) => m.inviteSlug));
 
     const filteredEvents: typeof ewsEvents = [];
@@ -583,36 +604,65 @@ export async function syncUserMailFromExchange(
     );
 
     const syncedCustomFolders: Array<{ folderKey: string; ewsFolderId: string }> = [];
+    const foldersToUpsert = new Map<
+      string,
+      { folderKey: string; ewsFolderId: string; ewsChangeKey: string | null; name: string }
+    >();
+    const folderUpdates: Promise<unknown>[] = [];
+
     for (const rf of remoteFolders) {
       if (SYSTEM_FOLDER_DISPLAY_NAMES.has(rf.displayName.trim().toLowerCase())) continue;
       const existing = existingByEwsId.get(rf.ewsFolderId);
       if (existing) {
         if (existing.name !== rf.displayName) {
-          await db
-            .update(exchangeMailFolders)
-            .set({ name: rf.displayName, ewsChangeKey: rf.ewsChangeKey, updatedAt: new Date() })
-            .where(eq(exchangeMailFolders.id, existing.id));
+          folderUpdates.push(
+            db
+              .update(exchangeMailFolders)
+              .set({ name: rf.displayName, ewsChangeKey: rf.ewsChangeKey, updatedAt: new Date() })
+              .where(eq(exchangeMailFolders.id, existing.id)),
+          );
         }
         syncedCustomFolders.push({ folderKey: existing.folderKey, ewsFolderId: rf.ewsFolderId });
       } else {
         const folderKey = `ews:${rf.ewsFolderId.slice(0, 120)}`;
-        await db
-          .insert(exchangeMailFolders)
-          .values({
-            userId,
+        if (!foldersToUpsert.has(folderKey)) {
+          foldersToUpsert.set(folderKey, {
             folderKey,
             ewsFolderId: rf.ewsFolderId,
             ewsChangeKey: rf.ewsChangeKey,
             name: rf.displayName,
-            kind: "custom",
-            systemType: null,
-          })
-          .onConflictDoUpdate({
-            target: [exchangeMailFolders.userId, exchangeMailFolders.folderKey],
-            set: { name: rf.displayName, ewsChangeKey: rf.ewsChangeKey, updatedAt: new Date() },
           });
-        syncedCustomFolders.push({ folderKey, ewsFolderId: rf.ewsFolderId });
+          syncedCustomFolders.push({ folderKey, ewsFolderId: rf.ewsFolderId });
+        }
       }
+    }
+
+    if (folderUpdates.length > 0) {
+      await Promise.all(folderUpdates);
+    }
+    if (foldersToUpsert.size > 0) {
+      const nowFolderSync = new Date();
+      await db
+        .insert(exchangeMailFolders)
+        .values(
+          Array.from(foldersToUpsert.values()).map((f) => ({
+            userId,
+            folderKey: f.folderKey,
+            ewsFolderId: f.ewsFolderId,
+            ewsChangeKey: f.ewsChangeKey,
+            name: f.name,
+            kind: "custom" as const,
+            systemType: null,
+          })),
+        )
+        .onConflictDoUpdate({
+          target: [exchangeMailFolders.userId, exchangeMailFolders.folderKey],
+          set: {
+            name: sql`excluded.name`,
+            ewsChangeKey: sql`excluded.ews_change_key`,
+            updatedAt: nowFolderSync,
+          },
+        });
     }
 
     const customItemsNested = await Promise.all(
@@ -639,59 +689,63 @@ export async function syncUserMailFromExchange(
       return true;
     });
 
-    for (const item of allItems) {
-      const threadKey = computeMailThreadKey(item.conversationId, item.subject);
+    const MAIL_UPSERT_BATCH_SIZE = 50;
+    const syncedAt = new Date();
+    for (let i = 0; i < allItems.length; i += MAIL_UPSERT_BATCH_SIZE) {
+      const chunk = allItems.slice(i, i + MAIL_UPSERT_BATCH_SIZE);
       await db
         .insert(exchangeMailMessages)
-        .values({
-          userId,
-          folder: item.folder,
-          ewsItemId: item.ewsItemId,
-          ewsChangeKey: item.ewsChangeKey,
-          conversationId: item.conversationId,
-          threadKey,
-          internetMessageId: item.internetMessageId,
-          inReplyTo: item.inReplyTo,
-          subject: item.subject,
-          fromName: item.fromName,
-          fromEmail: item.fromEmail,
-          toRecipients: item.toRecipients,
-          ccRecipients: item.ccRecipients,
-          bccRecipients: item.bccRecipients,
-          bodyPreview: item.bodyPreview,
-          bodyText: item.bodyText,
-          bodyHtml: item.bodyHtml,
-          importance: item.importance,
-          isRead: item.isRead,
-          hasAttachments: item.hasAttachments,
-          attachments: item.attachments,
-          receivedAt: new Date(item.receivedAt),
-          syncedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: [exchangeMailMessages.userId, exchangeMailMessages.ewsItemId],
-          set: {
+        .values(
+          chunk.map((item) => ({
+            userId,
             folder: item.folder,
+            ewsItemId: item.ewsItemId,
             ewsChangeKey: item.ewsChangeKey,
-            ...(item.conversationId ? { conversationId: item.conversationId } : {}),
-            threadKey,
-            ...(item.internetMessageId ? { internetMessageId: item.internetMessageId } : {}),
-            ...(item.inReplyTo ? { inReplyTo: item.inReplyTo } : {}),
+            conversationId: item.conversationId,
+            threadKey: computeMailThreadKey(item.conversationId, item.subject),
+            internetMessageId: item.internetMessageId,
+            inReplyTo: item.inReplyTo,
             subject: item.subject,
             fromName: item.fromName,
             fromEmail: item.fromEmail,
             toRecipients: item.toRecipients,
             ccRecipients: item.ccRecipients,
-            ...(item.bccRecipients.length > 0 ? { bccRecipients: item.bccRecipients } : {}),
+            bccRecipients: item.bccRecipients,
             bodyPreview: item.bodyPreview,
-            ...(item.bodyText ? { bodyText: item.bodyText } : {}),
-            ...(item.bodyHtml ? { bodyHtml: item.bodyHtml } : {}),
+            bodyText: item.bodyText,
+            bodyHtml: item.bodyHtml,
             importance: item.importance,
             isRead: item.isRead,
             hasAttachments: item.hasAttachments,
-            ...(item.attachments.length > 0 ? { attachments: item.attachments } : {}),
+            attachments: item.attachments,
             receivedAt: new Date(item.receivedAt),
-            syncedAt: new Date(),
+            syncedAt,
+          })),
+        )
+        .onConflictDoUpdate({
+          target: [exchangeMailMessages.userId, exchangeMailMessages.ewsItemId],
+          set: {
+            folder: sql`excluded.folder`,
+            ewsChangeKey: sql`excluded.ews_change_key`,
+            conversationId: sql`CASE WHEN excluded.conversation_id IS NOT NULL AND excluded.conversation_id <> '' THEN excluded.conversation_id ELSE ${exchangeMailMessages.conversationId} END`,
+            threadKey: sql`excluded.thread_key`,
+            internetMessageId: sql`CASE WHEN excluded.internet_message_id IS NOT NULL AND excluded.internet_message_id <> '' THEN excluded.internet_message_id ELSE ${exchangeMailMessages.internetMessageId} END`,
+            inReplyTo: sql`CASE WHEN excluded.in_reply_to IS NOT NULL AND excluded.in_reply_to <> '' THEN excluded.in_reply_to ELSE ${exchangeMailMessages.inReplyTo} END`,
+            subject: sql`excluded.subject`,
+            fromName: sql`excluded.from_name`,
+            fromEmail: sql`excluded.from_email`,
+            toRecipients: sql`excluded.to_recipients`,
+            ccRecipients: sql`excluded.cc_recipients`,
+            bccRecipients: sql`CASE WHEN jsonb_array_length(excluded.bcc_recipients) > 0 THEN excluded.bcc_recipients ELSE ${exchangeMailMessages.bccRecipients} END`,
+            bodyPreview: sql`excluded.body_preview`,
+            bodyText: sql`CASE WHEN excluded.body_text IS NOT NULL AND excluded.body_text <> '' THEN excluded.body_text ELSE ${exchangeMailMessages.bodyText} END`,
+            bodyHtml: sql`CASE WHEN excluded.body_html IS NOT NULL AND excluded.body_html <> '' THEN excluded.body_html ELSE ${exchangeMailMessages.bodyHtml} END`,
+            importance: sql`excluded.importance`,
+            isRead: sql`excluded.is_read`,
+            hasAttachments: sql`excluded.has_attachments`,
+            attachments: sql`CASE WHEN jsonb_array_length(excluded.attachments) > 0 THEN excluded.attachments ELSE ${exchangeMailMessages.attachments} END`,
+            receivedAt: sql`excluded.received_at`,
+            syncedAt: sql`excluded.synced_at`,
           },
         });
     }
@@ -719,25 +773,92 @@ export async function syncUserMailFromExchange(
 }
 
 let bgSyncRunning = false;
+const MAX_BG_SYNC_CONCURRENCY = 3;
+const BG_SYNC_BASE_RETRY_MS = 180_000;
+const BG_SYNC_MAX_RETRY_MS = 60 * 60_000;
+const bgSyncRetryState = new Map<string, { failures: number; nextRetryAt: number }>();
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        await worker(items[index]!);
+      }
+    }),
+  );
+}
 
 export function startExchangeBackgroundSync(): void {
   const timer = setInterval(async () => {
     if (bgSyncRunning) return;
     bgSyncRunning = true;
     try {
-      const activeAccounts = await db
+      const candidateAccounts = await db
         .select()
         .from(exchangeAccounts)
-        .where(eq(exchangeAccounts.status, "connected"));
+        .where(inArray(exchangeAccounts.status, ["connected", "error"]));
 
-      for (const acc of activeAccounts) {
-        if (acc.syncCalendarEnabled) {
-          await syncUserCalendarFromExchange(acc.userId).catch(() => {});
-        }
-        if (acc.syncMailEnabled) {
-          await syncUserMailFromExchange(acc.userId).catch(() => {});
+      const candidateUserIds = new Set(candidateAccounts.map((acc) => acc.userId));
+      for (const userId of bgSyncRetryState.keys()) {
+        if (!candidateUserIds.has(userId)) {
+          bgSyncRetryState.delete(userId);
         }
       }
+
+      const now = Date.now();
+      const eligibleAccounts = candidateAccounts.filter((acc) => {
+        if (acc.status === "connected") {
+          bgSyncRetryState.delete(acc.userId);
+          return true;
+        }
+        const retryInfo = bgSyncRetryState.get(acc.userId);
+        if (retryInfo) {
+          return now >= retryInfo.nextRetryAt;
+        }
+        return now - acc.updatedAt.getTime() >= BG_SYNC_BASE_RETRY_MS;
+      });
+
+      await runWithConcurrency(eligibleAccounts, MAX_BG_SYNC_CONCURRENCY, async (acc) => {
+        let hadError = false;
+        if (acc.syncCalendarEnabled) {
+          try {
+            await syncUserCalendarFromExchange(acc.userId);
+          } catch {
+            hadError = true;
+          }
+        }
+        if (acc.syncMailEnabled) {
+          try {
+            await syncUserMailFromExchange(acc.userId);
+          } catch {
+            hadError = true;
+          }
+        }
+
+        if (hadError) {
+          const prevFailures = bgSyncRetryState.get(acc.userId)?.failures ?? 0;
+          const failures = prevFailures + 1;
+          const backoffMs = Math.min(
+            BG_SYNC_MAX_RETRY_MS,
+            BG_SYNC_BASE_RETRY_MS * 2 ** Math.min(failures - 1, 5),
+          );
+          bgSyncRetryState.set(acc.userId, {
+            failures,
+            nextRetryAt: Date.now() + backoffMs,
+          });
+        } else {
+          bgSyncRetryState.delete(acc.userId);
+        }
+      });
     } catch {
       // Игнорируем фоновые ошибки синхронизации
     } finally {

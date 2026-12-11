@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from "react";
 import {
   createLocalAudioTrack,
   createLocalVideoTrack,
@@ -55,6 +63,71 @@ export interface PreJoinScreenProps {
   onBack?: () => void;
   onJoin: (config: PreJoinMediaConfig, displayName?: string) => Promise<void> | void;
 }
+
+const MicLevelMeter = memo(function MicLevelMeter({
+  track,
+  enabled,
+  permissionError,
+}: {
+  track: MediaStreamTrack | null | undefined;
+  enabled: boolean;
+  permissionError: string | null;
+}) {
+  const audioLevel = useAudioLevel(track, enabled);
+  return (
+    <div
+      data-testid="prejoin-mic-meter"
+      className="flex items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-950/70 px-4 py-3"
+    >
+      <div className="flex items-center gap-2.5 min-w-0">
+        {enabled && !permissionError ? (
+          <Mic
+            className={`h-4 w-4 shrink-0 ${
+              audioLevel.isSpeaking ? "text-emerald-400" : "text-zinc-400"
+            }`}
+          />
+        ) : (
+          <MicOff className="h-4 w-4 shrink-0 text-zinc-500" />
+        )}
+        <span
+          className={`text-xs truncate ${
+            permissionError
+              ? "text-amber-300"
+              : enabled
+                ? "text-zinc-300"
+                : "text-zinc-500"
+          }`}
+        >
+          {permissionError
+            ? permissionError
+            : enabled
+              ? "Говорите — уровень отслеживается"
+              : "Микрофон выключен"}
+        </span>
+      </div>
+
+      <div className="flex items-end gap-1 h-6 shrink-0" aria-hidden="true">
+        {audioLevel.bars.map((val, idx) => {
+          const pct = Math.max(14, Math.min(100, Math.round(val * 100)));
+          const active = enabled && !permissionError && val > 0.08;
+          return (
+            <span
+              key={idx}
+              style={{ height: `${active ? pct : 14}%` }}
+              className={`w-1.5 rounded-full transition-all duration-75 ${
+                active
+                  ? val > 0.65
+                    ? "bg-amber-400"
+                    : "bg-emerald-400"
+                  : "bg-zinc-700"
+              }`}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+});
 
 export function PreJoinScreen({
   meetingTitle,
@@ -115,11 +188,6 @@ export function PreJoinScreen({
     supportsSelectAudioOutput,
     refresh: refreshDevices,
   } = useMediaDevicesList();
-
-  const audioLevel = useAudioLevel(
-    processedMicTrack ?? audioTrack?.mediaStreamTrack,
-    config.audioEnabled,
-  );
 
   useEffect(() => {
     saveMediaConfig(config);
@@ -420,6 +488,7 @@ export function PreJoinScreen({
 
   // Ensure complete hardware cleanup on unmount
   useEffect(() => {
+    releasedRef.current = false;
     return () => {
       void releaseAllPreviewTracks();
     };
@@ -635,57 +704,11 @@ export function PreJoinScreen({
             </div>
 
             {/* Microphone Level Visualizer */}
-            <div
-              data-testid="prejoin-mic-meter"
-              className="flex items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-950/70 px-4 py-3"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                {config.audioEnabled && !audioPermissionError ? (
-                  <Mic
-                    className={`h-4 w-4 shrink-0 ${
-                      audioLevel.isSpeaking ? "text-emerald-400" : "text-zinc-400"
-                    }`}
-                  />
-                ) : (
-                  <MicOff className="h-4 w-4 shrink-0 text-zinc-500" />
-                )}
-                <span
-                  className={`text-xs truncate ${
-                    audioPermissionError
-                      ? "text-amber-300"
-                      : config.audioEnabled
-                        ? "text-zinc-300"
-                        : "text-zinc-500"
-                  }`}
-                >
-                  {audioPermissionError
-                    ? audioPermissionError
-                    : config.audioEnabled
-                      ? "Говорите — уровень отслеживается"
-                      : "Микрофон выключен"}
-                </span>
-              </div>
-
-              <div className="flex items-end gap-1 h-6 shrink-0" aria-hidden="true">
-                {audioLevel.bars.map((val, idx) => {
-                  const pct = Math.max(14, Math.min(100, Math.round(val * 100)));
-                  const active = config.audioEnabled && !audioPermissionError && val > 0.08;
-                  return (
-                    <span
-                      key={idx}
-                      style={{ height: `${active ? pct : 14}%` }}
-                      className={`w-1.5 rounded-full transition-all duration-75 ${
-                        active
-                          ? val > 0.65
-                            ? "bg-amber-400"
-                            : "bg-emerald-400"
-                          : "bg-zinc-700"
-                      }`}
-                    />
-                  );
-                })}
-              </div>
-            </div>
+            <MicLevelMeter
+              track={processedMicTrack ?? audioTrack?.mediaStreamTrack}
+              enabled={config.audioEnabled}
+              permissionError={audioPermissionError}
+            />
 
             {/* Background Effects Panel */}
             <div

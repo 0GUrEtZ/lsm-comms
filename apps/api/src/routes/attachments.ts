@@ -10,7 +10,7 @@ import { attachments, messages } from "../db/schema.js";
 import { getSocketServer } from "../realtime/socket.js";
 import { extractBearerToken, verifyAuthToken } from "../services/auth.js";
 import { checkAttachmentUploadQuota } from "../services/quotas.js";
-import { streamS3ToFastifyReply, uploadObjectToS3 } from "../services/s3.js";
+import { isInlineSafeMimeType, streamS3ToFastifyReply, uploadObjectToS3 } from "../services/s3.js";
 import { hydrateMessages } from "./conversations.js";
 import {
   assertConversationAccess,
@@ -324,13 +324,22 @@ export async function registerAttachmentRoutes(app: FastifyInstance): Promise<vo
         return reply.code(access.status).send({ error: access.error });
       }
 
+      const download = request.query.download === "1";
+      const isInlineSafe = !download && isInlineSafeMimeType(row.mimeType);
+
       return streamS3ToFastifyReply({
         key: row.s3Key,
         request,
         reply,
         fallbackContentType: row.mimeType,
         fileName: row.fileName,
-        download: request.query.download === "1",
+        download,
+        ...(isInlineSafe
+          ? {
+              cacheControl: "private, max-age=31536000, immutable",
+              etag: `"${row.id}"`,
+            }
+          : {}),
       });
     },
   );

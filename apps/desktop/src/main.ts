@@ -8,6 +8,9 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerMonitor,
+  powerSaveBlocker,
+  screen,
   session,
   shell,
   Tray,
@@ -19,7 +22,9 @@ import {
   loadConfig,
   normalizeServerUrl,
   saveConfig,
+  validateBoundsForDisplays,
   type DesktopConfig,
+  type WindowBounds,
 } from "./config";
 import { createDesktopUpdater, type UpdaterReleaseInfo, type UpdaterState } from "./updater";
 
@@ -41,7 +46,7 @@ if (!process.env.LSM_TEST_USER_DATA_DIR) {
   app.setAsDefaultProtocolClient("lsmcomms");
 }
 
-let config: DesktopConfig;
+let config: DesktopConfig | null = null;
 let mainWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let updaterWindow: BrowserWindow | null = null;
@@ -51,6 +56,15 @@ let isQuitting = false;
 let lastLoadError: string | null = null;
 let currentUnreadCount = 0;
 let updater: ReturnType<typeof createDesktopUpdater> | null = null;
+let pendingDeepLinkUrl: string | null = null;
+let activeCallPowerSaveId: number | null = null;
+let isCallActive = false;
+let boundsPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingWindowBounds: WindowBounds | null = null;
+
+// Retain active OS notifications until close/click/failed so V8 GC never drops listeners prematurely
+const activeNotifications = new Set<Notification>();
+const incomingCallNotifications = new Set<Notification>();
 
 interface PendingScreenPick {
   sources: DesktopCapturerSource[];
@@ -72,9 +86,13 @@ function resolveBuildAsset(fileName: string): string | null {
   return null;
 }
 
+function getActiveServerUrl(): string {
+  return config?.serverUrl || DEFAULT_SERVER_URL;
+}
+
 function getActiveOrigin(): string {
   try {
-    return new URL(config.serverUrl).origin;
+    return new URL(getActiveServerUrl()).origin;
   } catch {
     return DEFAULT_SERVER_URL;
   }
@@ -107,8 +125,103 @@ function mapDeepLinkToServerPath(deepLinkUrl: string): string | null {
 function loadMainServerUrl(targetUrl?: string): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   lastLoadError = null;
-  const dest = targetUrl || config.serverUrl;
+  const dest = targetUrl || getActiveServerUrl();
   void mainWindow.loadURL(dest);
+}
+
+/**
+ * Show an OS notification and retain its reference until click, close, or failure.
+ */
+function showTrackedNotification(
+  options: Electron.NotificationConstructorOptions,
+  handlers?: { isIncomingCall?: boolean; onClick?: () => void },
+): Notification | null {
+  if (!Notification.isSupported()) return null;
+  const notif = new Notification(options);
+  activeNotifications.add(notif);
+  if (handlers?.isIncomingCall) {
+    incomingCallNotifications.add(notif);
+  }
+
+  const cleanup = () => {
+    activeNotifications.delete(notif);
+    incomingCallNotifications.delete(notif);
+  };
+
+  notif.on("click", () => {
+    cleanup();
+    handlers?.onClick?.();
+  });
+  notif.on("close", () => {
+    cleanup();
+  });
+  notif.on("failed", () => {
+    cleanup();
+  });
+
+  notif.show();
+  return notif;
+}
+
+/**
+ * Clear main window flash state and close any active incoming-call notifications.
+ */
+function dismissIncomingCallIndicators(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.flashFrame(false);
+  }
+  for (const notif of Array.from(incomingCallNotifications)) {
+    incomingCallNotifications.delete(notif);
+    activeNotifications.delete(notif);
+    try {
+      notif.close();
+    } catch {
+      // Ignore if OS notification was already dismissed
+    }
+  }
+}
+
+/**
+ * Keep display awake and disable renderer background throttling only while a call is active.
+ */
+function setCallActiveState(active: boolean): void {
+  isCallActive = active;
+  if (active) {
+    if (activeCallPowerSaveId === null || !powerSaveBlocker.isStarted(activeCallPowerSaveId)) {
+      activeCallPowerSaveId = powerSaveBlocker.start("prevent-display-sleep");
+    }
+  } else if (activeCallPowerSaveId !== null) {
+    if (powerSaveBlocker.isStarted(activeCallPowerSaveId)) {
+      powerSaveBlocker.stop(activeCallPowerSaveId);
+    }
+    activeCallPowerSaveId = null;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.setBackgroundThrottling(!active);
+  }
+}
+
+/**
+ * Flush any debounced window bounds change to config.json immediately.
+ */
+function flushPersistBounds(): void {
+  if (boundsPersistTimer) {
+    clearTimeout(boundsPersistTimer);
+    boundsPersistTimer = null;
+  }
+  if (!pendingWindowBounds || !config) {
+    return;
+  }
+  config = {
+    ...config,
+    windowBounds: pendingWindowBounds,
+  };
+  pendingWindowBounds = null;
+  try {
+    saveConfig(config);
+  } catch {
+    // Ignore transient disk write errors during window move/close
+  }
 }
 
 function showConnectErrorPage(errorDesc: string): void {
@@ -196,20 +309,22 @@ function broadcastUpdaterState(state: UpdaterState): void {
 }
 
 function notifyUpdateAvailable(release: UpdaterReleaseInfo, mandatory: boolean): void {
-  if (!Notification.isSupported()) return;
-  const notif = new Notification({
-    title: mandatory
-      ? `Обязательное обновление LSM.Comms v${release.version}`
-      : `Доступно обновление LSM.Comms v${release.version}`,
-    body: release.releaseNotes
-      ? release.releaseNotes.slice(0, 140)
-      : "Нажмите, чтобы скачать и установить обновление.",
-  });
-  notif.on("click", () => {
-    focusMainWindow();
-    openUpdaterWindow();
-  });
-  notif.show();
+  showTrackedNotification(
+    {
+      title: mandatory
+        ? `Обязательное обновление LSM.Comms v${release.version}`
+        : `Доступно обновление LSM.Comms v${release.version}`,
+      body: release.releaseNotes
+        ? release.releaseNotes.slice(0, 140)
+        : "Нажмите, чтобы скачать и установить обновление.",
+    },
+    {
+      onClick: () => {
+        focusMainWindow();
+        openUpdaterWindow();
+      },
+    },
+  );
 }
 
 function resolvePendingPick(result: { video?: DesktopCapturerSource; audio?: "loopback" }): void {
@@ -298,12 +413,15 @@ function updateUnreadBadge(count: number): void {
     tray.setToolTip(
       currentUnreadCount > 0
         ? `LSM.Comms — непрочитанных: ${currentUnreadCount}`
-        : `LSM.Comms (${config.serverUrl})`,
+        : `LSM.Comms (${getActiveServerUrl()})`,
     );
   }
 }
 
 function focusMainWindow(): void {
+  if (!app.isReady() || !config) {
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     createMainWindow();
     return;
@@ -326,7 +444,7 @@ function setupTray(): void {
     : nativeImage.createEmpty();
 
   tray = new Tray(image);
-  tray.setToolTip(`LSM.Comms (${config.serverUrl})`);
+  tray.setToolTip(`LSM.Comms (${getActiveServerUrl()})`);
 
   const contextMenu = Menu.buildFromTemplate([
     {
@@ -527,13 +645,27 @@ function setupPermissionsAndMedia(): void {
 }
 
 function createMainWindow(): void {
+  if (!app.isReady() || !config) {
+    return;
+  }
+
+  const validatedBounds = validateBoundsForDisplays(
+    config.windowBounds,
+    screen.getAllDisplays(),
+    screen.getPrimaryDisplay(),
+  );
+  config = {
+    ...config,
+    windowBounds: validatedBounds,
+  };
+
   const iconPath = resolveBuildAsset("icon.png");
 
   mainWindow = new BrowserWindow({
-    width: config.windowBounds.width,
-    height: config.windowBounds.height,
-    ...(config.windowBounds.x !== undefined ? { x: config.windowBounds.x } : {}),
-    ...(config.windowBounds.y !== undefined ? { y: config.windowBounds.y } : {}),
+    width: validatedBounds.width,
+    height: validatedBounds.height,
+    ...(validatedBounds.x !== undefined ? { x: validatedBounds.x } : {}),
+    ...(validatedBounds.y !== undefined ? { y: validatedBounds.y } : {}),
     minWidth: 960,
     minHeight: 620,
     backgroundColor: "#0e1621",
@@ -544,7 +676,7 @@ function createMainWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      backgroundThrottling: false,
+      backgroundThrottling: !isCallActive,
     },
   });
 
@@ -558,6 +690,29 @@ function createMainWindow(): void {
     return { action: "deny" };
   });
 
+  mainWindow.webContents.on("will-navigate", (details) => {
+    const targetUrl = details.url;
+    let allowed = false;
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.origin === getActiveOrigin()) {
+        allowed = true;
+      } else if (parsed.protocol === "file:") {
+        const currentUrl = mainWindow?.webContents.getURL() || "";
+        allowed = currentUrl.startsWith("file://");
+      }
+    } catch {
+      allowed = false;
+    }
+    if (allowed) {
+      return;
+    }
+    details.preventDefault();
+    if (/^https?:\/\//i.test(targetUrl)) {
+      void shell.openExternal(targetUrl);
+    }
+  });
+
   mainWindow.webContents.on(
     "did-fail-load",
     (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
@@ -569,36 +724,54 @@ function createMainWindow(): void {
     },
   );
 
-  const persistBounds = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.on("render-process-gone", () => {
+    setCallActiveState(false);
+  });
+
+  const schedulePersistBounds = () => {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || !config) {
+      return;
+    }
     const b = mainWindow.getBounds();
-    config = {
-      ...config,
-      windowBounds: {
-        width: b.width,
-        height: b.height,
-        x: b.x,
-        y: b.y,
-      },
+    pendingWindowBounds = {
+      width: b.width,
+      height: b.height,
+      x: b.x,
+      y: b.y,
     };
-    saveConfig(config);
+    if (boundsPersistTimer) {
+      clearTimeout(boundsPersistTimer);
+    }
+    boundsPersistTimer = setTimeout(() => {
+      boundsPersistTimer = null;
+      flushPersistBounds();
+    }, 300);
   };
 
-  mainWindow.on("resize", persistBounds);
-  mainWindow.on("move", persistBounds);
+  mainWindow.on("resize", schedulePersistBounds);
+  mainWindow.on("move", schedulePersistBounds);
 
   mainWindow.on("close", (event) => {
-    if (!isQuitting && config.minimizeToTray && !process.env.LSM_TEST_USER_DATA_DIR) {
+    flushPersistBounds();
+    if (!isQuitting && config?.minimizeToTray && !process.env.LSM_TEST_USER_DATA_DIR) {
       event.preventDefault();
       mainWindow?.hide();
     }
   });
 
   mainWindow.on("closed", () => {
+    if (boundsPersistTimer) {
+      clearTimeout(boundsPersistTimer);
+      boundsPersistTimer = null;
+    }
+    pendingWindowBounds = null;
+    setCallActiveState(false);
     mainWindow = null;
   });
 
-  const deepLinkArg = process.argv.find((arg) => arg.startsWith("lsmcomms://"));
+  const deepLinkArg =
+    pendingDeepLinkUrl || process.argv.find((arg) => arg.startsWith("lsmcomms://")) || null;
+  pendingDeepLinkUrl = null;
   const initialUrl = deepLinkArg ? mapDeepLinkToServerPath(deepLinkArg) : null;
   loadMainServerUrl(initialUrl || config.serverUrl);
 }
@@ -607,13 +780,21 @@ function registerIpcHandlers(): void {
   ipcMain.handle("desktop:get-info", () => ({
     version: APP_VERSION,
     platform: process.platform,
-    serverUrl: config.serverUrl,
+    serverUrl: getActiveServerUrl(),
   }));
 
   ipcMain.on("desktop:set-unread-count", (_event, count: unknown) => {
     if (typeof count === "number") {
       updateUnreadBadge(count);
     }
+  });
+
+  ipcMain.on("desktop:set-call-active", (_event, active: unknown) => {
+    setCallActiveState(Boolean(active));
+  });
+
+  ipcMain.on("desktop:dismiss-incoming-call", () => {
+    dismissIncomingCallIndicators();
   });
 
   ipcMain.on("desktop:notify-incoming-call", (_event, payload: unknown) => {
@@ -637,19 +818,27 @@ function registerIpcHandlers(): void {
     if (process.platform === "darwin") {
       app.dock?.bounce("critical");
     }
-    if (Notification.isSupported()) {
-      const notif = new Notification({
+    showTrackedNotification(
+      {
         title: isMeeting
           ? "Приглашение в созвон"
           : `Входящий ${withVideo ? "видеозвонок" : "аудиозвонок"}`,
-        body: isMeeting && conversationTitle
-          ? `${callerName} приглашает вас в созвон «${conversationTitle}»`
-          : `${callerName} приглашает вас в звонок LSM.Comms`,
+        body:
+          isMeeting && conversationTitle
+            ? `${callerName} приглашает вас в созвон «${conversationTitle}»`
+            : `${callerName} приглашает вас в звонок LSM.Comms`,
         urgency: "critical",
-      });
-      notif.on("click", () => focusMainWindow());
-      notif.show();
-    }
+      },
+      {
+        isIncomingCall: true,
+        onClick: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.flashFrame(false);
+          }
+          focusMainWindow();
+        },
+      },
+    );
   });
 
   ipcMain.on("desktop:notify-message", (_event, payload: unknown) => {
@@ -662,19 +851,22 @@ function registerIpcHandlers(): void {
     const windowHiddenOrUnfocused =
       !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused();
 
-    if (!windowHiddenOrUnfocused || !Notification.isSupported()) return;
+    if (!windowHiddenOrUnfocused) return;
 
-    const notif = new Notification({
-      title,
-      body,
-    });
-    notif.on("click", () => {
-      focusMainWindow();
-      if (conversationId && mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("desktop:open-conversation", conversationId);
-      }
-    });
-    notif.show();
+    showTrackedNotification(
+      {
+        title,
+        body,
+      },
+      {
+        onClick: () => {
+          focusMainWindow();
+          if (conversationId && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send("desktop:open-conversation", conversationId);
+          }
+        },
+      },
+    );
   });
 
   ipcMain.on("desktop:open-server-settings", () => {
@@ -724,7 +916,7 @@ function registerIpcHandlers(): void {
       // default settings
     }
     return {
-      serverUrl: config.serverUrl,
+      serverUrl: getActiveServerUrl(),
       defaultServerUrl: DEFAULT_SERVER_URL,
       version: APP_VERSION,
       platform: process.platform,
@@ -760,7 +952,8 @@ function registerIpcHandlers(): void {
     }
     try {
       const normalized = normalizeServerUrl(rawUrl);
-      config = { ...config, serverUrl: normalized };
+      const baseConfig = config ?? loadConfig();
+      config = { ...baseConfig, serverUrl: normalized };
       saveConfig(config);
       if (settingsWindow && !settingsWindow.isDestroyed()) {
         settingsWindow.close();
@@ -833,6 +1026,30 @@ function registerIpcHandlers(): void {
   });
 }
 
+/**
+ * Focus the main window and open a deep link once initialized, or queue it until app.whenReady().
+ */
+function handleDeepLink(deepLinkUrl?: string): void {
+  if (!app.isReady() || !config) {
+    if (deepLinkUrl) {
+      pendingDeepLinkUrl = deepLinkUrl;
+    }
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (deepLinkUrl) {
+      pendingDeepLinkUrl = deepLinkUrl;
+    }
+    focusMainWindow();
+    return;
+  }
+  focusMainWindow();
+  if (deepLinkUrl) {
+    const target = mapDeepLinkToServerPath(deepLinkUrl);
+    if (target) loadMainServerUrl(target);
+  }
+}
+
 const hasSingleLock = process.env.LSM_TEST_USER_DATA_DIR
   ? true
   : app.requestSingleInstanceLock();
@@ -841,23 +1058,21 @@ if (!hasSingleLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
-    focusMainWindow();
-    const deepLinkArg = argv.find((a) => a.startsWith("lsmcomms://"));
-    if (deepLinkArg) {
-      const target = mapDeepLinkToServerPath(deepLinkArg);
-      if (target) loadMainServerUrl(target);
-    }
+    handleDeepLink(argv.find((a) => a.startsWith("lsmcomms://")));
   });
 
   app.on("open-url", (event, url) => {
     event.preventDefault();
-    focusMainWindow();
-    const target = mapDeepLinkToServerPath(url);
-    if (target) loadMainServerUrl(target);
+    handleDeepLink(url);
   });
 
   app.on("before-quit", () => {
     isQuitting = true;
+    flushPersistBounds();
+    setCallActiveState(false);
+    dismissIncomingCallIndicators();
+    activeNotifications.clear();
+    updater?.abortDownload();
   });
 
   app.on("activate", () => {
@@ -874,7 +1089,7 @@ if (!hasSingleLock) {
     config = loadConfig();
     updater = createDesktopUpdater({
       appVersion: APP_VERSION,
-      getServerUrl: () => config.serverUrl,
+      getServerUrl: () => getActiveServerUrl(),
       onStateChange: broadcastUpdaterState,
       onOpenUpdaterWindow: () => {
         focusMainWindow();
@@ -884,6 +1099,11 @@ if (!hasSingleLock) {
       onBeforeQuitForInstall: () => {
         isQuitting = true;
       },
+    });
+    powerMonitor.on("resume", () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("desktop:system-resumed");
+      }
     });
     setupApplicationMenu();
     setupPermissionsAndMedia();

@@ -357,16 +357,40 @@ export interface MeetingSummary {
 }
 
 export interface CalendarEventDTO {
-  eventId: string;
-  source: "lsm" | "exchange";
+  occurrenceId: string;
   meetingId: string | null;
-  title: string;
-  description: string | null;
+  originalStartAt?: string;
   startAt: string;
   endAt: string;
+  occurrenceIndex?: number;
+  isRecurring?: boolean;
+  isScheduled?: boolean;
+  isModifiedOccurrence?: boolean;
+  effectiveTitle: string;
+  effectiveDescription?: string | null;
+  effectiveDurationMinutes: number;
+  meeting?: MeetingSummary | null;
+  // Optional legacy/fallback fields
+  eventId?: string;
+  source?: "lsm" | "exchange";
+  title?: string;
+  description?: string | null;
+  durationMinutes?: number;
+  status?: "ringing" | "active" | "ended" | "cancelled";
+  inviteSlug?: string | null;
+}
+
+export interface MeetingSlugInfoDTO {
+  id: string;
+  title: string;
+  description: string | null;
+  inviteSlug: string;
+  allowExternalGuests: boolean;
+  lobbyEnabled: boolean;
+  status: "ringing" | "active" | "ended";
+  scheduledAt: string | null;
   durationMinutes: number;
-  status: "ringing" | "active" | "ended" | "cancelled";
-  inviteSlug: string | null;
+  timezone: string;
 }
 
 export interface JoinMeetingResponse {

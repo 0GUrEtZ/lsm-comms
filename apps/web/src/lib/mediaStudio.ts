@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LocalVideoTrack } from "livekit-client";
-import {
-  BackgroundProcessor,
-  type BackgroundProcessorWrapper,
-  type SwitchBackgroundProcessorOptions,
-  supportsBackgroundProcessors,
+import type {
+  BackgroundProcessorWrapper,
+  SwitchBackgroundProcessorOptions,
 } from "@livekit/track-processors";
 import {
   DEFAULT_NOISE_SUPPRESSION,
@@ -656,19 +654,14 @@ export async function applyBackgroundEffect(
   }
 
   if (effect.mode === "none") {
-    if (state.processor && state.track === track) {
+    if ((state.processor && state.track === track) || track.getProcessor?.()) {
       try {
-        await state.processor.switchTo({ mode: "disabled" });
+        await track.stopProcessor?.();
       } catch {
-        // Fallback: try stopping processor directly
-        try {
-          await track.stopProcessor();
-        } catch {
-          // ignore
-        }
-        state.track = null;
-        state.processor = null;
+        // Ignore cleanup errors on already-stopped tracks
       }
+      state.track = null;
+      state.processor = null;
     }
     return { warning: null };
   }
@@ -676,6 +669,10 @@ export async function applyBackgroundEffect(
   if (effect.mode === "image" && !effect.imageUrl) {
     return { warning: "Выберите изображение для виртуального фона." };
   }
+
+  const { BackgroundProcessor, supportsBackgroundProcessors } = await import(
+    "@livekit/track-processors"
+  );
 
   let supported = false;
   try {

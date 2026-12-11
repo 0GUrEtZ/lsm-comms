@@ -540,11 +540,24 @@ async function main() {
     });
     results.checks.chatPinnedMessages = { pass: true };
 
-    // ИИ-агент через коннектор (в меню «Ещё»)
-    await pageHost.getByTestId("more-menu-btn").click();
-    await pageHost.waitForSelector('[data-testid="more-menu-popover"]', { timeout: 5_000 });
-    await pageHost.getByRole("button", { name: "Позвать ИИ-агента" }).click();
+    // ИИ-агент через коннектор (выбираем эталонного mock-assistant в панели ИИ-агента)
+    await pageHost.getByTestId("toggle-plushkin-btn").click();
+    await pageHost.waitForSelector('[data-testid="plushkin-drawer"]', { timeout: 5_000 });
+    const agentSelect = pageHost.getByTestId("plushkin-agent-select");
+    if ((await agentSelect.count()) > 0) {
+      const mockOptionVal = await agentSelect.evaluate((sel) => {
+        const opt = Array.from(sel.options).find((o) =>
+          o.textContent?.includes("(mock-assistant)"),
+        );
+        return opt?.value ?? null;
+      });
+      if (mockOptionVal) {
+        await agentSelect.selectOption(mockOptionVal);
+      }
+    }
+    await pageHost.getByTestId("invite-plushkin-post-btn").click();
     await pageGuest.waitForSelector("text=AI Agent Connector v1", { timeout: 10_000 });
+    await pageHost.getByTestId("toggle-plushkin-btn").click();
     results.checks.aiAgentConnector = { pass: true };
 
     // 6. Финальная WebRTC RTP статистика + скриншоты комнат

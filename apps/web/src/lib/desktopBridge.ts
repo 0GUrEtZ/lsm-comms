@@ -25,7 +25,10 @@ export interface LsmDesktopBridge {
   openServerSettings: () => void;
   checkForUpdates?: () => Promise<unknown>;
   openUpdater?: () => void;
+  setCallActive?: (active: boolean) => void;
+  dismissIncomingCall?: () => void;
   onOpenConversation?: (cb: (conversationId: string) => void) => () => void;
+  onSystemResumed?: (cb: () => void) => () => void;
 }
 
 declare global {

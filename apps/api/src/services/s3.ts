@@ -120,12 +120,40 @@ const INLINE_SAFE_MIME_TYPES = new Set([
   "image/jpeg",
   "image/webp",
   "image/gif",
+  "image/avif",
   "video/mp4",
   "video/webm",
+  "video/quicktime",
   "audio/mpeg",
   "audio/ogg",
   "audio/wav",
+  "audio/webm",
+  "audio/mp4",
+  "audio/x-m4a",
 ]);
+
+export function isInlineSafeMimeType(mimeType: string): boolean {
+  const normalized = mimeType.split(";")[0]!.trim().toLowerCase();
+  return INLINE_SAFE_MIME_TYPES.has(normalized);
+}
+
+function normalizeEtag(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') || trimmed.startsWith('W/"')) {
+    return trimmed;
+  }
+  return `"${trimmed.replace(/"/g, "")}"`;
+}
+
+function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  const target = etag.replace(/^W\//, "");
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .some((candidate) => candidate === "*" || candidate.replace(/^W\//, "") === target);
+}
 
 function getS3StatusCode(err: unknown): number | undefined {
   if (!err || typeof err !== "object") return undefined;
@@ -145,11 +173,28 @@ export async function streamS3ToFastifyReply(input: {
   fallbackContentType?: string;
   fileName: string;
   download?: boolean;
+  etag?: string;
   cacheControl?: string;
   extraHeaders?: Record<string, string>;
 }) {
+  const normalizedEtag = input.etag ? normalizeEtag(input.etag) : undefined;
   const rangeHeader =
     typeof input.request.headers.range === "string" ? input.request.headers.range : undefined;
+
+  if (
+    normalizedEtag &&
+    !rangeHeader &&
+    matchesIfNoneMatch(input.request.headers["if-none-match"], normalizedEtag)
+  ) {
+    input.reply.header("ETag", normalizedEtag);
+    input.reply.header("Cache-Control", input.cacheControl ?? "private, no-store");
+    if (input.extraHeaders) {
+      for (const [hdr, val] of Object.entries(input.extraHeaders)) {
+        input.reply.header(hdr, val);
+      }
+    }
+    return input.reply.code(304).send();
+  }
 
   try {
     const obj = await getObjectFromS3({ key: input.key, range: rangeHeader });
@@ -159,7 +204,12 @@ export async function streamS3ToFastifyReply(input: {
 
     const rawType = obj.contentType || input.fallbackContentType || "application/octet-stream";
     const resolvedContentType = rawType.split(";")[0]!.trim().toLowerCase() || "application/octet-stream";
-    const forceDownload = Boolean(input.download) || !INLINE_SAFE_MIME_TYPES.has(resolvedContentType);
+    const isInlineSafe = INLINE_SAFE_MIME_TYPES.has(resolvedContentType);
+    const forceDownload = Boolean(input.download) || !isInlineSafe;
+    const effectiveCacheControl =
+      !input.download && !isInlineSafe
+        ? "private, no-store"
+        : (input.cacheControl ?? "private, no-store");
 
     input.reply.code(obj.statusCode);
     input.reply.header("Content-Type", resolvedContentType);
@@ -170,7 +220,10 @@ export async function streamS3ToFastifyReply(input: {
     );
     input.reply.header("X-Content-Type-Options", "nosniff");
     input.reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
-    input.reply.header("Cache-Control", input.cacheControl ?? "private, no-store");
+    input.reply.header("Cache-Control", effectiveCacheControl);
+    if (normalizedEtag && effectiveCacheControl !== "private, no-store") {
+      input.reply.header("ETag", normalizedEtag);
+    }
     if (input.extraHeaders) {
       for (const [hdr, val] of Object.entries(input.extraHeaders)) {
         input.reply.header(hdr, val);

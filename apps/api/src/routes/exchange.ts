@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { and, asc, desc, eq, ilike, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   computeMailThreadKey,
@@ -100,7 +100,15 @@ const SYSTEM_FOLDER_LABELS: Record<ExchangeSystemMailFolder, string> = {
   deleteditems: "Удалённые",
 };
 
-function toMailDto(row: typeof exchangeMailMessages.$inferSelect): ExchangeMailMessageDTO {
+type MailRowForDto = Omit<
+  typeof exchangeMailMessages.$inferSelect,
+  "userId" | "ewsChangeKey" | "syncedAt" | "bodyText" | "bodyHtml"
+> & {
+  bodyText?: string | null;
+  bodyHtml?: string | null;
+};
+
+function toMailDto(row: MailRowForDto): ExchangeMailMessageDTO {
   const threadKey =
     row.threadKey && row.threadKey.trim()
       ? row.threadKey
@@ -120,8 +128,8 @@ function toMailDto(row: typeof exchangeMailMessages.$inferSelect): ExchangeMailM
     ccRecipients: Array.isArray(row.ccRecipients) ? row.ccRecipients : [],
     bccRecipients: Array.isArray(row.bccRecipients) ? row.bccRecipients : [],
     bodyPreview: row.bodyPreview,
-    bodyText: row.bodyText,
-    bodyHtml: row.bodyHtml,
+    bodyText: row.bodyText ?? null,
+    bodyHtml: row.bodyHtml ?? null,
     importance: row.importance ?? "normal",
     isRead: row.isRead,
     hasAttachments: row.hasAttachments,
@@ -663,7 +671,7 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
     const auth = await requireEmployee(request, reply);
     if (!auth) return;
 
-    const [customFolders, allMsgMeta] = await Promise.all([
+    const [customFolders, folderCounts] = await Promise.all([
       db
         .select()
         .from(exchangeMailFolders)
@@ -672,19 +680,20 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
       db
         .select({
           folder: exchangeMailMessages.folder,
-          isRead: exchangeMailMessages.isRead,
+          total: sql<number>`count(*)::int`,
+          unread: sql<number>`count(*) filter (where ${exchangeMailMessages.isRead} = false)::int`,
         })
         .from(exchangeMailMessages)
-        .where(eq(exchangeMailMessages.userId, auth.sub)),
+        .where(eq(exchangeMailMessages.userId, auth.sub))
+        .groupBy(exchangeMailMessages.folder),
     ]);
 
-    const counts = new Map<string, { total: number; unread: number }>();
-    for (const m of allMsgMeta) {
-      const entry = counts.get(m.folder) ?? { total: 0, unread: 0 };
-      entry.total += 1;
-      if (!m.isRead) entry.unread += 1;
-      counts.set(m.folder, entry);
-    }
+    const counts = new Map<string, { total: number; unread: number }>(
+      folderCounts.map((row) => [
+        row.folder,
+        { total: Number(row.total ?? 0), unread: Number(row.unread ?? 0) },
+      ]),
+    );
 
     const folders: ExchangeMailFolderDTO[] = [
       ...SYSTEM_MAIL_FOLDERS.map((sysKey) => {
@@ -938,15 +947,35 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
         );
       }
 
-      const [rows, inboxUnreadRows] = await Promise.all([
+      const [rows, [inboxUnreadRow]] = await Promise.all([
         db
-          .select()
+          .select({
+            id: exchangeMailMessages.id,
+            folder: exchangeMailMessages.folder,
+            ewsItemId: exchangeMailMessages.ewsItemId,
+            conversationId: exchangeMailMessages.conversationId,
+            threadKey: exchangeMailMessages.threadKey,
+            internetMessageId: exchangeMailMessages.internetMessageId,
+            inReplyTo: exchangeMailMessages.inReplyTo,
+            subject: exchangeMailMessages.subject,
+            fromName: exchangeMailMessages.fromName,
+            fromEmail: exchangeMailMessages.fromEmail,
+            toRecipients: exchangeMailMessages.toRecipients,
+            ccRecipients: exchangeMailMessages.ccRecipients,
+            bccRecipients: exchangeMailMessages.bccRecipients,
+            bodyPreview: exchangeMailMessages.bodyPreview,
+            importance: exchangeMailMessages.importance,
+            isRead: exchangeMailMessages.isRead,
+            hasAttachments: exchangeMailMessages.hasAttachments,
+            attachments: exchangeMailMessages.attachments,
+            receivedAt: exchangeMailMessages.receivedAt,
+          })
           .from(exchangeMailMessages)
           .where(and(...conditions))
           .orderBy(desc(exchangeMailMessages.receivedAt))
           .limit(200),
         db
-          .select({ id: exchangeMailMessages.id })
+          .select({ count: sql<number>`count(*)::int` })
           .from(exchangeMailMessages)
           .where(
             and(
@@ -959,7 +988,7 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
 
       return reply.send({
         folder,
-        unreadInboxCount: inboxUnreadRows.length,
+        unreadInboxCount: Number(inboxUnreadRow?.count ?? 0),
         messages: rows.map(toMailDto),
       });
     },
@@ -1374,10 +1403,30 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
   // 5. Exchange Address Book / Global Address List (GAL) & Personal Contacts
   // -------------------------------------------------------------------------
 
+  const PERSONAL_CONTACTS_CACHE_TTL_MS = 60_000;
+  const PERSONAL_CONTACTS_CACHE_MAX = 500;
   const personalContactsCache = new Map<
     string,
     { expiresAt: number; contacts: ExchangeContactDTO[] }
   >();
+
+  const prunePersonalContactsCache = (now = Date.now()) => {
+    for (const [key, entry] of personalContactsCache) {
+      if (entry.expiresAt <= now) {
+        personalContactsCache.delete(key);
+      }
+    }
+    while (personalContactsCache.size > PERSONAL_CONTACTS_CACHE_MAX) {
+      const oldestKey = personalContactsCache.keys().next().value;
+      if (!oldestKey) break;
+      personalContactsCache.delete(oldestKey);
+    }
+  };
+
+  const contactsCleanupTimer = setInterval(() => {
+    prunePersonalContactsCache();
+  }, 60_000);
+  contactsCleanupTimer.unref?.();
 
   app.get<{ Querystring: { q?: string; limit?: string } }>(
     "/api/v1/exchange/contacts",
@@ -1407,16 +1456,22 @@ export async function registerExchangeRoutes(app: FastifyInstance): Promise<void
 
       // 1. Personal Outlook Contacts (cached 60s per user)
       let personalContacts: ExchangeContactDTO[] = [];
+      const now = Date.now();
       const cached = personalContactsCache.get(auth.sub);
-      if (cached && cached.expiresAt > Date.now()) {
+      if (cached && cached.expiresAt > now) {
         personalContacts = cached.contacts;
       } else {
+        if (cached) {
+          personalContactsCache.delete(auth.sub);
+        }
         try {
           personalContacts = await ewsFindPersonalContacts(config, 100);
+          personalContactsCache.delete(auth.sub);
           personalContactsCache.set(auth.sub, {
-            expiresAt: Date.now() + 60_000,
+            expiresAt: now + PERSONAL_CONTACTS_CACHE_TTL_MS,
             contacts: personalContacts,
           });
+          prunePersonalContactsCache(now);
         } catch (err) {
           warning =
             err instanceof Error

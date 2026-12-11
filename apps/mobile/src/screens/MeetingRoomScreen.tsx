@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -23,13 +23,26 @@ import {
   useParticipants,
   useRoomContext,
   useTracks,
+  type TrackReference,
 } from "@livekit/react-native";
-import { RoomEvent, Track } from "livekit-client";
+import {
+  AudioPresets,
+  DisconnectReason,
+  RoomEvent,
+  Track,
+  type Participant,
+  type RoomConnectOptions,
+  type RoomOptions,
+} from "livekit-client";
 import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
 import { mobileApi, resolveLivekitUrlForDevice } from "../api";
 import { MobileAgentAudioPlayer } from "../agentAudio";
-import { attachMobileAppStateRecovery, setMobileKeepScreenOn } from "../callResilience";
+import {
+  attachMobileAppStateRecovery,
+  classifyMobileDisconnectReason,
+  setMobileKeepScreenOn,
+} from "../callResilience";
 import {
   buildMobileAudioCaptureOptions,
   DEFAULT_MOBILE_NOISE_SUPPRESSION_MODE,
@@ -66,6 +79,7 @@ interface MeetingRoomScreenProps {
   onMinimize: () => void;
   onExpand: () => void;
   onLeave: () => void;
+  onCallEndedRemotely?: (reasonMessage?: string) => void;
 }
 
 function formatDuration(totalSec: number): string {
@@ -101,6 +115,83 @@ const INVITE_STATUS_LABELS: Record<CallInviteDTO["status"], string> = {
   cancelled: "Отменено",
 };
 
+interface ParticipantTrackBundle {
+  camPub?: TrackReference;
+  micPub?: TrackReference;
+  screenPub?: TrackReference;
+}
+
+interface ParticipantTileProps {
+  videoTrackRef?: TrackReference;
+  isScreenShare: boolean;
+  useContainFit: boolean;
+  tileHeight: number;
+  isSpeaking: boolean;
+  isMicEnabled: boolean;
+  displayName: string;
+  isLocal: boolean;
+  isAiAgent: boolean;
+}
+
+const ParticipantTile = memo(function ParticipantTile({
+  videoTrackRef,
+  isScreenShare,
+  useContainFit,
+  tileHeight,
+  isSpeaking,
+  isMicEnabled,
+  displayName,
+  isLocal,
+  isAiAgent,
+}: ParticipantTileProps) {
+  return (
+    <View
+      style={[
+        styles.tile,
+        { height: tileHeight },
+        isSpeaking && styles.tileSpeaking,
+      ]}
+    >
+      {videoTrackRef ? (
+        <VideoTrack
+          trackRef={videoTrackRef}
+          style={styles.videoView}
+          objectFit={useContainFit ? "contain" : "cover"}
+        />
+      ) : (
+        <View style={styles.tilePlaceholder}>
+          <View
+            style={[
+              styles.tileAvatar,
+              { backgroundColor: getAvatarColor(displayName) },
+            ]}
+          >
+            <Text style={styles.tileAvatarText}>{getInitials(displayName)}</Text>
+          </View>
+        </View>
+      )}
+
+      <View style={styles.tileLabel}>
+        <Text style={styles.tileName} numberOfLines={1}>
+          {displayName}
+          {isLocal ? " (Вы)" : ""}
+          {isScreenShare ? " • Экран" : ""}
+        </Text>
+        {isAiAgent && (
+          <View style={styles.aiPill}>
+            <Text style={styles.aiPillText}>ИИ</Text>
+          </View>
+        )}
+        <Ionicons
+          name={isMicEnabled ? "mic" : "mic-off"}
+          size={13}
+          color={isMicEnabled ? "#6ee7b7" : "#fda4af"}
+        />
+      </View>
+    </View>
+  );
+});
+
 function RoomContent({
   title,
   recordingActive = false,
@@ -117,6 +208,7 @@ function RoomContent({
   onOpenChat,
   onOpenPlushkin,
   hasActiveAgent,
+  hasActiveVoiceAgent,
   agentVoiceMuted,
   onFloorUpdate,
   onMinimize,
@@ -141,6 +233,7 @@ function RoomContent({
   onOpenChat: () => void;
   onOpenPlushkin: () => void;
   hasActiveAgent: boolean;
+  hasActiveVoiceAgent: boolean;
   agentVoiceMuted: boolean;
   onFloorUpdate: (speakingIdentities: string[]) => void;
   onMinimize: () => void;
@@ -152,9 +245,41 @@ function RoomContent({
 }) {
   const room = useRoomContext();
   const participants = useParticipants();
-  const tracks = useTracks([Track.Source.Camera, Track.Source.ScreenShare], {
-    onlySubscribed: false,
-  });
+  const tracks = useTracks(
+    [Track.Source.Camera, Track.Source.Microphone, Track.Source.ScreenShare],
+    {
+      onlySubscribed: false,
+    },
+  );
+  const trackByParticipantSid = useMemo(() => {
+    const map = new Map<string, ParticipantTrackBundle>();
+    for (const t of tracks) {
+      if (!isTrackReference(t)) continue;
+      const sid = t.participant.sid || t.participant.identity;
+      let bundle = map.get(sid);
+      if (!bundle) {
+        bundle = {};
+        map.set(sid, bundle);
+      }
+      if (t.source === Track.Source.Camera) {
+        if (!bundle.camPub || (!t.publication.isMuted && bundle.camPub.publication.isMuted)) {
+          bundle.camPub = t;
+        }
+      } else if (t.source === Track.Source.Microphone) {
+        if (!bundle.micPub || (!t.publication.isMuted && bundle.micPub.publication.isMuted)) {
+          bundle.micPub = t;
+        }
+      } else if (t.source === Track.Source.ScreenShare) {
+        if (
+          !bundle.screenPub ||
+          (!t.publication.isMuted && bundle.screenPub.publication.isMuted)
+        ) {
+          bundle.screenPub = t;
+        }
+      }
+    }
+    return map;
+  }, [tracks]);
   const { localParticipant, isMicrophoneEnabled, isCameraEnabled } = useLocalParticipant();
   const [speakerEnabled, setSpeakerEnabled] = useState(true);
   const [micSettingsOpen, setMicSettingsOpen] = useState(false);
@@ -219,6 +344,17 @@ function RoomContent({
     room.on(RoomEvent.Reconnecting, handleReconnecting);
     room.on(RoomEvent.Reconnected, handleReconnected);
     room.on(RoomEvent.Connected, handleConnected);
+    return () => {
+      if (reconnectedTimer) clearTimeout(reconnectedTimer);
+      room.off(RoomEvent.Reconnecting, handleReconnecting);
+      room.off(RoomEvent.Reconnected, handleReconnected);
+      room.off(RoomEvent.Connected, handleConnected);
+    };
+  }, [room, resyncLocalMedia, onSyncInvites]);
+
+  // Only run the 1.8s floor heartbeat and speaker tracking when an active_voice AI agent is in the room
+  useEffect(() => {
+    if (!hasActiveVoiceAgent) return;
     let lastSentSpeakers: string[] = [];
     const readHumanSpeakers = (speakers?: Array<{ identity: string }>) => {
       const list = speakers ?? room.activeSpeakers ?? [];
@@ -253,10 +389,6 @@ function RoomContent({
     room.on(RoomEvent.LocalTrackUnpublished, handleLocalTrackMuted);
     return () => {
       clearInterval(floorHeartbeat);
-      if (reconnectedTimer) clearTimeout(reconnectedTimer);
-      room.off(RoomEvent.Reconnecting, handleReconnecting);
-      room.off(RoomEvent.Reconnected, handleReconnected);
-      room.off(RoomEvent.Connected, handleConnected);
       room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
       room.off(RoomEvent.TrackMuted, handleLocalTrackMuted);
       room.off(RoomEvent.LocalTrackUnpublished, handleLocalTrackMuted);
@@ -264,7 +396,7 @@ function RoomContent({
         onFloorUpdate([]);
       }
     };
-  }, [room, resyncLocalMedia, onSyncInvites, onFloorUpdate]);
+  }, [room, hasActiveVoiceAgent, onFloorUpdate]);
 
   useEffect(() => {
     const isAgentRemote = (identity: string, metadata?: string) => {
@@ -528,6 +660,50 @@ function RoomContent({
         : Math.max(160, Math.floor((availableGridHeight - 40) / Math.min(rows, 3)));
   const isLandscape = windowWidth > windowHeight;
 
+  const renderParticipantTile = useCallback(
+    ({ item: participant }: { item: Participant }) => {
+      const bundle = trackByParticipantSid.get(participant.sid || participant.identity);
+      const screenTrackRef =
+        bundle?.screenPub && !bundle.screenPub.publication.isMuted ? bundle.screenPub : undefined;
+      const camTrackRef =
+        bundle?.camPub && !bundle.camPub.publication.isMuted ? bundle.camPub : undefined;
+      const videoTrackRef = screenTrackRef ?? camTrackRef;
+      const isScreenShare = Boolean(screenTrackRef);
+      const dims = videoTrackRef?.publication.dimensions;
+      const isPortraitTrack = Boolean(dims && dims.height > dims.width);
+      const useContainFit = isScreenShare || (isPortraitTrack && isLandscape);
+
+      const displayName = participant.name || participant.identity;
+      let isAiAgent = participant.identity.startsWith("agent:");
+      if (!isAiAgent && participant.metadata) {
+        try {
+          const meta = JSON.parse(participant.metadata) as { isAiAgent?: boolean };
+          isAiAgent = Boolean(meta?.isAiAgent);
+        } catch {
+          // Ignore invalid metadata JSON
+        }
+      }
+      const isMicEnabled = bundle?.micPub
+        ? !bundle.micPub.publication.isMuted
+        : participant.isMicrophoneEnabled;
+
+      return (
+        <ParticipantTile
+          videoTrackRef={videoTrackRef}
+          isScreenShare={isScreenShare}
+          useContainFit={useContainFit}
+          tileHeight={computedTileHeight}
+          isSpeaking={participant.isSpeaking}
+          isMicEnabled={isMicEnabled}
+          displayName={displayName}
+          isLocal={participant.isLocal}
+          isAiAgent={isAiAgent}
+        />
+      );
+    },
+    [trackByParticipantSid, computedTileHeight, isLandscape],
+  );
+
   return (
     <View style={styles.roomContainer}>
       <View style={styles.roomHeader}>
@@ -617,90 +793,7 @@ function RoomContent({
         numColumns={numColumns}
         key={`cols-${numColumns}`}
         contentContainerStyle={styles.gridContent}
-        renderItem={({ item: participant }) => {
-          const screenTrackRef = tracks.find(
-            (t) =>
-              isTrackReference(t) &&
-              t.participant.identity === participant.identity &&
-              t.source === Track.Source.ScreenShare &&
-              !t.publication.isMuted,
-          );
-          const camTrackRef = tracks.find(
-            (t) =>
-              isTrackReference(t) &&
-              t.participant.identity === participant.identity &&
-              t.source === Track.Source.Camera &&
-              !t.publication.isMuted,
-          );
-          const videoTrackRef = screenTrackRef ?? camTrackRef;
-
-          const isScreenShare =
-            Boolean(videoTrackRef) &&
-            isTrackReference(videoTrackRef) &&
-            videoTrackRef.source === Track.Source.ScreenShare;
-          const dims =
-            videoTrackRef && isTrackReference(videoTrackRef)
-              ? videoTrackRef.publication.dimensions
-              : undefined;
-          const isPortraitTrack = Boolean(dims && dims.height > dims.width);
-          const useContainFit = isScreenShare || (isPortraitTrack && isLandscape);
-
-          const displayName = participant.name || participant.identity;
-          let isAiAgent = false;
-          try {
-            const meta = participant.metadata ? JSON.parse(participant.metadata) : null;
-            isAiAgent = Boolean(meta?.isAiAgent);
-          } catch {
-            // Ignore
-          }
-
-          return (
-            <View
-              style={[
-                styles.tile,
-                { height: computedTileHeight },
-                participant.isSpeaking && styles.tileSpeaking,
-              ]}
-            >
-              {videoTrackRef && isTrackReference(videoTrackRef) ? (
-                <VideoTrack
-                  trackRef={videoTrackRef}
-                  style={styles.videoView}
-                  objectFit={useContainFit ? "contain" : "cover"}
-                />
-              ) : (
-                <View style={styles.tilePlaceholder}>
-                  <View
-                    style={[
-                      styles.tileAvatar,
-                      { backgroundColor: getAvatarColor(displayName) },
-                    ]}
-                  >
-                    <Text style={styles.tileAvatarText}>{getInitials(displayName)}</Text>
-                  </View>
-                </View>
-              )}
-
-              <View style={styles.tileLabel}>
-                <Text style={styles.tileName} numberOfLines={1}>
-                  {displayName}
-                  {participant.isLocal ? " (Вы)" : ""}
-                  {isScreenShare ? " • Экран" : ""}
-                </Text>
-                {isAiAgent && (
-                  <View style={styles.aiPill}>
-                    <Text style={styles.aiPillText}>ИИ</Text>
-                  </View>
-                )}
-                <Ionicons
-                  name={participant.isMicrophoneEnabled ? "mic" : "mic-off"}
-                  size={13}
-                  color={participant.isMicrophoneEnabled ? "#6ee7b7" : "#fda4af"}
-                />
-              </View>
-            </View>
-          );
-        }}
+        renderItem={renderParticipantTile}
       />
 
       <View style={styles.controlsBar}>
@@ -926,6 +1019,7 @@ export function MeetingRoomScreen({
   onMinimize,
   onExpand,
   onLeave,
+  onCallEndedRemotely,
 }: MeetingRoomScreenProps) {
   const [permissionsReady, setPermissionsReady] = useState(false);
   const [noiseMode, setNoiseMode] = useState<MobileNoiseSuppressionMode>(
@@ -974,9 +1068,14 @@ export function MeetingRoomScreen({
   const mobileAudioPlayerRef = useRef<MobileAgentAudioPlayer | null>(null);
   const onLeaveRef = useRef(onLeave);
   onLeaveRef.current = onLeave;
+  const onCallEndedRemotelyRef = useRef(onCallEndedRemotely);
+  onCallEndedRemotelyRef.current = onCallEndedRemotely;
   const startedAtRef = useRef(Date.now());
   const activeAgentRef = useRef(activeAgent);
   activeAgentRef.current = activeAgent;
+  const noiseModeRef = useRef(noiseMode);
+  noiseModeRef.current = noiseMode;
+  const wasInviteOpenRef = useRef(false);
 
   useEffect(() => {
     setMeetingTitle(callState.session.meeting.title);
@@ -991,6 +1090,17 @@ export function MeetingRoomScreen({
   const conversationId = callState.session.meeting.conversationId;
   const isHost = callState.session.meeting.isOrganizer;
 
+  const refreshTranscript = useCallback(() => {
+    void mobileApi
+      .getMeetingTranscript(serverUrl, token, callSessionId)
+      .then((res) => {
+        setTranscriptSegments(res.segments);
+        if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
+        setToolLogs(res.toolLogs);
+      })
+      .catch(() => {});
+  }, [callSessionId, serverUrl, token]);
+
   useEffect(() => {
     void mobileApi
       .getAiClientSettings(serverUrl)
@@ -1004,33 +1114,26 @@ export function MeetingRoomScreen({
       .listAgents(serverUrl, token)
       .then((res) => setAgents(res.agents))
       .catch(() => {});
-    void mobileApi
-      .getMeetingTranscript(serverUrl, token, callSessionId)
-      .then((res) => {
-        setTranscriptSegments(res.segments);
-        if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
-        setToolLogs(res.toolLogs);
-      })
-      .catch(() => {});
-  }, [callSessionId, serverUrl, token]);
+    refreshTranscript();
+  }, [refreshTranscript, serverUrl, token]);
 
   useEffect(() => {
     if (!socket) return;
     let speechBannerTimer: ReturnType<typeof setTimeout> | null = null;
+    let needsTranscriptResync = false;
     const player = new MobileAgentAudioPlayer();
     player.setMuted(agentVoiceMutedRef.current);
     mobileAudioPlayerRef.current = player;
     const leaveRoom = joinMobileConversationRoom(socket, conversationId);
 
+    const onDisconnect = () => {
+      needsTranscriptResync = true;
+    };
     const onConnect = () => {
-      void mobileApi
-        .getMeetingTranscript(serverUrl, token, callSessionId)
-        .then((res) => {
-          setTranscriptSegments(res.segments);
-          if (res.latestHeartbeat) setLatestHeartbeat(res.latestHeartbeat);
-          setToolLogs(res.toolLogs);
-        })
-        .catch(() => {});
+      if (needsTranscriptResync) {
+        needsTranscriptResync = false;
+        refreshTranscript();
+      }
     };
 
     const onAgentStatus = (ev: {
@@ -1110,10 +1213,15 @@ export function MeetingRoomScreen({
           clearTimeout(externalReconnectTimerRef.current);
           externalReconnectTimerRef.current = null;
         }
-        onLeaveRef.current();
+        if (onCallEndedRemotelyRef.current) {
+          onCallEndedRemotelyRef.current("Встреча завершена.");
+        } else {
+          onLeaveRef.current();
+        }
       }
     };
 
+    socket.on("disconnect", onDisconnect);
     socket.on("connect", onConnect);
     socket.on("meeting:agent_status", onAgentStatus);
     socket.on("meeting:transcript_segment", onSegment);
@@ -1129,6 +1237,7 @@ export function MeetingRoomScreen({
       player.stop();
       mobileAudioPlayerRef.current = null;
       leaveRoom();
+      socket.off("disconnect", onDisconnect);
       socket.off("connect", onConnect);
       socket.off("meeting:agent_status", onAgentStatus);
       socket.off("meeting:transcript_segment", onSegment);
@@ -1139,7 +1248,7 @@ export function MeetingRoomScreen({
       socket.off("meeting:recording", onRecording);
       socket.off("meeting:room_updated", onRoomUpdated);
     };
-  }, [callSessionId, conversationId, serverUrl, socket, token]);
+  }, [callSessionId, conversationId, refreshTranscript, socket]);
 
   const handleFloorUpdate = useCallback(
     (speakingIdentities: string[]) => {
@@ -1285,14 +1394,21 @@ export function MeetingRoomScreen({
     };
   }, []);
 
-  // Subscribe to live call:invite_updated events via socket
+  // Subscribe to live call:invite_updated events via socket (without duplicate mount fetch)
   useEffect(() => {
     refreshInvites();
     if (!socket) return;
 
+    let needsInvitesResync = false;
+    const handleSocketDisconnect = () => {
+      needsInvitesResync = true;
+    };
     const joinCallRoom = () => {
       socket.emit("call:join", callSessionId);
-      refreshInvites();
+      if (needsInvitesResync) {
+        needsInvitesResync = false;
+        refreshInvites();
+      }
     };
 
     const handleInviteUpdated = (payload: { callSessionId: string; invite: CallInviteDTO }) => {
@@ -1307,10 +1423,12 @@ export function MeetingRoomScreen({
     if (socket.connected) {
       socket.emit("call:join", callSessionId);
     }
+    socket.on("disconnect", handleSocketDisconnect);
     socket.on("connect", joinCallRoom);
     socket.on("call:invite_updated", handleInviteUpdated);
 
     return () => {
+      socket.off("disconnect", handleSocketDisconnect);
       socket.off("connect", joinCallRoom);
       socket.off("call:invite_updated", handleInviteUpdated);
       socket.emit("call:leave", callSessionId);
@@ -1318,23 +1436,36 @@ export function MeetingRoomScreen({
   }, [socket, callSessionId, refreshInvites]);
 
   useEffect(() => {
-    if (!inviteOpen) return;
+    if (!inviteOpen) {
+      wasInviteOpenRef.current = false;
+      return;
+    }
+    const isInitialOpen = !wasInviteOpenRef.current;
+    wasInviteOpenRef.current = true;
+    if (isInitialOpen) {
+      refreshInvites();
+    }
+
     let active = true;
     setInviteLoading(true);
-    refreshInvites();
-    mobileApi
-      .listUsers(serverUrl, token, inviteQuery.trim() || undefined)
-      .then((res) => {
-        if (active) {
-          setInviteUsers(res.users.filter((u) => u.id !== currentUserId && u.role !== "guest"));
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (active) setInviteLoading(false);
-      });
+    const delayMs = isInitialOpen ? 0 : 300;
+    const timer = setTimeout(() => {
+      mobileApi
+        .listUsers(serverUrl, token, inviteQuery.trim() || undefined)
+        .then((res) => {
+          if (active) {
+            setInviteUsers(res.users.filter((u) => u.id !== currentUserId && u.role !== "guest"));
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setInviteLoading(false);
+        });
+    }, delayMs);
+
     return () => {
       active = false;
+      clearTimeout(timer);
     };
   }, [inviteOpen, inviteQuery, serverUrl, token, currentUserId, refreshInvites]);
 
@@ -1470,7 +1601,11 @@ export function MeetingRoomScreen({
             setLkReconnectingExternal(false);
             setLkErrorBanner(null);
             leavingRef.current = true;
-            onLeave();
+            if (onCallEndedRemotelyRef.current) {
+              onCallEndedRemotelyRef.current("Встреча завершена.");
+            } else {
+              onLeaveRef.current();
+            }
             return;
           }
           setLivekitUrl(resolveLivekitUrlForDevice(serverUrl, res.session.livekit.url));
@@ -1496,7 +1631,11 @@ export function MeetingRoomScreen({
           setLkReconnectingExternal(false);
           setLkErrorBanner(null);
           leavingRef.current = true;
-          onLeave();
+          if (onCallEndedRemotelyRef.current) {
+            onCallEndedRemotelyRef.current("Встреча завершена.");
+          } else {
+            onLeaveRef.current();
+          }
           return;
         }
         setLkReconnectingExternal(false);
@@ -1512,7 +1651,7 @@ export function MeetingRoomScreen({
         externalReconnectInFlightRef.current = false;
       }
     },
-    [callSessionId, callState.directCallId, onLeave, serverUrl, token],
+    [callSessionId, callState.directCallId, serverUrl, token],
   );
 
   const handleLeaveExplicit = useCallback(() => {
@@ -1521,8 +1660,74 @@ export function MeetingRoomScreen({
       clearTimeout(externalReconnectTimerRef.current);
       externalReconnectTimerRef.current = null;
     }
-    onLeave();
-  }, [onLeave]);
+    onLeaveRef.current();
+  }, []);
+
+  const roomOptions = useMemo<RoomOptions>(
+    () => ({
+      adaptiveStream: true,
+      dynacast: true,
+      stopLocalTrackOnUnpublish: true,
+      disconnectOnPageLeave: false,
+      audioCaptureDefaults: buildMobileAudioCaptureOptions(noiseModeRef.current),
+      publishDefaults: {
+        audioPreset: AudioPresets.speech,
+        dtx: true,
+        red: true,
+        simulcast: true,
+        stopMicTrackOnMute: false,
+        videoCodec: "vp8",
+        screenShareSimulcastLayers: [],
+      },
+      reconnectPolicy: {
+        nextRetryDelayInMs: (ctx) => {
+          if (ctx.retryCount >= 6) return null;
+          return Math.min(10_000, 1000 * 2 ** ctx.retryCount);
+        },
+      },
+    }),
+    [lkReconnectKey, permissionsReady],
+  );
+
+  const roomConnectOptions = useMemo<RoomConnectOptions>(
+    () => ({
+      autoSubscribe: true,
+      maxRetries: 5,
+      peerConnectionTimeout: 25_000,
+      websocketTimeout: 20_000,
+    }),
+    [],
+  );
+
+  const handleRoomConnected = useCallback(() => {
+    externalReconnectAttemptRef.current = 0;
+    setLkReconnectingExternal(false);
+    setLkErrorBanner(null);
+  }, []);
+
+  const handleRoomDisconnected = useCallback(
+    (reason?: DisconnectReason) => {
+      if (leavingRef.current || lkReconnectKey !== activeLkKeyRef.current) return;
+      const classification = classifyMobileDisconnectReason(reason, leavingRef.current);
+      if (classification.fatal) {
+        leavingRef.current = true;
+        if (externalReconnectTimerRef.current) {
+          clearTimeout(externalReconnectTimerRef.current);
+          externalReconnectTimerRef.current = null;
+        }
+        setLkReconnectingExternal(false);
+        setLkErrorBanner(classification.message);
+        if (onCallEndedRemotelyRef.current) {
+          onCallEndedRemotelyRef.current(classification.message ?? undefined);
+        } else {
+          onLeaveRef.current();
+        }
+        return;
+      }
+      void triggerExternalReconnect(false);
+    },
+    [lkReconnectKey, triggerExternalReconnect],
+  );
 
   if (!permissionsReady) {
     if (minimized) return null;
@@ -1564,26 +1769,10 @@ export function MeetingRoomScreen({
         connect={true}
         audio={callState.initialAudio}
         video={callState.initialVideo}
-        options={{
-          adaptiveStream: true,
-          audioCaptureDefaults: buildMobileAudioCaptureOptions(noiseMode),
-          reconnectPolicy: {
-            nextRetryDelayInMs: (ctx) => {
-              if (ctx.retryCount >= 6) return null;
-              return Math.min(10_000, 1000 * 2 ** ctx.retryCount);
-            },
-          },
-        }}
-        onConnected={() => {
-          externalReconnectAttemptRef.current = 0;
-          setLkReconnectingExternal(false);
-          setLkErrorBanner(null);
-        }}
-        onDisconnected={() => {
-          if (!leavingRef.current && lkReconnectKey === activeLkKeyRef.current) {
-            void triggerExternalReconnect(false);
-          }
-        }}
+        options={roomOptions}
+        connectOptions={roomConnectOptions}
+        onConnected={handleRoomConnected}
+        onDisconnected={handleRoomDisconnected as () => void}
       >
         {!minimized && lkErrorBanner && (
           <View
@@ -1630,6 +1819,7 @@ export function MeetingRoomScreen({
           onOpenChat={() => setChatOpen(true)}
           onOpenPlushkin={() => setPlushkinOpen(true)}
           hasActiveAgent={Boolean(activeAgent)}
+          hasActiveVoiceAgent={activeAgent?.mode === "active_voice"}
           agentVoiceMuted={agentVoiceMuted}
           onFloorUpdate={handleFloorUpdate}
           onMinimize={onMinimize}

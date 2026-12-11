@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -126,6 +126,7 @@ export function AdminPanel({
   // Users state
   const [usersList, setUsersList] = useState<AdminUserDTO[]>([]);
   const [userSearch, setUserSearch] = useState("");
+  const [debouncedUserSearch, setDebouncedUserSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
   const [blockedFilter, setBlockedFilter] = useState("all");
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
@@ -144,6 +145,7 @@ export function AdminPanel({
   const [auditTotal, setAuditTotal] = useState(0);
   const [auditActionFilter, setAuditActionFilter] = useState("all");
   const [auditSearch, setAuditSearch] = useState("");
+  const [debouncedAuditSearch, setDebouncedAuditSearch] = useState("");
 
   // Agents & Webhooks state
   const [agents, setAgents] = useState<AdminAgentDTO[]>([]);
@@ -174,40 +176,90 @@ export function AdminPanel({
   const [releaseUploadProgress, setReleaseUploadProgress] = useState(0);
   const [busyReleaseId, setBusyReleaseId] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const noticeTimerRef = useRef<number | null>(null);
+  const inFlightCountRef = useRef(0);
+  const overviewSeqRef = useRef(0);
+  const usersSeqRef = useRef(0);
+  const auditSeqRef = useRef(0);
+  const webhooksSeqRef = useRef(0);
+  const releasesSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedUserSearch(userSearch);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [userSearch]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedAuditSearch(auditSearch);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [auditSearch]);
+
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
-    setTimeout(() => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
       setNotice((prev) => (prev === msg ? null : prev));
     }, 4000);
   }, []);
 
-  const loadAll = useCallback(async () => {
+  const beginRequest = useCallback(() => {
+    inFlightCountRef.current += 1;
     setLoading(true);
-    setError(null);
-    try {
-      const [ovRes, usersRes, auditRes, agentsRes, whRes, relRes] = await Promise.all([
-        api.getAdminOverview(token),
-        api.listAdminUsers(token, {
-          q: userSearch,
-          role: roleFilter,
-          blocked: blockedFilter,
-        }),
-        api.listAuditLogs(token, {
-          action: auditActionFilter,
-          q: auditSearch,
-          limit: 80,
-        }),
-        api.listAdminAgents(token),
-        api.listAdminWebhooks(token, {
-          status: webhookStatusFilter,
-          event: webhookEventFilter,
-          limit: 80,
-        }),
-        api.listAdminReleases(token).catch(() => ({ releases: [] as ClientReleaseDTO[] })),
-      ]);
+  }, []);
 
+  const endRequest = useCallback(() => {
+    inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+    if (mountedRef.current && inFlightCountRef.current === 0) {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadOverview = useCallback(async () => {
+    const seq = ++overviewSeqRef.current;
+    beginRequest();
+    try {
+      const ovRes = await api.getAdminOverview(token);
+      if (!mountedRef.current || seq !== overviewSeqRef.current) return;
       setOverview(ovRes.overview);
       setSettingsForm(ovRes.overview.settings);
+    } catch (err) {
+      if (!mountedRef.current || seq !== overviewSeqRef.current) return;
+      setError(err instanceof Error ? err.message : "Не удалось загрузить данные админ-панели");
+    } finally {
+      endRequest();
+    }
+  }, [token, beginRequest, endRequest]);
+
+  const loadUsers = useCallback(async () => {
+    const seq = ++usersSeqRef.current;
+    beginRequest();
+    setError(null);
+    try {
+      const usersRes = await api.listAdminUsers(token, {
+        q: debouncedUserSearch,
+        role: roleFilter,
+        blocked: blockedFilter,
+      });
+      if (!mountedRef.current || seq !== usersSeqRef.current) return;
       setUsersList(usersRes.users);
       setQuotaDrafts((prev) => {
         const next = { ...prev };
@@ -218,30 +270,129 @@ export function AdminPanel({
         }
         return next;
       });
+    } catch (err) {
+      if (!mountedRef.current || seq !== usersSeqRef.current) return;
+      setError(err instanceof Error ? err.message : "Не удалось загрузить список пользователей");
+    } finally {
+      endRequest();
+    }
+  }, [token, debouncedUserSearch, roleFilter, blockedFilter, beginRequest, endRequest]);
+
+  const loadAudit = useCallback(async () => {
+    const seq = ++auditSeqRef.current;
+    beginRequest();
+    setError(null);
+    try {
+      const auditRes = await api.listAuditLogs(token, {
+        action: auditActionFilter,
+        q: debouncedAuditSearch,
+        limit: 80,
+      });
+      if (!mountedRef.current || seq !== auditSeqRef.current) return;
       setAuditLogs(auditRes.logs);
       setAuditTotal(auditRes.total);
+    } catch (err) {
+      if (!mountedRef.current || seq !== auditSeqRef.current) return;
+      setError(err instanceof Error ? err.message : "Не удалось загрузить журнал аудита");
+    } finally {
+      endRequest();
+    }
+  }, [token, auditActionFilter, debouncedAuditSearch, beginRequest, endRequest]);
+
+  const loadWebhooks = useCallback(async () => {
+    const seq = ++webhooksSeqRef.current;
+    beginRequest();
+    setError(null);
+    try {
+      const [agentsRes, whRes] = await Promise.all([
+        api.listAdminAgents(token),
+        api.listAdminWebhooks(token, {
+          status: webhookStatusFilter,
+          event: webhookEventFilter,
+          limit: 80,
+        }),
+      ]);
+      if (!mountedRef.current || seq !== webhooksSeqRef.current) return;
       setAgents(agentsRes.agents);
       setDeliveries(whRes.deliveries);
-      setReleases(relRes.releases);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось загрузить данные админ-панели");
+      if (!mountedRef.current || seq !== webhooksSeqRef.current) return;
+      setError(err instanceof Error ? err.message : "Не удалось загрузить агентов и webhooks");
     } finally {
-      setLoading(false);
+      endRequest();
     }
-  }, [
-    token,
-    userSearch,
-    roleFilter,
-    blockedFilter,
-    auditActionFilter,
-    auditSearch,
-    webhookStatusFilter,
-    webhookEventFilter,
-  ]);
+  }, [token, webhookStatusFilter, webhookEventFilter, beginRequest, endRequest]);
+
+  const loadReleases = useCallback(async () => {
+    const seq = ++releasesSeqRef.current;
+    beginRequest();
+    setError(null);
+    try {
+      const relRes = await api
+        .listAdminReleases(token)
+        .catch(() => ({ releases: [] as ClientReleaseDTO[] }));
+      if (!mountedRef.current || seq !== releasesSeqRef.current) return;
+      setReleases(relRes.releases);
+    } finally {
+      endRequest();
+    }
+  }, [token, beginRequest, endRequest]);
+
+  const loadActiveTab = useCallback(
+    async (includeOverview = false) => {
+      const tasks: Array<Promise<void>> = [];
+      if (includeOverview) {
+        tasks.push(loadOverview());
+      }
+      if (activeTab === "users") {
+        tasks.push(loadUsers());
+      } else if (activeTab === "audit") {
+        tasks.push(loadAudit());
+      } else if (activeTab === "webhooks") {
+        tasks.push(loadWebhooks());
+      } else if (activeTab === "releases") {
+        tasks.push(loadReleases());
+      } else if (activeTab === "quotas" && !includeOverview) {
+        tasks.push(loadOverview());
+      }
+      await Promise.all(tasks);
+    },
+    [activeTab, loadOverview, loadUsers, loadAudit, loadWebhooks, loadReleases],
+  );
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (activeTab === "users") {
+      void loadUsers();
+    }
+  }, [activeTab, loadUsers]);
+
+  useEffect(() => {
+    if (activeTab === "audit") {
+      void loadAudit();
+    }
+  }, [activeTab, loadAudit]);
+
+  useEffect(() => {
+    if (activeTab === "webhooks") {
+      void loadWebhooks();
+    }
+  }, [activeTab, loadWebhooks]);
+
+  useEffect(() => {
+    if (activeTab === "releases") {
+      void loadReleases();
+    }
+  }, [activeTab, loadReleases]);
+
+  useEffect(() => {
+    if (activeTab === "quotas" && !settingsForm) {
+      void loadOverview();
+    }
+  }, [activeTab, settingsForm, loadOverview]);
 
   const handleChangeRole = async (u: AdminUserDTO, nextRole: "admin" | "employee" | "guest") => {
     if (u.role === nextRole) return;
@@ -251,7 +402,7 @@ export function AdminPanel({
       await api.updateAdminUser(token, u.id, { role: nextRole });
       showNotice(`Роль ${u.displayName} изменена на «${ROLE_LABELS[nextRole]}»`);
       onUsersChanged?.();
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось изменить роль");
     } finally {
@@ -272,7 +423,7 @@ export function AdminPanel({
       setBlockModalUser(null);
       setBlockReason("");
       onUsersChanged?.();
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось заблокировать пользователя");
     } finally {
@@ -287,7 +438,7 @@ export function AdminPanel({
       await api.updateAdminUser(token, u.id, { isBlocked: false, blockedReason: null });
       showNotice(`Пользователь ${u.displayName} разблокирован`);
       onUsersChanged?.();
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось разблокировать пользователя");
     } finally {
@@ -311,7 +462,7 @@ export function AdminPanel({
           ? `Для ${u.displayName} восстановлена системная квота`
           : `Для ${u.displayName} установлена квота ${parsed} МБ`,
       );
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось обновить квоту пользователя");
     } finally {
@@ -332,7 +483,7 @@ export function AdminPanel({
       showNotice(`Пароль для ${resetModalUser.displayName} обновлён`);
       setResetModalUser(null);
       setResetPasswordValue("");
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось сбросить пароль");
     } finally {
@@ -355,7 +506,7 @@ export function AdminPanel({
       });
       setSettingsForm(res.settings);
       showNotice("Системные квоты и политики сохранены");
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось сохранить настройки");
     } finally {
@@ -368,7 +519,7 @@ export function AdminPanel({
     try {
       await api.updateAdminAgent(token, agent.id, { enabled: !agent.enabled });
       showNotice(`ИИ-агент «${agent.displayName}» ${agent.enabled ? "отключен" : "включен"}`);
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось обновить ИИ-агента");
     }
@@ -379,7 +530,7 @@ export function AdminPanel({
     try {
       await api.deleteAdminAgent(token, agent.id);
       showNotice(`ИИ-агент «${agent.displayName}» удалён`);
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось удалить ИИ-агента");
     }
@@ -411,7 +562,7 @@ export function AdminPanel({
       setNewAgentSecret("");
       setNewAgentOpen(false);
       showNotice("ИИ-агент зарегистрирован");
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось зарегистрировать ИИ-агента");
     } finally {
@@ -429,7 +580,7 @@ export function AdminPanel({
       } else {
         setError(`Повторная доставка завершилась ошибкой: ${res.error ?? `HTTP ${res.status}`}`);
       }
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось повторить доставку вебхука");
     } finally {
@@ -491,7 +642,7 @@ export function AdminPanel({
       setReleaseFile(null);
       setReleaseNotes("");
       setReleaseUploadProgress(0);
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось опубликовать релиз");
     } finally {
@@ -509,7 +660,7 @@ export function AdminPanel({
           ? `Релиз v${rel.version} отключён (откат)`
           : `Релиз v${rel.version} активирован`,
       );
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось обновить статус релиза");
     } finally {
@@ -523,7 +674,7 @@ export function AdminPanel({
     try {
       await api.deleteAdminRelease(token, rel.id);
       showNotice(`Релиз ${rel.fileName} удалён`);
-      await loadAll();
+      await loadActiveTab(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось удалить релиз");
     } finally {
@@ -561,7 +712,7 @@ export function AdminPanel({
         <button
           type="button"
           data-testid="admin-refresh-btn"
-          onClick={() => void loadAll()}
+          onClick={() => void loadActiveTab(true)}
           disabled={loading}
           className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#242f3d] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2c394a] disabled:opacity-50 transition"
         >

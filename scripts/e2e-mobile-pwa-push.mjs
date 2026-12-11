@@ -98,7 +98,7 @@ async function main() {
   const bobUser = bobReg.data.user;
 
   // Create push subscription for Alice
-  const fakeEndpoint = `https://push.example.invalid/sub/${tag}`;
+  const fakeEndpoint = `https://example.com/sub/${tag}`;
   const subCreate = await apiJson("/api/v1/push/subscriptions", {
     method: "POST",
     token: aliceToken,
@@ -132,7 +132,7 @@ async function main() {
   assert(subPatch.data.subscription.privacyHideContent === true, "privacyHideContent must be true");
   assert(subPatch.data.subscription.notifyMail === false, "notifyMail must be false");
 
-  // Trigger test push (endpoint is .invalid so delivery will fail cleanly without crashing API)
+  // Trigger test push (example.com returns 405 on POST so delivery fails cleanly without removing subscription)
   const testPush = await apiJson("/api/v1/push/test", { method: "POST", token: aliceToken });
   assert(testPush.ok && testPush.data.result.attempted === 1, "test push attempted=1");
 

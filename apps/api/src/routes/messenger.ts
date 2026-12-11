@@ -25,7 +25,7 @@ import {
   type PublicUser,
   type UserRole,
 } from "@lsm/shared";
-import { db } from "../db/index.js";
+import { db, pool } from "../db/index.js";
 import { sendNewMessagePush } from "../services/web-push.js";
 import {
   callSessions,
@@ -336,6 +336,175 @@ export async function buildConversationSummary(
   };
 }
 
+export async function buildConversationSummariesBatch(
+  conversationIds: string[],
+  currentUserId: string,
+): Promise<ConversationSummaryDTO[]> {
+  const orderedIds = Array.from(new Set(conversationIds));
+  if (orderedIds.length === 0) {
+    return [];
+  }
+
+  const [convRows, memberAggRows, myMemberRows, dmPeerRows, latestRes, unreadRes] =
+    await Promise.all([
+      db.select().from(conversations).where(inArray(conversations.id, orderedIds)),
+      db
+        .select({
+          conversationId: conversationMembers.conversationId,
+          memberCount: sql<number>`count(*)::int`,
+          hasExternalMember: sql<boolean>`coalesce(bool_or(${users.role} = 'guest'), false)`,
+        })
+        .from(conversationMembers)
+        .innerJoin(users, eq(conversationMembers.userId, users.id))
+        .where(inArray(conversationMembers.conversationId, orderedIds))
+        .groupBy(conversationMembers.conversationId),
+      db
+        .select({
+          conversationId: conversationMembers.conversationId,
+          role: conversationMembers.role,
+          isPinned: conversationMembers.isPinned,
+          pinOrder: conversationMembers.pinOrder,
+        })
+        .from(conversationMembers)
+        .where(
+          and(
+            inArray(conversationMembers.conversationId, orderedIds),
+            eq(conversationMembers.userId, currentUserId),
+          ),
+        ),
+      db
+        .select({
+          conversationId: conversationMembers.conversationId,
+          userId: conversationMembers.userId,
+          email: users.email,
+          displayName: users.displayName,
+          avatarUrl: users.avatarUrl,
+          userRole: users.role,
+          authProvider: users.authProvider,
+          tags: users.tags,
+        })
+        .from(conversationMembers)
+        .innerJoin(conversations, eq(conversationMembers.conversationId, conversations.id))
+        .innerJoin(users, eq(conversationMembers.userId, users.id))
+        .where(
+          and(
+            inArray(conversationMembers.conversationId, orderedIds),
+            eq(conversations.type, "dm"),
+            ne(conversationMembers.userId, currentUserId),
+          ),
+        )
+        .orderBy(asc(conversationMembers.joinedAt)),
+      pool.query<{
+        conversationId: string;
+        id: string;
+        senderName: string;
+        content: string;
+        type: ChatMessageDTO["type"];
+        createdAt: Date | string;
+      }>(
+        `SELECT DISTINCT ON (m.conversation_id)
+           m.conversation_id AS "conversationId",
+           m.id,
+           m.sender_name AS "senderName",
+           m.content,
+           m.type,
+           m.created_at AS "createdAt"
+         FROM messages m
+         WHERE m.conversation_id = ANY($1::uuid[])
+         ORDER BY m.conversation_id, m.created_at DESC, m.id DESC`,
+        [orderedIds],
+      ),
+      pool.query<{
+        conversationId: string;
+        unreadCount: number;
+      }>(
+        `SELECT
+           m.conversation_id AS "conversationId",
+           COUNT(*)::int AS "unreadCount"
+         FROM conversation_members cm
+         INNER JOIN messages m
+           ON m.conversation_id = cm.conversation_id
+          AND m.created_at > cm.last_read_at
+          AND (m.sender_id IS NULL OR m.sender_id <> $2::uuid)
+         WHERE cm.user_id = $2::uuid
+           AND cm.conversation_id = ANY($1::uuid[])
+         GROUP BY m.conversation_id`,
+        [orderedIds, currentUserId],
+      ),
+    ]);
+
+  const convById = new Map(convRows.map((c) => [c.id, c]));
+  const aggByConvId = new Map(memberAggRows.map((a) => [a.conversationId, a]));
+  const myMemberByConvId = new Map(myMemberRows.map((m) => [m.conversationId, m]));
+  const peerByConvId = new Map<string, PublicUser>();
+  for (const row of dmPeerRows) {
+    if (!peerByConvId.has(row.conversationId)) {
+      peerByConvId.set(
+        row.conversationId,
+        toPublicUser({
+          id: row.userId,
+          email: row.email,
+          displayName: row.displayName,
+          avatarUrl: row.avatarUrl,
+          role: row.userRole,
+          authProvider: row.authProvider,
+          tags: row.tags,
+        }),
+      );
+    }
+  }
+  const latestByConvId = new Map(latestRes.rows.map((r) => [r.conversationId, r]));
+  const unreadByConvId = new Map(unreadRes.rows.map((r) => [r.conversationId, Number(r.unreadCount ?? 0)]));
+
+  const result: ConversationSummaryDTO[] = [];
+  for (const convId of orderedIds) {
+    const conv = convById.get(convId);
+    if (!conv) continue;
+
+    const agg = aggByConvId.get(convId);
+    const myMember = myMemberByConvId.get(convId) ?? null;
+    const peerUser = conv.type === "dm" ? (peerByConvId.get(convId) ?? null) : null;
+    const latest = latestByConvId.get(convId) ?? null;
+
+    const title =
+      conv.type === "dm"
+        ? peerUser?.displayName || conv.title || "Личный чат"
+        : conv.title || (conv.type === "channel" ? "Канал" : conv.type === "group" ? "Группа" : "Встреча");
+
+    result.push({
+      id: conv.id,
+      type: conv.type,
+      title,
+      description: conv.description,
+      isBroadcast: conv.isBroadcast,
+      isPublic: conv.isPublic,
+      isExternalAllowed: conv.isExternalAllowed,
+      hasExternalMember: Boolean(agg?.hasExternalMember),
+      myRole: myMember?.role ?? null,
+      memberCount: Number(agg?.memberCount ?? 0),
+      isPinned: Boolean(myMember?.isPinned),
+      pinOrder: myMember?.isPinned ? (myMember.pinOrder ?? 0) : null,
+      unreadCount: myMember ? (unreadByConvId.get(convId) ?? 0) : 0,
+      peerUser,
+      lastMessage: latest
+        ? {
+            id: latest.id,
+            senderName: latest.senderName,
+            content: latest.content,
+            type: latest.type,
+            createdAt:
+              latest.createdAt instanceof Date
+                ? latest.createdAt.toISOString()
+                : new Date(latest.createdAt).toISOString(),
+          }
+        : null,
+      createdAt: conv.createdAt.toISOString(),
+    });
+  }
+
+  return result;
+}
+
 function formatMessageNotificationPreview(message: ChatMessageDTO): string {
   switch (message.type) {
     case "sticker":
@@ -350,6 +519,39 @@ function formatMessageNotificationPreview(message: ChatMessageDTO): string {
     default:
       return (message.content || "").slice(0, 140);
   }
+}
+
+type ConversationUpdatedHint = {
+  conversationId: string;
+  reason?: "message" | "read" | "pin" | "members" | "created" | "updated";
+  lastMessage?: ConversationSummaryDTO["lastMessage"];
+  senderId?: string | null;
+  unreadCount?: number;
+  isPinned?: boolean;
+  pinOrder?: number | null;
+};
+
+function emitConversationUpdated(
+  io: NonNullable<ReturnType<typeof getSocketServer>>,
+  userId: string,
+  payload: ConversationUpdatedHint,
+): void {
+  io.to(`user:${userId}`).emit("conversation:updated", payload);
+}
+
+function emitConversationMembersUpdated(
+  io: NonNullable<ReturnType<typeof getSocketServer>>,
+  room: string,
+  payload: {
+    conversationId: string;
+    action?: "added" | "removed" | "role_changed" | "joined";
+    userIds?: string[];
+  },
+): void {
+  const emitter = io.to(room) as unknown as {
+    emit: (event: string, data: typeof payload) => void;
+  };
+  emitter.emit("conversation:members_updated", payload);
 }
 
 export async function markSenderReadAndNotifyNewMessage(
@@ -388,10 +590,24 @@ export async function markSenderReadAndNotifyNewMessage(
     conv.type === "dm"
       ? message.senderName
       : conv.title || (conv.type === "channel" ? "Канал" : conv.type === "group" ? "Группа" : "Встреча");
+  const lastMessageHint: ConversationSummaryDTO["lastMessage"] = {
+    id: message.id,
+    senderName: message.senderName,
+    content: message.content,
+    type: message.type,
+    createdAt: message.createdAt,
+  };
 
   const pushRecipients: string[] = [];
   for (const row of memberRows) {
-    io?.to(`user:${row.userId}`).emit("conversation:updated", { conversationId });
+    if (io) {
+      emitConversationUpdated(io, row.userId, {
+        conversationId,
+        reason: "message",
+        lastMessage: lastMessageHint,
+        senderId: message.senderId,
+      });
+    }
     if (conv.type !== "meeting" && row.userId !== message.senderId) {
       pushRecipients.push(row.userId);
       io?.to(`user:${row.userId}`).emit("conversation:message_notify", {
@@ -419,7 +635,15 @@ export async function markSenderReadAndNotifyNewMessage(
   }
 }
 
-export async function notifyConversationMembers(conversationId: string): Promise<void> {
+export async function notifyConversationMembers(
+  conversationId: string,
+  options?: {
+    membersUpdated?: boolean;
+    action?: "added" | "removed" | "role_changed" | "joined";
+    userIds?: string[];
+    extraUserIds?: string[];
+  },
+): Promise<void> {
   const io = getSocketServer();
   if (!io) return;
 
@@ -428,8 +652,35 @@ export async function notifyConversationMembers(conversationId: string): Promise
     .from(conversationMembers)
     .where(eq(conversationMembers.conversationId, conversationId));
 
-  for (const row of rows) {
-    io.to(`user:${row.userId}`).emit("conversation:updated", { conversationId });
+  const targetUserIds = new Set(rows.map((row) => row.userId));
+  if (options?.extraUserIds) {
+    for (const userId of options.extraUserIds) {
+      targetUserIds.add(userId);
+    }
+  }
+
+  const updatePayload: ConversationUpdatedHint = {
+    conversationId,
+    ...(options?.membersUpdated ? { reason: "members" } : {}),
+  };
+
+  const membersPayload = options?.membersUpdated
+    ? {
+        conversationId,
+        ...(options.action ? { action: options.action } : {}),
+        ...(options.userIds ? { userIds: options.userIds } : {}),
+      }
+    : null;
+
+  for (const userId of targetUserIds) {
+    emitConversationUpdated(io, userId, updatePayload);
+    if (membersPayload) {
+      emitConversationMembersUpdated(io, `user:${userId}`, membersPayload);
+    }
+  }
+
+  if (membersPayload) {
+    emitConversationMembersUpdated(io, `conversation:${conversationId}`, membersPayload);
   }
 }
 
@@ -461,6 +712,21 @@ async function listConversationMembersDto(conversationId: string): Promise<Conve
   }));
 }
 
+async function batchUpdatePinOrders(
+  updates: Array<{ id: string; pinOrder: number }>,
+): Promise<void> {
+  if (updates.length === 0) return;
+  const ids = updates.map((u) => u.id);
+  const orders = updates.map((u) => u.pinOrder);
+  await pool.query(
+    `UPDATE conversation_members AS cm
+     SET pin_order = v.pin_order
+     FROM UNNEST($1::uuid[], $2::int[]) AS v(id, pin_order)
+     WHERE cm.id = v.id`,
+    [ids, orders],
+  );
+}
+
 export async function registerMessengerRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Querystring: { q?: string; tag?: string } }>("/api/v1/users", async (request, reply) => {
     const auth = await requireUser(request, reply);
@@ -472,48 +738,92 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         .send({ error: "Каталог сотрудников недоступен внешним пользователям" });
     }
 
-    const rows = await db
-      .select()
-      .from(users)
-      .where(inArray(users.role, ["admin", "employee"]))
-      .orderBy(asc(users.displayName));
+    const tagFilter = request.query.tag?.trim().toLowerCase() || "";
+    const needle = request.query.q?.trim().toLowerCase() || "";
+
+    const conditions = [inArray(users.role, ["admin", "employee"])];
+    if (tagFilter) {
+      conditions.push(
+        sql`EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(${users.tags}) = 'array' THEN ${users.tags} ELSE '[]'::jsonb END
+          ) AS t(tag)
+          WHERE lower(btrim(t.tag)) = ${tagFilter}
+        )`,
+      );
+    }
+    if (needle) {
+      conditions.push(
+        sql`(
+          strpos(lower(${users.displayName}), ${needle}) > 0
+          OR strpos(lower(coalesce(${users.email}, '')), ${needle}) > 0
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(${users.tags}) = 'array' THEN ${users.tags} ELSE '[]'::jsonb END
+            ) AS t(tag)
+            WHERE strpos(lower(t.tag), ${needle}) > 0
+          )
+        )`,
+      );
+    }
+
+    const userSelect = {
+      id: users.id,
+      email: users.email,
+      displayName: users.displayName,
+      avatarUrl: users.avatarUrl,
+      role: users.role,
+      authProvider: users.authProvider,
+      tags: users.tags,
+    };
+
+    const [rows, tagRows] = await Promise.all([
+      db
+        .select(userSelect)
+        .from(users)
+        .where(and(...conditions))
+        .orderBy(asc(users.displayName)),
+      tagFilter || needle
+        ? pool.query<{ tag: string }>(
+            `SELECT DISTINCT btrim(t.tag) AS tag
+             FROM users u,
+             LATERAL jsonb_array_elements_text(
+               CASE WHEN jsonb_typeof(u.tags) = 'array' THEN u.tags ELSE '[]'::jsonb END
+             ) AS t(tag)
+             WHERE u.role IN ('admin', 'employee')
+               AND btrim(t.tag) <> ''`,
+          )
+        : Promise.resolve(null),
+    ]);
 
     const tagMap = new Map<string, string>();
-    for (const row of rows) {
-      if (!Array.isArray(row.tags)) continue;
-      for (const rawTag of row.tags) {
-        const clean = rawTag.trim();
+    if (tagRows) {
+      for (const row of tagRows.rows) {
+        const clean = row.tag.trim();
         if (!clean) continue;
         const key = clean.toLowerCase();
         if (!tagMap.has(key)) {
           tagMap.set(key, clean);
         }
       }
+    } else {
+      for (const row of rows) {
+        if (!Array.isArray(row.tags)) continue;
+        for (const rawTag of row.tags) {
+          const clean = rawTag.trim();
+          if (!clean) continue;
+          const key = clean.toLowerCase();
+          if (!tagMap.has(key)) {
+            tagMap.set(key, clean);
+          }
+        }
+      }
     }
     const availableTags = Array.from(tagMap.values()).sort((a, b) => a.localeCompare(b, "ru"));
 
-    const tagFilter = request.query.tag?.trim().toLowerCase();
-    const needle = request.query.q?.trim().toLowerCase();
-
-    const filtered = rows.filter((row) => {
-      if (tagFilter) {
-        const hasTag =
-          Array.isArray(row.tags) && row.tags.some((t) => t.trim().toLowerCase() === tagFilter);
-        if (!hasTag) return false;
-      }
-
-      if (needle) {
-        const matchesName = row.displayName.toLowerCase().includes(needle);
-        const matchesEmail = row.email?.toLowerCase().includes(needle) ?? false;
-        const matchesTag =
-          Array.isArray(row.tags) && row.tags.some((t) => t.toLowerCase().includes(needle));
-        if (!matchesName && !matchesEmail && !matchesTag) return false;
-      }
-
-      return true;
-    });
-
-    return reply.send({ users: filtered.map(toPublicUser), availableTags });
+    return reply.send({ users: rows.map(toPublicUser), availableTags });
   });
 
   app.patch<{ Params: { id: string } }>("/api/v1/users/:id/tags", async (request, reply) => {
@@ -664,11 +974,10 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         ),
       );
 
-    const summaries = (
-      await Promise.all(
-        memberConvs.map((row) => buildConversationSummary(row.conversationId, auth.sub)),
-      )
-    ).filter((item): item is ConversationSummaryDTO => item !== null);
+    const summaries = await buildConversationSummariesBatch(
+      memberConvs.map((row) => row.conversationId),
+      auth.sub,
+    );
 
     summaries.sort((a, b) => {
       if (a.isPinned !== b.isPinned) {
@@ -703,11 +1012,10 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
       .where(and(eq(conversations.type, "channel"), eq(conversations.isPublic, true)))
       .orderBy(desc(conversations.createdAt));
 
-    const channels = (
-      await Promise.all(
-        publicChannels.map((row) => buildConversationSummary(row.id, auth.sub)),
-      )
-    ).filter((item): item is ConversationSummaryDTO => item !== null);
+    const channels = await buildConversationSummariesBatch(
+      publicChannels.map((row) => row.id),
+      auth.sub,
+    );
 
     return reply.send({ channels });
   });
@@ -1174,7 +1482,11 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
       })
       .onConflictDoNothing();
 
-    await notifyConversationMembers(conv.id);
+    await notifyConversationMembers(conv.id, {
+      membersUpdated: true,
+      action: "joined",
+      userIds: [auth.sub],
+    });
 
     const summary = await buildConversationSummary(conv.id, auth.sub);
     return reply.send({ conversation: summary });
@@ -1245,7 +1557,11 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         )
         .onConflictDoNothing();
 
-      await notifyConversationMembers(access.conversation.id);
+      await notifyConversationMembers(access.conversation.id, {
+        membersUpdated: true,
+        action: "added",
+        userIds: targetUsers.map((user) => user.id),
+      });
 
       const members = await listConversationMembersDto(access.conversation.id);
       return reply.send({ members });
@@ -1318,7 +1634,11 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         .set({ role: parsed.data.role })
         .where(eq(conversationMembers.id, targetMember.id));
 
-      await notifyConversationMembers(access.conversation.id);
+      await notifyConversationMembers(access.conversation.id, {
+        membersUpdated: true,
+        action: "role_changed",
+        userIds: [request.params.userId],
+      });
       return reply.send({ ok: true });
     },
   );
@@ -1378,9 +1698,11 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
 
       const io = getSocketServer();
       io?.in(`user:${request.params.userId}`).socketsLeave(`conversation:${access.conversation.id}`);
-      await notifyConversationMembers(access.conversation.id);
-      io?.to(`user:${request.params.userId}`).emit("conversation:updated", {
-        conversationId: access.conversation.id,
+      await notifyConversationMembers(access.conversation.id, {
+        membersUpdated: true,
+        action: "removed",
+        userIds: [request.params.userId],
+        extraUserIds: [request.params.userId],
       });
 
       return reply.send({ ok: true });
@@ -1451,20 +1773,25 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
         .where(eq(conversationMembers.id, membership.id));
 
       const remaining = pinnedRows.filter((row) => row.id !== membership.id);
+      const pinUpdates: Array<{ id: string; pinOrder: number }> = [];
       for (let i = 0; i < remaining.length; i += 1) {
         const row = remaining[i]!;
         if (row.pinOrder !== i) {
-          await db
-            .update(conversationMembers)
-            .set({ pinOrder: i })
-            .where(eq(conversationMembers.id, row.id));
+          pinUpdates.push({ id: row.id, pinOrder: i });
         }
       }
+      await batchUpdatePinOrders(pinUpdates);
     }
 
-    getSocketServer()
-      ?.to(`user:${auth.sub}`)
-      .emit("conversation:updated", { conversationId: access.conversation.id });
+    const io = getSocketServer();
+    if (io) {
+      emitConversationUpdated(io, auth.sub, {
+        conversationId: access.conversation.id,
+        reason: "pin",
+        isPinned: parsed.data.pinned,
+        pinOrder: nextPinOrder,
+      });
+    }
 
     return reply.send({ ok: true, isPinned: parsed.data.pinned, pinOrder: nextPinOrder });
   });
@@ -1505,20 +1832,23 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
       }
     }
 
+    const pinUpdates: Array<{ id: string; pinOrder: number }> = [];
     for (let i = 0; i < orderedIds.length; i += 1) {
       const convId = orderedIds[i]!;
       const row = byConvId.get(convId);
       if (row && row.pinOrder !== i) {
-        await db
-          .update(conversationMembers)
-          .set({ pinOrder: i })
-          .where(eq(conversationMembers.id, row.id));
+        pinUpdates.push({ id: row.id, pinOrder: i });
       }
     }
+    await batchUpdatePinOrders(pinUpdates);
 
-    getSocketServer()
-      ?.to(`user:${auth.sub}`)
-      .emit("conversation:updated", { conversationId: orderedIds[0] ?? "" });
+    const io = getSocketServer();
+    if (io) {
+      emitConversationUpdated(io, auth.sub, {
+        conversationId: orderedIds[0] ?? "",
+        reason: "pin",
+      });
+    }
 
     return reply.send({ ok: true, orderedIds });
   });
@@ -1545,9 +1875,14 @@ export async function registerMessengerRoutes(app: FastifyInstance): Promise<voi
           ),
         );
 
-      getSocketServer()
-        ?.to(`user:${auth.sub}`)
-        .emit("conversation:updated", { conversationId: access.conversation.id });
+      const io = getSocketServer();
+      if (io) {
+        emitConversationUpdated(io, auth.sub, {
+          conversationId: access.conversation.id,
+          reason: "read",
+          unreadCount: 0,
+        });
+      }
 
       return reply.send({ ok: true, lastReadAt: now.toISOString() });
     },

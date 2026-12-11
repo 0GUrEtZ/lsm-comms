@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import Constants, { ExecutionEnvironment } from "expo-constants";
+import * as Notifications from "expo-notifications";
 import { Ionicons } from "@expo/vector-icons";
 import { MobileAgentAudioPlayer } from "../agentAudio";
 import { mobileApi } from "../api";
@@ -173,16 +175,109 @@ export function SettingsScreen({
     setBusy(true);
     setStatusMsg(null);
     try {
-      const ok = await mobileApi.registerDeviceToken(serverUrl, token, {
-        platform: "android_fcm",
-        token: `rn-android-${user.id}`,
-        deviceLabel: "Android Mobile App",
-        appVersion,
-      });
+      if (Platform.OS === "android") {
+        await Notifications.setNotificationChannelAsync("default", {
+          name: "LSM.Comms",
+          importance: Notifications.AndroidImportance.MAX,
+        }).catch(() => {});
+      }
+
+      const isPermGranted = (perms: Notifications.NotificationPermissionsStatus) =>
+        perms.granted ||
+        perms.status === "granted" ||
+        perms.ios?.status === Notifications.IosAuthorizationStatus.PROVISIONAL;
+
+      let perms = await Notifications.getPermissionsAsync();
+      if (!isPermGranted(perms)) {
+        perms = await Notifications.requestPermissionsAsync({
+          ios: {
+            allowAlert: true,
+            allowBadge: true,
+            allowSound: true,
+          },
+        });
+      }
+
+      if (!isPermGranted(perms)) {
+        setStatusMsg(
+          "Разрешение на уведомления не выдано. Включите их в настройках системы.",
+        );
+        return;
+      }
+
+      const platform: "android_fcm" | "ios_apns" =
+        Platform.OS === "ios" ? "ios_apns" : "android_fcm";
+      const baseDeviceLabel = Platform.OS === "ios" ? "iOS Mobile App" : "Android Mobile App";
+      const isExpoGoOrDev =
+        __DEV__ || Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
+
+      let resolvedToken: string | null = null;
+      let tokenKind = "";
+      let pushErrorReason = "";
+
+      try {
+        const devicePush = await Notifications.getDevicePushTokenAsync();
+        if (typeof devicePush?.data === "string" && devicePush.data.trim().length >= 8) {
+          resolvedToken = devicePush.data.trim();
+          tokenKind = Platform.OS === "ios" ? "APNs" : "FCM";
+        }
+      } catch (err) {
+        pushErrorReason = err instanceof Error ? err.message : "device push unavailable";
+      }
+
+      if (!resolvedToken) {
+        try {
+          const extra = Constants.expoConfig?.extra as
+            | { eas?: { projectId?: string } }
+            | undefined;
+          const projectId = extra?.eas?.projectId ?? Constants.easConfig?.projectId;
+          const expoPush = await Notifications.getExpoPushTokenAsync(
+            projectId ? { projectId } : undefined,
+          );
+          if (typeof expoPush?.data === "string" && expoPush.data.trim().length >= 8) {
+            resolvedToken = expoPush.data.trim();
+            tokenKind = "Expo Push";
+          }
+        } catch (err) {
+          if (!pushErrorReason) {
+            pushErrorReason = err instanceof Error ? err.message : "expo push unavailable";
+          }
+        }
+      }
+
+      if (resolvedToken) {
+        const ok = await mobileApi.registerDeviceToken(serverUrl, token, {
+          platform,
+          token: resolvedToken,
+          deviceLabel: baseDeviceLabel,
+          appVersion,
+        });
+        setStatusMsg(
+          ok
+            ? `Устройство зарегистрировано на сервере (${tokenKind}).`
+            : "Сервер пока без эндпоинта /api/v1/devices/token (используется WebSocket).",
+        );
+        return;
+      }
+
+      if (isExpoGoOrDev) {
+        const fallbackToken = `dev-fallback-${Platform.OS}-${user.id}`;
+        const ok = await mobileApi.registerDeviceToken(serverUrl, token, {
+          platform,
+          token: fallbackToken,
+          deviceLabel: `${baseDeviceLabel} [dev-fallback]`,
+          appVersion,
+        });
+        setStatusMsg(
+          ok
+            ? `Push-токен ОС не получен (${pushErrorReason || "dev/Expo Go"}). Зарегистрирован временный dev-fallback — вызовы доставляются через WebSocket.`
+            : "Push-токен недоступен в dev/Expo Go; сервер без /api/v1/devices/token (используется WebSocket).",
+        );
+        return;
+      }
+
       setStatusMsg(
-        ok
-          ? "Устройство зарегистрировано на сервере."
-          : "Сервер пока без эндпоинта /api/v1/devices/token (используется WebSocket).",
+        `Не удалось получить push-токен ОС (${pushErrorReason || "push credentials не настроены"}). Входящие звонки работают через WebSocket.`,
       );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Не удалось зарегистрировать устройство");

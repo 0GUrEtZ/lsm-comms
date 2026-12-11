@@ -7,6 +7,8 @@ import {
   View,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import * as Linking from "expo-linking";
+import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
@@ -46,11 +48,82 @@ import { SettingsScreen } from "./screens/SettingsScreen";
 
 type MainTab = "chats" | "contacts" | "meetings" | "settings";
 
+const KEY_CACHED_USER = "lsm_comms_cached_user_v1";
+let memoryCachedUser: string | null = null;
+
+async function getStoredUser(): Promise<PublicUser | null> {
+  let raw: string | null = null;
+  try {
+    raw = await SecureStore.getItemAsync(KEY_CACHED_USER);
+  } catch {
+    raw = memoryCachedUser;
+  }
+  if (!raw) raw = memoryCachedUser;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PublicUser>;
+    if (parsed && typeof parsed.id === "string" && typeof parsed.displayName === "string") {
+      return parsed as PublicUser;
+    }
+  } catch {
+    // Ignore corrupted cache
+  }
+  return null;
+}
+
+async function saveStoredUser(user: PublicUser | null): Promise<void> {
+  if (!user) {
+    memoryCachedUser = null;
+    try {
+      await SecureStore.deleteItemAsync(KEY_CACHED_USER);
+    } catch {
+      // Ignore
+    }
+    return;
+  }
+  const raw = JSON.stringify(user);
+  memoryCachedUser = raw;
+  try {
+    await SecureStore.setItemAsync(KEY_CACHED_USER, raw);
+  } catch {
+    // Ignore
+  }
+}
+
+function extractMeetingSlugFromUrl(rawUrl: string): string | null {
+  try {
+    const parsed = Linking.parse(rawUrl);
+    const cleanPath = (parsed.path ?? "").replace(/^\/+/, "");
+    // lsmcomms://m/<slug> parses with hostname === "m" and path === "<slug>"
+    if (parsed.hostname === "m" && cleanPath) {
+      const slug = cleanPath.split("/")[0]?.trim();
+      return slug ? decodeURIComponent(slug) : null;
+    }
+    // https://host/m/<slug>, lsmcomms:///m/<slug>, /m/<slug>, exp://.../--/m/<slug>
+    const match = cleanPath.match(/(?:^|\/)m\/([^/?#]+)/i);
+    if (match?.[1]) {
+      return decodeURIComponent(match[1].trim());
+    }
+  } catch {
+    const fallbackMatch = rawUrl.match(/(?:^|\/|:\/\/)m\/([^/?#]+)/i);
+    if (fallbackMatch?.[1]) {
+      try {
+        return decodeURIComponent(fallbackMatch[1].trim());
+      } catch {
+        return fallbackMatch[1].trim();
+      }
+    }
+  }
+  return null;
+}
+
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<PublicUser | null>(null);
+  const [offlineStartupPending, setOfflineStartupPending] = useState(false);
+  const [offlineRetryBusy, setOfflineRetryBusy] = useState(false);
 
   const [activeTab, setActiveTab] = useState<MainTab>("chats");
   const [conversations, setConversations] = useState<ConversationSummaryDTO[]>([]);
@@ -61,6 +134,9 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
 
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
+  const [activeMeetingConversation, setActiveMeetingConversation] =
+    useState<ConversationSummaryDTO | null>(null);
+  const [pendingMeetingSlug, setPendingMeetingSlug] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [isCallMinimized, setIsCallMinimized] = useState(false);
   const [incomingCall, setIncomingCall] = useState<IncomingCallPayload | null>(null);
@@ -73,6 +149,7 @@ export default function App() {
   const socketRef = useRef<Socket | null>(null);
   const activeCallRef = useRef<ActiveCallState | null>(null);
   const callRecoveryAttemptedRef = useRef(false);
+  const deepLinkJoinInFlightRef = useRef<string | null>(null);
   activeCallRef.current = activeCall;
 
   useEffect(() => {
@@ -89,9 +166,31 @@ export default function App() {
     });
   }, [activeCall]);
 
+  const signOutCleanly = useCallback(async (reasonMessage?: string) => {
+    socketRef.current?.disconnect();
+    await Promise.all([saveToken(null), saveStoredUser(null), clearActiveCallRecovery()]);
+    callRecoveryAttemptedRef.current = false;
+    setToken(null);
+    setUser(null);
+    setOfflineStartupPending(false);
+    setSelectedConversationId(null);
+    setActiveMeetingConversation(null);
+    setActiveCall(null);
+    setIsCallMinimized(false);
+    setIncomingCall(null);
+    setGlobalError(reasonMessage ?? null);
+  }, []);
+
   // Авто-восстановление активного звонка/встречи после перезапуска приложения
   useEffect(() => {
-    if (booting || !token || !user || callRecoveryAttemptedRef.current || activeCallRef.current) {
+    if (
+      booting ||
+      !token ||
+      !user ||
+      pendingMeetingSlug ||
+      callRecoveryAttemptedRef.current ||
+      activeCallRef.current
+    ) {
       return;
     }
     callRecoveryAttemptedRef.current = true;
@@ -125,39 +224,122 @@ export default function App() {
         await clearActiveCallRecovery();
       }
     });
-  }, [booting, token, user, serverUrl]);
+  }, [booting, token, user, serverUrl, pendingMeetingSlug]);
 
-  useEffect(() => {
-    let active = true;
-    async function bootstrap() {
-      const [storedUrl, storedToken] = await Promise.all([
+  const bootstrapAuth = useCallback(async () => {
+    setOfflineRetryBusy(true);
+    try {
+      const [storedUrl, storedToken, cachedUser, initialUrl] = await Promise.all([
         getStoredServerUrl(),
         getStoredToken(),
+        getStoredUser(),
+        Linking.getInitialURL().catch(() => null),
       ]);
-      if (!active) return;
       setServerUrl(storedUrl);
-      if (storedToken) {
-        try {
-          const meRes = await mobileApi.me(storedUrl, storedToken);
-          if (!active) return;
-          setToken(storedToken);
-          setUser(meRes.user);
-        } catch (err) {
-          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-            await saveToken(null);
-          } else {
-            // Transient network/offline error at startup: keep stored token and show error banner
-            setGlobalError("Нет связи с сервером — проверьте интернет и попробуйте снова.");
-          }
+      if (initialUrl) {
+        const initialSlug = extractMeetingSlugFromUrl(initialUrl);
+        if (initialSlug) {
+          callRecoveryAttemptedRef.current = true;
+          setPendingMeetingSlug((prev) => prev ?? initialSlug);
         }
       }
-      if (active) setBooting(false);
+
+      if (!storedToken) {
+        setToken(null);
+        setUser(null);
+        setOfflineStartupPending(false);
+        return;
+      }
+
+      try {
+        const meRes = await mobileApi.me(storedUrl, storedToken);
+        await saveStoredUser(meRes.user);
+        setToken(storedToken);
+        setUser(meRes.user);
+        setOfflineStartupPending(false);
+        setGlobalError(null);
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          await signOutCleanly("Сессия истекла. Войдите снова.");
+        } else {
+          // Offline / transient network error at startup: preserve saved token/session and offer explicit retry
+          setToken(storedToken);
+          setUser(cachedUser);
+          setOfflineStartupPending(true);
+        }
+      }
+    } finally {
+      setOfflineRetryBusy(false);
+      setBooting(false);
     }
-    void bootstrap();
+  }, [signOutCleanly]);
+
+  useEffect(() => {
+    void bootstrapAuth();
+  }, [bootstrapAuth]);
+
+  useEffect(() => {
+    const sub = Linking.addEventListener("url", ({ url }) => {
+      const slug = extractMeetingSlugFromUrl(url);
+      if (slug) {
+        setPendingMeetingSlug(slug);
+      }
+    });
     return () => {
-      active = false;
+      sub.remove();
     };
   }, []);
+
+  useEffect(() => {
+    if (booting || !token || !user || !pendingMeetingSlug) return;
+    const slug = pendingMeetingSlug;
+    setPendingMeetingSlug(null);
+
+    if (activeCallRef.current) {
+      if (activeCallRef.current.session.meeting.inviteSlug === slug) {
+        setIsCallMinimized(false);
+      } else {
+        setGlobalError("Сначала завершите текущий звонок, чтобы перейти во встречу по ссылке.");
+      }
+      return;
+    }
+
+    if (deepLinkJoinInFlightRef.current === slug) return;
+    deepLinkJoinInFlightRef.current = slug;
+
+    void (async () => {
+      try {
+        const info = await mobileApi.getMeetingBySlug(serverUrl, slug);
+        if (info.meeting.status === "ended") {
+          setGlobalError("Встреча уже завершена.");
+          return;
+        }
+        const joined = await mobileApi.joinMeeting(serverUrl, token, info.meeting.id);
+        await clearActiveCallRecovery();
+        setActiveCall({
+          session: joined,
+          directCallId: null,
+          directCallRinging: false,
+          initialAudio: true,
+          initialVideo: true,
+        });
+        setActiveTab("meetings");
+        setGlobalError(null);
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          await signOutCleanly("Сессия истекла. Войдите снова.");
+          return;
+        }
+        setGlobalError(
+          err instanceof Error ? err.message : "Не удалось открыть встречу по ссылке",
+        );
+      } finally {
+        if (deepLinkJoinInFlightRef.current === slug) {
+          deepLinkJoinInFlightRef.current = null;
+        }
+      }
+    })();
+  }, [booting, token, user, serverUrl, pendingMeetingSlug, signOutCleanly]);
 
   const runUpdateCheck = useCallback(
     async (targetServerUrl: string, openIfAvailable = true): Promise<MobileUpdateCheckResult | null> => {
@@ -203,21 +385,24 @@ export default function App() {
         setUsers(userRes.users);
         setMeetings(meetRes.meetings);
         setCalendarEvents(calRes.events);
+        setOfflineStartupPending(false);
         return convRes.conversations;
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          await saveToken(null);
-          setToken(null);
-          setUser(null);
+          await signOutCleanly("Сессия истекла. Войдите снова.");
           return null;
         }
-        setGlobalError(err instanceof Error ? err.message : "Ошибка обновления данных");
+        if (err instanceof ApiError) {
+          setGlobalError(err.message);
+        } else {
+          setOfflineStartupPending(true);
+        }
         return null;
       } finally {
         setRefreshing(false);
       }
     },
-    [],
+    [signOutCleanly],
   );
 
   useEffect(() => {
@@ -279,13 +464,21 @@ export default function App() {
     void refreshWorkspace(serverUrl, token);
     void syncCallsState();
 
-    const socket = connectMobileSocket(serverUrl, token);
+    const socket = connectMobileSocket(serverUrl, token, {
+      onAuthError: () => {
+        void signOutCleanly("Сессия истекла. Войдите снова.");
+      },
+    });
     socketRef.current = socket;
     setSocketInstance(socket);
 
     let hasConnectedOnce = false;
+    let convRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let meetingRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
     socket.on("connect", () => {
       setSocketConnected(true);
+      setOfflineStartupPending(false);
       if (hasConnectedOnce) {
         void refreshWorkspace(serverUrl, token);
         void syncCallsState();
@@ -295,10 +488,14 @@ export default function App() {
     socket.on("disconnect", () => setSocketConnected(false));
 
     socket.on("conversation:updated", () => {
-      void mobileApi
-        .listConversations(serverUrl, token)
-        .then((r) => setConversations(r.conversations))
-        .catch(() => {});
+      if (convRefreshTimer) clearTimeout(convRefreshTimer);
+      convRefreshTimer = setTimeout(() => {
+        convRefreshTimer = null;
+        void mobileApi
+          .listConversations(serverUrl, token)
+          .then((r) => setConversations(r.conversations))
+          .catch(() => {});
+      }, 200);
     });
 
     socket.on("folders:updated", () => {
@@ -309,10 +506,14 @@ export default function App() {
     });
 
     socket.on("meeting:updated", () => {
-      void mobileApi
-        .listMeetings(serverUrl, token)
-        .then((r) => setMeetings(r.meetings))
-        .catch(() => {});
+      if (meetingRefreshTimer) clearTimeout(meetingRefreshTimer);
+      meetingRefreshTimer = setTimeout(() => {
+        meetingRefreshTimer = null;
+        void mobileApi
+          .listMeetings(serverUrl, token)
+          .then((r) => setMeetings(r.meetings))
+          .catch(() => {});
+      }, 200);
     });
 
     socket.on("call:incoming", (payload: IncomingCallPayload) => {
@@ -347,6 +548,8 @@ export default function App() {
     });
 
     return () => {
+      if (convRefreshTimer) clearTimeout(convRefreshTimer);
+      if (meetingRefreshTimer) clearTimeout(meetingRefreshTimer);
       detachAppState();
       socket.disconnect();
       if (socketRef.current === socket) {
@@ -355,12 +558,17 @@ export default function App() {
       setSocketInstance((prev) => (prev === socket ? null : prev));
       setSocketConnected(false);
     };
-  }, [serverUrl, token, user, refreshWorkspace]);
+  }, [serverUrl, token, user, refreshWorkspace, signOutCleanly]);
 
-  const selectedConversation = useMemo(
-    () => conversations.find((c) => c.id === selectedConversationId) ?? null,
-    [conversations, selectedConversationId],
-  );
+  const selectedConversation = useMemo(() => {
+    if (!selectedConversationId) return null;
+    return (
+      conversations.find((c) => c.id === selectedConversationId) ??
+      (activeMeetingConversation?.id === selectedConversationId
+        ? activeMeetingConversation
+        : null)
+    );
+  }, [conversations, selectedConversationId, activeMeetingConversation]);
 
   const totalUnread = useMemo(
     () =>
@@ -375,34 +583,32 @@ export default function App() {
     token: string;
     user: PublicUser;
   }) => {
-    await saveServerUrl(payload.serverUrl);
-    await saveToken(payload.token);
+    await Promise.all([
+      saveServerUrl(payload.serverUrl),
+      saveToken(payload.token),
+      saveStoredUser(payload.user),
+    ]);
     setServerUrl(payload.serverUrl);
     setToken(payload.token);
     setUser(payload.user);
+    setOfflineStartupPending(false);
     setGlobalError(null);
   };
 
   const handleLogout = async () => {
-    socketRef.current?.disconnect();
-    await saveToken(null);
-    await clearActiveCallRecovery();
-    setToken(null);
-    setUser(null);
-    setSelectedConversationId(null);
-    setActiveCall(null);
-    setIsCallMinimized(false);
-    setIncomingCall(null);
+    await signOutCleanly();
   };
 
   const handleChangeServerUrl = async (nextUrl: string) => {
     const saved = await saveServerUrl(nextUrl);
-    await saveToken(null);
-    await clearActiveCallRecovery();
+    await Promise.all([saveToken(null), saveStoredUser(null), clearActiveCallRecovery()]);
+    callRecoveryAttemptedRef.current = false;
     setServerUrl(saved);
     setToken(null);
     setUser(null);
+    setOfflineStartupPending(false);
     setSelectedConversationId(null);
+    setActiveMeetingConversation(null);
     setActiveCall(null);
     setIsCallMinimized(false);
   };
@@ -414,6 +620,7 @@ export default function App() {
       res.conversation,
       ...prev.filter((c) => c.id !== res.conversation.id),
     ]);
+    setActiveMeetingConversation(null);
     setSelectedConversationId(res.conversation.id);
     setActiveTab("chats");
   };
@@ -425,6 +632,7 @@ export default function App() {
       res.conversation,
       ...prev.filter((c) => c.id !== res.conversation.id),
     ]);
+    setActiveMeetingConversation(null);
     setSelectedConversationId(res.conversation.id);
     setActiveTab("chats");
   };
@@ -489,33 +697,41 @@ export default function App() {
     const latestConvs = (await refreshWorkspace(serverUrl, token)) ?? conversations;
     const found = latestConvs.find((c) => c.id === meeting.conversationId);
     if (found) {
+      setActiveMeetingConversation(null);
       setSelectedConversationId(found.id);
     } else {
-      setConversations((prev) => [
-        {
-          id: meeting.conversationId,
-          type: "meeting",
-          title: meeting.title,
-          description: meeting.description,
-          isBroadcast: false,
-          isPublic: false,
-          isExternalAllowed: meeting.allowExternalGuests,
-          hasExternalParticipants: false,
-          myRole: "member",
-          memberCount: 1,
-          unreadCount: 0,
-          isPinned: false,
-          pinOrder: null,
-          peerUser: null,
-          lastMessage: null,
-          createdAt: meeting.createdAt,
-        },
-        ...prev,
-      ]);
+      const syntheticMeetingConv: ConversationSummaryDTO = {
+        id: meeting.conversationId,
+        type: "meeting",
+        title: meeting.title,
+        description: meeting.description,
+        isBroadcast: false,
+        isPublic: false,
+        isExternalAllowed: meeting.allowExternalGuests,
+        hasExternalParticipants: false,
+        myRole: "member",
+        memberCount: 1,
+        unreadCount: 0,
+        isPinned: false,
+        pinOrder: null,
+        peerUser: null,
+        lastMessage: null,
+        createdAt: meeting.createdAt,
+      };
+      setActiveMeetingConversation(syntheticMeetingConv);
       setSelectedConversationId(meeting.conversationId);
     }
     setActiveTab("chats");
   };
+
+  const handleRemoteCallEnded = useCallback(async (reasonMessage?: string) => {
+    setActiveCall(null);
+    setIsCallMinimized(false);
+    await clearActiveCallRecovery();
+    if (reasonMessage) {
+      setGlobalError(reasonMessage);
+    }
+  }, []);
 
   const handleLeaveCall = async () => {
     const cur = activeCall;
@@ -569,6 +785,29 @@ export default function App() {
             <ActivityIndicator color={COLORS.primary} size="large" />
             <Text style={styles.bootText}>Запуск LSM.Comms...</Text>
           </View>
+        ) : token && !user && offlineStartupPending ? (
+          <View style={styles.offlineCenter}>
+            <Ionicons name="cloud-offline-outline" size={44} color={COLORS.warning} />
+            <Text style={styles.offlineTitle}>Нет сети</Text>
+            <Text style={styles.offlineDesc}>
+              Не удалось проверить сессию на сервере. Сохранённый вход сохранён — повторите
+              подключение, когда появится интернет.
+            </Text>
+            <Pressable
+              style={[styles.offlineRetryBtn, offlineRetryBusy && { opacity: 0.6 }]}
+              disabled={offlineRetryBusy}
+              onPress={() => void bootstrapAuth()}
+            >
+              {offlineRetryBusy ? (
+                <ActivityIndicator color="#111827" size="small" />
+              ) : (
+                <Text style={styles.offlineRetryBtnText}>Нет сети — Повторить</Text>
+              )}
+            </Pressable>
+            <Pressable style={styles.offlineLogoutBtn} onPress={() => void handleLogout()}>
+              <Text style={styles.offlineLogoutText}>Войти в другой аккаунт</Text>
+            </Pressable>
+          </View>
         ) : !token || !user ? (
           <View style={styles.mainWrap}>
             {globalError && (
@@ -586,6 +825,24 @@ export default function App() {
           </View>
         ) : (
           <View style={styles.mainWrap}>
+            {offlineStartupPending && (
+              <Pressable
+                style={styles.offlineBanner}
+                disabled={offlineRetryBusy}
+                onPress={() => void bootstrapAuth()}
+              >
+                <Ionicons name="cloud-offline-outline" size={14} color="#fef3c7" />
+                <Text style={styles.offlineBannerText}>
+                  {offlineRetryBusy ? "Подключение..." : "Нет сети — Повторить"}
+                </Text>
+              </Pressable>
+            )}
+            {globalError && (
+              <Pressable style={styles.errorBanner} onPress={() => setGlobalError(null)}>
+                <Text style={styles.errorText}>{globalError}</Text>
+              </Pressable>
+            )}
+
             {selectedConversation ? (
               <ChatDetailScreen
                 serverUrl={serverUrl}
@@ -594,17 +851,14 @@ export default function App() {
                 currentUserRole={user.role}
                 conversation={selectedConversation}
                 socket={socketInstance}
-                onBack={() => setSelectedConversationId(null)}
+                onBack={() => {
+                  setSelectedConversationId(null);
+                  setActiveMeetingConversation(null);
+                }}
                 onStartDirectCall={(cid, v) => void handleStartDirectCall(cid, v)}
               />
             ) : (
               <View style={styles.mainWrap}>
-                {globalError && (
-                  <Pressable style={styles.errorBanner} onPress={() => setGlobalError(null)}>
-                    <Text style={styles.errorText}>{globalError}</Text>
-                  </Pressable>
-                )}
-
                 <View style={{ flex: 1 }}>
                   {activeTab === "chats" && (
                     <ChatsScreen
@@ -614,7 +868,10 @@ export default function App() {
                       currentUserId={user.id}
                       refreshing={refreshing}
                       onRefresh={() => void refreshWorkspace(serverUrl, token)}
-                      onSelectConversation={(c) => setSelectedConversationId(c.id)}
+                      onSelectConversation={(c) => {
+                        setActiveMeetingConversation(null);
+                        setSelectedConversationId(c.id);
+                      }}
                       onCreateDm={handleCreateDm}
                       onCreateGroup={handleCreateGroup}
                     />
@@ -746,6 +1003,7 @@ export default function App() {
                 onMinimize={() => setIsCallMinimized(true)}
                 onExpand={() => setIsCallMinimized(false)}
                 onLeave={() => void handleLeaveCall()}
+                onCallEndedRemotely={(msg) => void handleRemoteCallEnded(msg)}
               />
             )}
           </View>
@@ -782,6 +1040,36 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   errorText: { color: "#fecdd3", fontSize: 12, textAlign: "center" },
+  offlineBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: "#78350f",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  offlineBannerText: { color: "#fef3c7", fontSize: 12, fontWeight: "600" },
+  offlineCenter: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 28,
+    gap: 12,
+  },
+  offlineTitle: { color: COLORS.text, fontSize: 18, fontWeight: "700" },
+  offlineDesc: { color: COLORS.textMuted, fontSize: 13, textAlign: "center", lineHeight: 19 },
+  offlineRetryBtn: {
+    backgroundColor: COLORS.warning,
+    borderRadius: 12,
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    minWidth: 200,
+    alignItems: "center",
+  },
+  offlineRetryBtnText: { color: "#111827", fontSize: 14, fontWeight: "700" },
+  offlineLogoutBtn: { paddingVertical: 8, paddingHorizontal: 12 },
+  offlineLogoutText: { color: COLORS.textMuted, fontSize: 13 },
   tabBar: {
     flexDirection: "row",
     backgroundColor: COLORS.surface,

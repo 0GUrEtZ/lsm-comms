@@ -471,52 +471,67 @@ export async function dispatchMeetingCallInvites(input: {
     );
   const existingByInvitee = new Map(existingRinging.map((r) => [r.inviteeId, r]));
 
-  const createdRows: (typeof callInvites.$inferSelect)[] = [];
+  const existingRows: (typeof callInvites.$inferSelect)[] = [];
+  const newTargets: Array<{ id: string }> = [];
+  const seenTargetIds = new Set<string>();
+
   for (const target of targetUsers) {
+    if (seenTargetIds.has(target.id)) continue;
+    seenTargetIds.add(target.id);
     const existing = existingByInvitee.get(target.id);
     if (existing) {
-      createdRows.push(existing);
-      continue;
+      existingRows.push(existing);
+    } else {
+      newTargets.push(target);
     }
+  }
 
-    const [inserted] = await db
+  let insertedRows: (typeof callInvites.$inferSelect)[] = [];
+  if (newTargets.length > 0) {
+    insertedRows = await db
       .insert(callInvites)
-      .values({
-        callSessionId: call.id,
-        inviterId,
-        inviteeId: target.id,
-        withVideo,
-        status: "ringing",
-      })
+      .values(
+        newTargets.map((target) => ({
+          callSessionId: call.id,
+          inviterId,
+          inviteeId: target.id,
+          withVideo,
+          status: "ringing" as const,
+        })),
+      )
       .returning();
-
-    if (inserted) {
-      createdRows.push(inserted);
-    }
 
     if (call.kind === "meeting") {
       await Promise.all([
         db
           .insert(meetingParticipants)
-          .values({
-            callSessionId: call.id,
-            userId: target.id,
-            role: "participant",
-            rsvpStatus: "pending",
-          })
+          .values(
+            newTargets.map((target) => ({
+              callSessionId: call.id,
+              userId: target.id,
+              role: "participant" as const,
+              rsvpStatus: "pending" as const,
+            })),
+          )
           .onConflictDoNothing(),
         db
           .insert(conversationMembers)
-          .values({
-            conversationId: call.conversationId,
-            userId: target.id,
-            role: "member",
-          })
+          .values(
+            newTargets.map((target) => ({
+              conversationId: call.conversationId,
+              userId: target.id,
+              role: "member" as const,
+            })),
+          )
           .onConflictDoNothing(),
       ]);
-      emitToRooms([`user:${target.id}`], "meeting:updated", { meetingId: call.id });
+      for (const target of newTargets) {
+        emitToRooms([`user:${target.id}`], "meeting:updated", { meetingId: call.id });
+      }
     }
   }
+
+  const createdRows = [...existingRows, ...insertedRows];
 
   const dtos = await hydrateCallInvites(createdRows);
   const callTitle = call.title?.trim() || "Созвон";
@@ -591,7 +606,7 @@ async function reapStaleRingingCalls(): Promise<void> {
   const cutoff = new Date(Date.now() - MISSED_CALL_TIMEOUT_MS - 10_000);
   const now = new Date();
   try {
-    await db
+    const expiredCalls = await db
       .update(callSessions)
       .set({ status: "ended", endedAt: now })
       .where(
@@ -600,11 +615,23 @@ async function reapStaleRingingCalls(): Promise<void> {
           eq(callSessions.status, "ringing"),
           lt(callSessions.createdAt, cutoff),
         ),
-      );
-    await db
+      )
+      .returning({ id: callSessions.id });
+
+    for (const row of expiredCalls) {
+      clearMissedTimer(row.id);
+      callWithVideoMap.delete(row.id);
+    }
+
+    const expiredInvites = await db
       .update(callInvites)
       .set({ status: "missed", respondedAt: now })
-      .where(and(eq(callInvites.status, "ringing"), lt(callInvites.createdAt, cutoff)));
+      .where(and(eq(callInvites.status, "ringing"), lt(callInvites.createdAt, cutoff)))
+      .returning({ id: callInvites.id });
+
+    for (const invite of expiredInvites) {
+      clearInviteMissedTimer(invite.id);
+    }
   } catch {
     // ignore transient DB error during startup/reap
   }

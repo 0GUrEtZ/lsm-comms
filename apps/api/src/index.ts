@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import compress from "@fastify/compress";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import Fastify from "fastify";
 import { eq } from "drizzle-orm";
-import { db } from "./db/index.js";
+import { db, pool } from "./db/index.js";
 import { aiAgents } from "./db/schema.js";
 import { env } from "./env.js";
 import { attachSocketServer } from "./realtime/socket.js";
@@ -140,6 +141,11 @@ async function main(): Promise<void> {
     credentials: true,
   });
 
+  await app.register(compress, {
+    global: true,
+    threshold: 1024,
+  });
+
   await app.register(multipart, {
     limits: {
       fileSize: 50 * 1024 * 1024,
@@ -170,7 +176,7 @@ async function main(): Promise<void> {
   await registerPushRoutes(app);
   await registerUpdateRoutes(app);
 
-  attachSocketServer(app.server);
+  const io = attachSocketServer(app.server);
   startScheduledMessagesDispatcher();
   startWebhookRetryDispatcher();
   startExchangeBackgroundSync();
@@ -183,6 +189,47 @@ async function main(): Promise<void> {
       "Skipping default AI agents seed (run `pnpm db:push` after PostgreSQL starts)",
     );
   }
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    app.log.info({ signal }, "Shutting down LSM.Comms API...");
+
+    const forceTimer = setTimeout(() => {
+      app.log.error("Graceful shutdown timed out, forcing exit");
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref?.();
+
+    try {
+      await io.close();
+    } catch (err) {
+      app.log.warn({ err }, "Error closing Socket.IO server");
+    }
+
+    try {
+      await app.close();
+    } catch (err) {
+      app.log.warn({ err }, "Error closing Fastify app");
+    }
+
+    try {
+      await pool.end();
+    } catch (err) {
+      app.log.warn({ err }, "Error closing PostgreSQL pool");
+    }
+
+    clearTimeout(forceTimer);
+    process.exit(0);
+  };
+
+  process.once("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
+  process.once("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
 
   await app.listen({ port: env.PORT, host: "0.0.0.0" });
   app.log.info(`LSM.Comms API listening on http://localhost:${env.PORT}`);

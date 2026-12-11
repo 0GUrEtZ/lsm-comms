@@ -17,7 +17,29 @@ interface CachedUserAuthState {
   expiresAt: number;
 }
 
+const USER_AUTH_CACHE_TTL_MS = 5_000;
+const USER_AUTH_CACHE_MAX_SIZE = 2_000;
+const USER_AUTH_CACHE_CLEANUP_INTERVAL_MS = 30_000;
+
 const userAuthStateCache = new Map<string, CachedUserAuthState>();
+
+function pruneUserAuthStateCache(now = Date.now()): void {
+  for (const [key, entry] of userAuthStateCache) {
+    if (entry.expiresAt <= now) {
+      userAuthStateCache.delete(key);
+    }
+  }
+  while (userAuthStateCache.size > USER_AUTH_CACHE_MAX_SIZE) {
+    const oldestKey = userAuthStateCache.keys().next().value;
+    if (!oldestKey) break;
+    userAuthStateCache.delete(oldestKey);
+  }
+}
+
+const authCacheCleanupTimer = setInterval(() => {
+  pruneUserAuthStateCache();
+}, USER_AUTH_CACHE_CLEANUP_INTERVAL_MS);
+authCacheCleanupTimer.unref?.();
 
 export function invalidateUserAuthCache(userId?: string): void {
   if (userId) {
@@ -30,8 +52,11 @@ export function invalidateUserAuthCache(userId?: string): void {
 async function resolveUserAuthState(userId: string): Promise<CachedUserAuthState | null> {
   const now = Date.now();
   const cached = userAuthStateCache.get(userId);
-  if (cached && cached.expiresAt > now) {
-    return cached;
+  if (cached) {
+    if (cached.expiresAt > now) {
+      return cached;
+    }
+    userAuthStateCache.delete(userId);
   }
 
   const [row] = await db
@@ -53,9 +78,13 @@ async function resolveUserAuthState(userId: string): Promise<CachedUserAuthState
     role: row.role,
     displayName: row.displayName,
     isBlocked: row.isBlocked,
-    expiresAt: now + 5_000,
+    expiresAt: now + USER_AUTH_CACHE_TTL_MS,
   };
+  userAuthStateCache.delete(userId);
   userAuthStateCache.set(userId, state);
+  if (userAuthStateCache.size > USER_AUTH_CACHE_MAX_SIZE) {
+    pruneUserAuthStateCache(now);
+  }
   return state;
 }
 

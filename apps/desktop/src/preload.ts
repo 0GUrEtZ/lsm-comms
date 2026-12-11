@@ -48,6 +48,14 @@ contextBridge.exposeInMainWorld("lsmDesktop", {
     ipcRenderer.send("desktop:open-updater");
   },
 
+  setCallActive: (active: boolean): void => {
+    ipcRenderer.send("desktop:set-call-active", Boolean(active));
+  },
+
+  dismissIncomingCall: (): void => {
+    ipcRenderer.send("desktop:dismiss-incoming-call");
+  },
+
   onOpenConversation: (callback: (conversationId: string) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, conversationId: string) => {
       if (typeof conversationId === "string" && conversationId.length > 0) {
@@ -57,6 +65,19 @@ contextBridge.exposeInMainWorld("lsmDesktop", {
     ipcRenderer.on("desktop:open-conversation", listener);
     return () => {
       ipcRenderer.removeListener("desktop:open-conversation", listener);
+    };
+  },
+
+  onSystemResumed: (callback: () => void): (() => void) => {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    const listener = () => {
+      callback();
+    };
+    ipcRenderer.on("desktop:system-resumed", listener);
+    return () => {
+      ipcRenderer.removeListener("desktop:system-resumed", listener);
     };
   },
 });

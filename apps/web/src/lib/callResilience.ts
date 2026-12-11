@@ -15,6 +15,7 @@ import {
   type VideoCaptureOptions,
 } from "livekit-client";
 import type { ClientToServerEvents, ServerToClientEvents } from "@lsm/shared";
+import { getDesktopBridge } from "./desktopBridge";
 import type { PreJoinMediaConfig } from "./mediaStudio";
 import {
   buildAudioCaptureOptions,
@@ -607,11 +608,13 @@ export function attachSocketLifecycleRecovery(
     }
   ).connection;
   netConn?.addEventListener?.("change", nudge);
+  const detachSystemResumed = getDesktopBridge()?.onSystemResumed?.(nudge);
 
   return () => {
     window.removeEventListener("online", nudge);
     window.removeEventListener("pageshow", nudge);
     document.removeEventListener("visibilitychange", handleVisibility);
     netConn?.removeEventListener?.("change", nudge);
+    detachSystemResumed?.();
   };
 }

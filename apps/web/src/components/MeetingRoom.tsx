@@ -1,4 +1,7 @@
 import {
+  Suspense,
+  lazy,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -88,6 +91,7 @@ import {
   type JoinMeetingResponse,
   type LobbyRequestDTO,
   type RecordingMode,
+  type ServerToClientEvents,
   type TranscriptUtteranceDTO,
   type TtsEngine,
   type UserRole,
@@ -101,7 +105,6 @@ import {
   attachSocketLifecycleRecovery,
   classifyDisconnectReason,
   createMobileRoomOptions,
-  createResilientSocket,
   disableCameraResilient,
   disableMicrophoneResilient,
   enableCameraResilient,
@@ -111,6 +114,7 @@ import {
   isLocalVideoTrackHealthy,
   withTimeout,
 } from "../lib/callResilience";
+import { acquireSharedSocket, retainSharedRoom } from "../lib/sharedSocket";
 import {
   DEFAULT_BACKGROUND_EFFECT,
   DEFAULT_MEDIA_CONFIG,
@@ -119,6 +123,7 @@ import {
   saveMediaConfig,
   useAudioLevel,
   useBackgroundEffectManager,
+  type AudioLevelState,
   type PreJoinMediaConfig,
 } from "../lib/mediaStudio";
 import { NoiseSuppressionManager } from "../lib/noiseSuppression";
@@ -137,10 +142,13 @@ import {
 } from "./CallReactionsLayer";
 import { ChatPanel } from "./ChatPanel";
 import { CallInviteModal } from "./CallInviteModal";
-import { ClownMaskOverlay } from "./ClownMaskOverlay";
-import { DeviceSettingsPopover } from "./DeviceSettingsPopover";
+import { DeviceSettingsPopover, type DeviceSettingsPopoverProps } from "./DeviceSettingsPopover";
 import { MediaEffectsModal } from "./MediaEffectsModal";
 import { MinimizedCallOverlay } from "./MinimizedCallOverlay";
+
+const ClownMaskOverlay = lazy(() =>
+  import("./ClownMaskOverlay").then((m) => ({ default: m.ClownMaskOverlay })),
+);
 
 type ReconnectPhase =
   | "connecting"
@@ -244,7 +252,7 @@ function CallDurationBadge({ startedAt }: { startedAt: number }) {
 
   return (
     <div
-      className="inline-flex items-center gap-1.5 px-1.5 sm:px-2 text-[13px] font-medium tabular-nums text-zinc-200"
+      className="hidden sm:inline-flex items-center gap-1.5 px-1.5 sm:px-2 text-[13px] font-medium tabular-nums text-zinc-200"
       title="Длительность звонка"
     >
       <span>{formatCallDuration(elapsedSec)}</span>
@@ -276,7 +284,7 @@ interface CallParticipantTileProps {
   className?: string;
 }
 
-function CallParticipantTile({
+const CallParticipantTile = memo(function CallParticipantTile({
   trackRef,
   isHandRaised,
   recentReaction,
@@ -406,15 +414,19 @@ function CallParticipantTile({
         )}
       </div>
 
-      <ClownMaskOverlay
-        active={isClownTarget}
-        containerRef={tileRef}
-        targetIdentity={participant.identity}
-        targetName={participantName}
-      />
+      {isClownTarget && (
+        <Suspense fallback={null}>
+          <ClownMaskOverlay
+            active={isClownTarget}
+            containerRef={tileRef}
+            targetIdentity={participant.identity}
+            targetName={participantName}
+          />
+        </Suspense>
+      )}
     </div>
   );
-}
+});
 
 interface MeetingWorkspaceProps {
   session: JoinMeetingResponse;
@@ -498,6 +510,50 @@ interface MeetingWorkspaceProps {
 
 const CONTROL_DATA_TOPIC = "lsm.room.control";
 const MINI_METER_INDICES = [1, 4, 7, 10] as const;
+
+const IDLE_AUDIO_LEVEL: AudioLevelState = {
+  level: 0,
+  bars: Array.from({ length: 12 }, () => 0),
+  isSpeaking: false,
+};
+
+const MicLevelMeter = memo(function MicLevelMeter({
+  track,
+  enabled,
+}: {
+  track: MediaStreamTrack | null;
+  enabled: boolean;
+}) {
+  const micLevel = useAudioLevel(track, enabled);
+  const isLocalSpeaking = enabled && micLevel.level > 0.08;
+  return (
+    <>
+      {isLocalSpeaking && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-emerald-400/70"
+        />
+      )}
+      <span data-testid="in-call-mic-level" aria-hidden="true" className="sr-only">
+        {MINI_METER_INDICES.map((barIdx) => (
+          <span key={barIdx}>{Math.round((micLevel.bars[barIdx] ?? 0) * 100)}</span>
+        ))}
+      </span>
+    </>
+  );
+});
+
+const MicSettingsPopover = memo(function MicSettingsPopover({
+  micStreamTrack,
+  open,
+  ...props
+}: Omit<DeviceSettingsPopoverProps, "kind" | "micLevel"> & {
+  micStreamTrack: MediaStreamTrack | null;
+}) {
+  const micLevel = useAudioLevel(open ? micStreamTrack : null, open && props.micEnabled);
+  if (!open) return null;
+  return <DeviceSettingsPopover kind="mic" open={open} micLevel={micLevel} {...props} />;
+});
 
 function MeetingWorkspace({
   session,
@@ -618,13 +674,14 @@ function MeetingWorkspace({
     };
     refreshInvites();
 
-    const socket = createResilientSocket({ token: userToken });
-    socket.on("connect", () => {
-      socket.emit("call:join", session.meeting.id);
-      refreshInvites();
-    });
+    const { socket, release } = acquireSharedSocket(userToken);
+    const releaseRoom = retainSharedRoom(socket, "call:join", "call:leave", session.meeting.id);
 
-    socket.on("call:invite_updated", (payload) => {
+    const onConnect = () => {
+      refreshInvites();
+    };
+
+    const onCallInviteUpdated: ServerToClientEvents["call:invite_updated"] = (payload) => {
       if (!active || payload.callSessionId !== session.meeting.id) return;
       const updated = payload.invite;
       setCallInvites((prev) => {
@@ -652,15 +709,20 @@ function MeetingWorkspace({
           icon: "join",
         });
       }
-    });
+    };
+
+    socket.on("connect", onConnect);
+    socket.on("call:invite_updated", onCallInviteUpdated);
 
     const detachLifecycle = attachSocketLifecycleRecovery(socket, refreshInvites);
 
     return () => {
       active = false;
       detachLifecycle();
-      socket.emit("call:leave", session.meeting.id);
-      socket.disconnect();
+      socket.off("connect", onConnect);
+      socket.off("call:invite_updated", onCallInviteUpdated);
+      releaseRoom();
+      release();
     };
   }, [isEmployee, userToken, session.meeting.id, pushToast]);
 
@@ -825,7 +887,6 @@ function MeetingWorkspace({
   }, []);
 
   const micStreamTrack = processedMicTrack ?? microphoneTrack?.track?.mediaStreamTrack ?? null;
-  const micLevel = useAudioLevel(micStreamTrack, isMicrophoneEnabled);
 
   const clearStaleDevicePreference = useCallback(
     (kind: "audio" | "video") => {
@@ -1848,11 +1909,21 @@ function MeetingWorkspace({
     [gridBounds.height, gridBounds.width, visibleCameraTracks.length],
   );
 
+  const gridTileStyle = useMemo<CSSProperties | undefined>(
+    () =>
+      gridLayout
+        ? {
+            width: `${gridLayout.tileWidth}px`,
+            height: `${gridLayout.tileHeight}px`,
+          }
+        : undefined,
+    [gridLayout],
+  );
+
   const isCompactGridTile = gridLayout
     ? gridLayout.tileWidth < 300 || gridLayout.tileHeight < 180
     : visibleCameraTracks.length > 4;
 
-  const isLocalSpeaking = isMicrophoneEnabled && micLevel.level > 0.08;
   const aiActive = Boolean(activeAgent && activeAgent.status !== "disconnected");
   const togglePopover = (target: Exclude<OpenPopover, null>) =>
     setOpenPopover((prev) => (prev === target ? null : target));
@@ -1913,7 +1984,7 @@ function MeetingWorkspace({
                 <span className="hidden sm:inline">Свернуть</span>
               </button>
             )}
-            <Briefcase className="h-4 w-4 shrink-0 text-[#5B9BF8] fill-[#5B9BF8]/25" />
+            <Briefcase className="hidden sm:block h-4 w-4 shrink-0 text-[#5B9BF8] fill-[#5B9BF8]/25" />
           <h1 className="truncate text-[14px] sm:text-[15px] font-semibold tracking-tight text-white">
             {meetingTitle}
           </h1>
@@ -2038,7 +2109,7 @@ function MeetingWorkspace({
           {/* Изолированный таймер звонка */}
           <CallDurationBadge startedAt={callStartedAt} />
 
-          <span className="mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
+          <span className="hidden sm:block mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
 
           {/* Позвонить и добавить участника */}
           {isEmployee && userToken && (
@@ -2048,7 +2119,7 @@ function MeetingWorkspace({
               onClick={() => setInviteModalOpen(true)}
               title="Позвонить коллеге и добавить в созвон"
               aria-label="Позвонить коллеге и добавить в созвон"
-              className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition cursor-pointer ${
+              className={`relative inline-flex h-8 sm:h-9 items-center gap-1.5 rounded-lg px-1.5 sm:px-2 text-[13px] font-medium transition cursor-pointer ${
                 inviteModalOpen || ringingInvites.length > 0
                   ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30"
                   : "text-zinc-200 hover:bg-white/[0.08]"
@@ -2072,7 +2143,7 @@ function MeetingWorkspace({
               setRightPanel((prev) => (prev === "participants" ? null : "participants"))
             }
             title="Участники"
-            className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium transition cursor-pointer ${
+            className={`relative inline-flex h-8 sm:h-9 items-center gap-1 sm:gap-1.5 rounded-lg px-1.5 sm:px-2 text-[13px] font-medium transition cursor-pointer ${
               rightPanel === "participants"
                 ? "bg-white/14 text-white"
                 : "text-zinc-200 hover:bg-white/[0.08]"
@@ -2093,7 +2164,7 @@ function MeetingWorkspace({
             onClick={() => setRightPanel((prev) => (prev === "chat" ? null : "chat"))}
             title="Чат"
             aria-label="Чат"
-            className={`inline-flex h-9 w-9 items-center justify-center rounded-lg transition cursor-pointer ${
+            className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg transition cursor-pointer ${
               rightPanel === "chat"
                 ? "bg-white/14 text-white"
                 : "text-zinc-200 hover:bg-white/[0.08]"
@@ -2113,7 +2184,7 @@ function MeetingWorkspace({
                 : "ИИ-агент Плюшкин"
             }
             aria-label="ИИ-агент Плюшкин"
-            className={`relative inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition cursor-pointer ${
+            className={`relative inline-flex h-8 sm:h-9 items-center gap-1.5 rounded-lg px-1.5 sm:px-2 text-xs font-medium transition cursor-pointer ${
               rightPanel === "plushkin"
                 ? "bg-violet-500/30 text-violet-100 ring-1 ring-violet-400/40"
                 : activeAgent
@@ -2134,7 +2205,7 @@ function MeetingWorkspace({
             )}
           </button>
 
-          <span className="mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
+          <span className="hidden sm:block mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
 
           {/* Запись */}
           {isHost && (
@@ -2153,7 +2224,7 @@ function MeetingWorkspace({
                 title={recordingActive ? "Остановить запись" : "Начать серверную запись"}
                 aria-label={recordingActive ? "Остановить запись" : "Начать запись"}
                 aria-expanded={!recordingActive && recordingMenuOpen}
-                className={`inline-flex h-9 w-9 items-center justify-center rounded-lg transition cursor-pointer disabled:opacity-40 ${
+                className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg transition cursor-pointer disabled:opacity-40 ${
                   recordingActive
                     ? "bg-rose-500/20 text-rose-400 hover:bg-rose-500/30"
                     : recordingMenuOpen
@@ -2238,7 +2309,7 @@ function MeetingWorkspace({
             onClick={onCopyInviteLink}
             title={copied ? "Ссылка скопирована" : "Скопировать ссылку"}
             aria-label={copied ? "Ссылка скопирована" : "Скопировать ссылку"}
-            className={`inline-flex h-9 w-9 items-center justify-center rounded-lg transition cursor-pointer ${
+            className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg transition cursor-pointer ${
               copied
                 ? "bg-emerald-500/20 text-emerald-400"
                 : "text-zinc-200 hover:bg-white/[0.08]"
@@ -2247,7 +2318,7 @@ function MeetingWorkspace({
             {copied ? <Check className="h-[18px] w-[18px]" /> : <Link2 className="h-[18px] w-[18px]" />}
           </button>
 
-          <span className="mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
+          <span className="hidden sm:block mx-1.5 h-4 w-px bg-white/12" aria-hidden="true" />
 
           {/* Настройки */}
           <button
@@ -2259,7 +2330,7 @@ function MeetingWorkspace({
             }}
             title="Настройки"
             aria-label="Настройки"
-            className={`relative inline-flex h-9 w-9 items-center justify-center rounded-lg transition cursor-pointer ${
+            className={`relative inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-lg transition cursor-pointer ${
               mediaModalOpen
                 ? "bg-white/14 text-white"
                 : "text-zinc-200 hover:bg-white/[0.08]"
@@ -2550,14 +2621,7 @@ function MeetingWorkspace({
                   recentReaction={recentReactions[trackRef.participant.identity]}
                   isClownTarget={clownTarget?.identity === trackRef.participant.identity}
                   compact={isCompactGridTile}
-                  style={
-                    gridLayout
-                      ? {
-                          width: `${gridLayout.tileWidth}px`,
-                          height: `${gridLayout.tileHeight}px`,
-                        }
-                      : undefined
-                  }
+                  style={gridTileStyle}
                   className={gridLayout ? "shrink-0" : "aspect-video w-full max-w-2xl"}
                 />
               ))}
@@ -2858,14 +2922,13 @@ function MeetingWorkspace({
         <div className="flex items-center gap-1.5 sm:gap-6">
           {/* Микрофон */}
           <div className="relative flex flex-col items-center gap-1.5">
-            <DeviceSettingsPopover
-              kind="mic"
+            <MicSettingsPopover
               open={openPopover === "mic"}
               onClose={() => setOpenPopover(null)}
               config={mediaConfig}
               onChangeConfig={handleModalConfigChange}
               micEnabled={isMicrophoneEnabled}
-              micLevel={micLevel}
+              micStreamTrack={micStreamTrack}
               noiseBusy={noiseBusy}
               noiseWarning={noiseWarning}
               micBusy={micBusy}
@@ -2882,13 +2945,7 @@ function MeetingWorkspace({
                 onClick={toggleMic}
                 disabled={micBusy || connectionState !== ConnectionState.Connected}
                 title={isMicrophoneEnabled ? "Выключить микрофон" : "Включить микрофон"}
-                className={`inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full px-2.5 sm:px-3.5 transition active:scale-95 disabled:opacity-40 cursor-pointer ${
-                  isMicrophoneEnabled
-                    ? `bg-[#36383B] text-white hover:bg-[#44474B] ${
-                        isLocalSpeaking ? "ring-1 ring-emerald-400/70" : ""
-                      }`
-                    : "bg-[#36383B] text-white hover:bg-[#44474B]"
-                }`}
+                className="relative inline-flex h-11 sm:h-12 items-center gap-1.5 sm:gap-2.5 rounded-full bg-[#36383B] px-2.5 sm:px-3.5 text-white hover:bg-[#44474B] transition active:scale-95 disabled:opacity-40 cursor-pointer"
               >
                 {isMicrophoneEnabled ? (
                   <Mic className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px] text-white" />
@@ -2912,15 +2969,7 @@ function MeetingWorkspace({
                 </span>
 
                 {/* Компактный скрытый/тонкий индикатор уровня микрофона (для live-фидбека и E2E) */}
-                <span
-                  data-testid="in-call-mic-level"
-                  aria-hidden="true"
-                  className="sr-only"
-                >
-                  {MINI_METER_INDICES.map((barIdx) => (
-                    <span key={barIdx}>{Math.round((micLevel.bars[barIdx] ?? 0) * 100)}</span>
-                  ))}
-                </span>
+                <MicLevelMeter track={micStreamTrack} enabled={isMicrophoneEnabled} />
               </button>
 
               {/* Шеврон настроек микрофона */}
@@ -2962,7 +3011,7 @@ function MeetingWorkspace({
               config={mediaConfig}
               onChangeConfig={handleModalConfigChange}
               micEnabled={isMicrophoneEnabled}
-              micLevel={micLevel}
+              micLevel={IDLE_AUDIO_LEVEL}
               effectBusy={effectBusy}
               onOpenFullSettings={() => setMediaModalOpen(true)}
             />
@@ -3942,14 +3991,19 @@ export function MeetingRoom({
     };
     refreshLobby();
 
-    const socket = createResilientSocket({ token: userToken });
+    const { socket, release } = acquireSharedSocket(userToken);
+    const releaseRoom = retainSharedRoom(
+      socket,
+      "meeting:join_host",
+      "meeting:leave_host",
+      session.meeting.id,
+    );
 
-    socket.on("connect", () => {
-      socket.emit("meeting:join_host", session.meeting.id);
+    const onConnect = () => {
       refreshLobby();
-    });
+    };
 
-    socket.on("meeting:lobby_request", (req) => {
+    const onLobbyRequest: ServerToClientEvents["meeting:lobby_request"] = (req) => {
       if (!active || req.meetingId !== session.meeting.id) return;
       setLobbyRequests((prev) =>
         prev.some((item) => item.id === req.id) ? prev : [...prev, req],
@@ -3959,20 +4013,27 @@ export function MeetingRoom({
         tone: "warning",
         icon: "lobby",
       });
-    });
+    };
 
-    socket.on("meeting:lobby_resolved", (ev) => {
+    const onLobbyResolved: ServerToClientEvents["meeting:lobby_resolved"] = (ev) => {
       if (!active || ev.meetingId !== session.meeting.id) return;
       setLobbyRequests((prev) => prev.filter((item) => item.id !== ev.requestId));
-    });
+    };
+
+    socket.on("connect", onConnect);
+    socket.on("meeting:lobby_request", onLobbyRequest);
+    socket.on("meeting:lobby_resolved", onLobbyResolved);
 
     const detachLifecycle = attachSocketLifecycleRecovery(socket, refreshLobby);
 
     return () => {
       active = false;
       detachLifecycle();
-      socket.emit("meeting:leave_host", session.meeting.id);
-      socket.disconnect();
+      socket.off("connect", onConnect);
+      socket.off("meeting:lobby_request", onLobbyRequest);
+      socket.off("meeting:lobby_resolved", onLobbyResolved);
+      releaseRoom();
+      release();
     };
   }, [isHost, userToken, directCallId, session.meeting.id, pushToast]);
 
@@ -4121,16 +4182,22 @@ export function MeetingRoom({
 
     reloadTranscript();
 
-    const socket = createResilientSocket({ token: session.chatToken });
+    const { socket, release } = acquireSharedSocket(session.chatToken);
+    const releaseRoom = retainSharedRoom(
+      socket,
+      "conversation:join",
+      "conversation:leave",
+      session.meeting.conversationId,
+    );
     const detachRecovery = attachSocketLifecycleRecovery(socket, () => {
       if (active) reloadTranscript();
     });
-    socket.on("connect", () => {
-      socket.emit("conversation:join", session.meeting.conversationId);
-      if (active) reloadTranscript();
-    });
 
-    socket.on("meeting:agent_status", (ev) => {
+    const onConnect = () => {
+      if (active) reloadTranscript();
+    };
+
+    const onAgentStatus: ServerToClientEvents["meeting:agent_status"] = (ev) => {
       if (ev.meetingId !== session.meeting.id) return;
       if (ev.status === "disconnected" || ev.status === "error") {
         setActiveAgent(null);
@@ -4145,17 +4212,17 @@ export function MeetingRoom({
           detail: ev.detail ?? null,
         });
       }
-    });
+    };
 
-    socket.on("meeting:transcript_segment", (seg) => {
+    const onTranscriptSegment: ServerToClientEvents["meeting:transcript_segment"] = (seg) => {
       if (seg.meetingId !== session.meeting.id) return;
       setTranscriptSegments((prev) => {
         if (prev.some((p) => p.id === seg.id)) return prev;
         return [...prev.slice(-199), seg];
       });
-    });
+    };
 
-    socket.on("meeting:agent_speech", (speech) => {
+    const onAgentSpeech: ServerToClientEvents["meeting:agent_speech"] = (speech) => {
       if (speech.meetingId !== session.meeting.id) return;
       player.play(speech);
       pushToast({
@@ -4163,19 +4230,19 @@ export function MeetingRoom({
         tone: "info",
         icon: "ai",
       });
-    });
+    };
 
-    socket.on("meeting:agent_speech_cancel", (ev) => {
+    const onAgentSpeechCancel: ServerToClientEvents["meeting:agent_speech_cancel"] = (ev) => {
       if (ev.meetingId !== session.meeting.id) return;
       player.stop();
-    });
+    };
 
-    socket.on("meeting:agent_heartbeat", (hb) => {
+    const onAgentHeartbeat: ServerToClientEvents["meeting:agent_heartbeat"] = (hb) => {
       if (hb.meetingId !== session.meeting.id) return;
       setLatestHeartbeat(hb);
-    });
+    };
 
-    socket.on("meeting:agent_tool_log", (log) => {
+    const onAgentToolLog: ServerToClientEvents["meeting:agent_tool_log"] = (log) => {
       if (log.meetingId !== session.meeting.id) return;
       setToolLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)].slice(0, 50));
       pushToast({
@@ -4183,30 +4250,50 @@ export function MeetingRoom({
         tone: log.status === "ok" ? "success" : "warning",
         icon: "ai",
       });
-    });
+    };
 
-    socket.on("meeting:recording", (ev) => {
+    const onMeetingRecording: ServerToClientEvents["meeting:recording"] = (ev) => {
       if (ev.meetingId !== session.meeting.id) return;
       const isRec = ev.status === "active";
       setRecordingActive(isRec);
       setRecordingMode(isRec ? (ev.mode ?? "audio_video") : null);
-    });
+    };
 
-    socket.on("meeting:room_updated", (ev) => {
+    const onRoomUpdated: ServerToClientEvents["meeting:room_updated"] = (ev) => {
       if (ev.meetingId !== session.meeting.id) return;
       setMeetingTitle(ev.title);
       setLobbyEnabled(ev.lobbyEnabled);
       if (ev.status === "ended") {
         onCallEndedRemotelyRef.current?.("Встреча завершена");
       }
-    });
+    };
+
+    socket.on("connect", onConnect);
+    socket.on("meeting:agent_status", onAgentStatus);
+    socket.on("meeting:transcript_segment", onTranscriptSegment);
+    socket.on("meeting:agent_speech", onAgentSpeech);
+    socket.on("meeting:agent_speech_cancel", onAgentSpeechCancel);
+    socket.on("meeting:agent_heartbeat", onAgentHeartbeat);
+    socket.on("meeting:agent_tool_log", onAgentToolLog);
+    socket.on("meeting:recording", onMeetingRecording);
+    socket.on("meeting:room_updated", onRoomUpdated);
 
     return () => {
       active = false;
       detachRecovery();
+      socket.off("connect", onConnect);
+      socket.off("meeting:agent_status", onAgentStatus);
+      socket.off("meeting:transcript_segment", onTranscriptSegment);
+      socket.off("meeting:agent_speech", onAgentSpeech);
+      socket.off("meeting:agent_speech_cancel", onAgentSpeechCancel);
+      socket.off("meeting:agent_heartbeat", onAgentHeartbeat);
+      socket.off("meeting:agent_tool_log", onAgentToolLog);
+      socket.off("meeting:recording", onMeetingRecording);
+      socket.off("meeting:room_updated", onRoomUpdated);
       player.stop();
       audioPlayerRef.current = null;
-      socket.disconnect();
+      releaseRoom();
+      release();
     };
   }, [pushToast, session.chatToken, session.meeting.conversationId, session.meeting.id]);
 

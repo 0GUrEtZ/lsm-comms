@@ -42,6 +42,9 @@ const WIG_PALETTE = [
 ] as const;
 
 let faceDetectorPromise: Promise<FaceDetector | null> | null = null;
+let resolvedFaceDetector: FaceDetector | null = null;
+let activeOverlayCount = 0;
+let detectorCloseTimer: number | null = null;
 let globalLastVideoTs = 0;
 
 function isSoftwareWebGL(): boolean {
@@ -79,9 +82,14 @@ function getFaceDetector(): Promise<FaceDetector | null> {
 
     try {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
+      if (activeOverlayCount === 0) {
+        faceDetectorPromise = null;
+        return null;
+      }
       const fileset = await FilesetResolver.forVisionTasks("/mediapipe/wasm");
+      let created: FaceDetector | null = null;
       try {
-        return await FaceDetector.createFromOptions(fileset, {
+        created = await FaceDetector.createFromOptions(fileset, {
           baseOptions: {
             modelAssetPath: "/mediapipe/blaze_face_short_range.tflite",
             delegate: "GPU",
@@ -101,7 +109,7 @@ function getFaceDetector(): Promise<FaceDetector | null> {
             origError.apply(console, args);
           };
           try {
-            return await FaceDetector.createFromOptions(fileset, {
+            created = await FaceDetector.createFromOptions(fileset, {
               baseOptions: {
                 modelAssetPath: "/mediapipe/blaze_face_short_range.tflite",
                 delegate: "CPU",
@@ -117,13 +125,60 @@ function getFaceDetector(): Promise<FaceDetector | null> {
           return null;
         }
       }
+
+      if (activeOverlayCount === 0) {
+        try {
+          created?.close();
+        } catch {
+          // ignore
+        }
+        resolvedFaceDetector = null;
+        faceDetectorPromise = null;
+        return null;
+      }
+
+      resolvedFaceDetector = created;
+      return created;
     } catch {
+      resolvedFaceDetector = null;
       faceDetectorPromise = null;
       return null;
     }
   })();
 
   return faceDetectorPromise;
+}
+
+function acquireFaceDetector(): Promise<FaceDetector | null> {
+  if (detectorCloseTimer !== null) {
+    window.clearTimeout(detectorCloseTimer);
+    detectorCloseTimer = null;
+  }
+  activeOverlayCount += 1;
+  return getFaceDetector();
+}
+
+function releaseFaceDetector(): void {
+  activeOverlayCount = Math.max(0, activeOverlayCount - 1);
+  if (activeOverlayCount > 0) return;
+
+  if (detectorCloseTimer !== null) {
+    window.clearTimeout(detectorCloseTimer);
+  }
+  detectorCloseTimer = window.setTimeout(() => {
+    detectorCloseTimer = null;
+    if (activeOverlayCount > 0) return;
+    const det = resolvedFaceDetector;
+    resolvedFaceDetector = null;
+    faceDetectorPromise = null;
+    if (det) {
+      try {
+        det.close();
+      } catch {
+        // ignore
+      }
+    }
+  }, 200);
 }
 
 function isElementMirrored(el: HTMLElement): boolean {
@@ -146,6 +201,18 @@ function isElementMirrored(el: HTMLElement): boolean {
   return false;
 }
 
+interface CachedOverlayLayout {
+  containerW: number;
+  containerH: number;
+  videoEl: HTMLVideoElement | null;
+  boxX: number;
+  boxY: number;
+  boxW: number;
+  boxH: number;
+  objectFit: string;
+  mirrored: boolean;
+}
+
 interface VideoMapper {
   mapPoint: (nx: number, ny: number) => Point2D;
   scaleX: number;
@@ -154,27 +221,18 @@ interface VideoMapper {
 }
 
 function createVideoMapper(
-  video: HTMLVideoElement,
-  containerRect: DOMRect,
+  videoWidth: number,
+  videoHeight: number,
+  layout: CachedOverlayLayout,
 ): VideoMapper {
-  const videoWidth = video.videoWidth;
-  const videoHeight = video.videoHeight;
-  const videoRect = video.getBoundingClientRect();
-
-  const boxX = videoRect.width > 0 ? videoRect.left - containerRect.left : 0;
-  const boxY = videoRect.height > 0 ? videoRect.top - containerRect.top : 0;
-  const boxW = videoRect.width > 0 ? videoRect.width : containerRect.width;
-  const boxH = videoRect.height > 0 ? videoRect.height : containerRect.height;
+  const boxX = layout.boxW > 0 ? layout.boxX : 0;
+  const boxY = layout.boxH > 0 ? layout.boxY : 0;
+  const boxW = layout.boxW > 0 ? layout.boxW : layout.containerW;
+  const boxH = layout.boxH > 0 ? layout.boxH : layout.containerH;
 
   const videoRatio = videoWidth / videoHeight;
   const boxRatio = boxW / Math.max(boxH, 1);
-
-  let objectFit = "cover";
-  try {
-    objectFit = window.getComputedStyle(video).objectFit || "cover";
-  } catch {
-    objectFit = "cover";
-  }
+  const objectFit = layout.objectFit;
 
   let renderedW = boxW;
   let renderedH = boxH;
@@ -207,7 +265,7 @@ function createVideoMapper(
     }
   }
 
-  const mirrored = isElementMirrored(video);
+  const mirrored = layout.mirrored;
 
   return {
     mirrored,
@@ -750,15 +808,94 @@ export function ClownMaskOverlay({
     let lastDrawTime = 0;
     let smoothedPose: FacePose | null = null;
     let lastDetectedAt = 0;
+    let observedVideo: HTMLVideoElement | null = null;
 
-    void getFaceDetector().then((instance) => {
+    const layout: CachedOverlayLayout = {
+      containerW: 0,
+      containerH: 0,
+      videoEl: null,
+      boxX: 0,
+      boxY: 0,
+      boxW: 0,
+      boxH: 0,
+      objectFit: "cover",
+      mirrored: false,
+    };
+
+    let resizeObserver: ResizeObserver | null = null;
+    let mutationObserver: MutationObserver | null = null;
+
+    const refreshLayoutCache = () => {
+      const container = containerRef.current;
+      if (!container) return;
+
+      const containerRect = container.getBoundingClientRect();
+      layout.containerW = containerRect.width;
+      layout.containerH = containerRect.height;
+
+      const video = container.querySelector("video");
+      if (resizeObserver && video !== observedVideo) {
+        if (observedVideo) {
+          resizeObserver.unobserve(observedVideo);
+        }
+        observedVideo = video;
+        if (video) {
+          resizeObserver.observe(video);
+        }
+      }
+
+      layout.videoEl = video;
+      if (video) {
+        const videoRect = video.getBoundingClientRect();
+        layout.boxX = videoRect.left - containerRect.left;
+        layout.boxY = videoRect.top - containerRect.top;
+        layout.boxW = videoRect.width;
+        layout.boxH = videoRect.height;
+        try {
+          layout.objectFit = window.getComputedStyle(video).objectFit || "cover";
+        } catch {
+          layout.objectFit = "cover";
+        }
+        layout.mirrored = isElementMirrored(video);
+      } else {
+        layout.boxX = 0;
+        layout.boxY = 0;
+        layout.boxW = 0;
+        layout.boxH = 0;
+        layout.objectFit = "cover";
+        layout.mirrored = false;
+      }
+    };
+
+    const containerEl = containerRef.current;
+    if (containerEl && typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        refreshLayoutCache();
+      });
+      resizeObserver.observe(containerEl);
+    }
+    if (containerEl && typeof MutationObserver !== "undefined") {
+      mutationObserver = new MutationObserver(() => {
+        refreshLayoutCache();
+      });
+      mutationObserver.observe(containerEl, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style"],
+      });
+    }
+    refreshLayoutCache();
+
+    void acquireFaceDetector().then((instance) => {
       if (!cancelled) {
         detector = instance;
       }
     });
 
     const renderFrame = (now: number) => {
-      if (cancelled) {
+      rafId = 0;
+      if (cancelled || document.hidden) {
         return;
       }
       rafId = window.requestAnimationFrame(renderFrame);
@@ -769,19 +906,13 @@ export function ClownMaskOverlay({
       lastDrawTime = now;
 
       const canvas = canvasRef.current;
-      const container = containerRef.current;
-      if (!canvas || !container) {
-        return;
-      }
-
-      const rect = container.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) {
+      if (!canvas || layout.containerW <= 0 || layout.containerH <= 0) {
         return;
       }
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const targetW = Math.round(rect.width * dpr);
-      const targetH = Math.round(rect.height * dpr);
+      const targetW = Math.round(layout.containerW * dpr);
+      const targetH = Math.round(layout.containerH * dpr);
 
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
@@ -794,15 +925,16 @@ export function ClownMaskOverlay({
       }
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, rect.width, rect.height);
+      ctx.clearRect(0, 0, layout.containerW, layout.containerH);
 
       const timeSec = now / 1000;
       let detectedPose: FacePose | null = null;
 
-      const video = container.querySelector("video");
+      const video = layout.videoEl;
       if (
         detector &&
         video &&
+        video.isConnected &&
         video.readyState >= 2 &&
         video.videoWidth > 0 &&
         video.videoHeight > 0
@@ -813,7 +945,7 @@ export function ClownMaskOverlay({
           const result = detector.detectForVideo(video, ts);
           const primary = result.detections?.[0];
           if (primary) {
-            const mapper = createVideoMapper(video, rect);
+            const mapper = createVideoMapper(video.videoWidth, video.videoHeight, layout);
             detectedPose = detectionToPose(primary, video, mapper);
           }
         } catch {
@@ -835,7 +967,7 @@ export function ClownMaskOverlay({
       ) {
         activePose = smoothedPose;
       } else {
-        const fallback = createFallbackPose(rect.width, rect.height, timeSec);
+        const fallback = createFallbackPose(layout.containerW, layout.containerH, timeSec);
         smoothedPose = smoothedPose
           ? smoothPose(smoothedPose, fallback, 0.25)
           : fallback;
@@ -845,11 +977,37 @@ export function ClownMaskOverlay({
       drawClownMask(ctx, activePose, timeSec);
     };
 
-    rafId = window.requestAnimationFrame(renderFrame);
+    const startLoop = () => {
+      if (cancelled || document.hidden || rafId !== 0) return;
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+
+    const stopLoop = () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        refreshLayoutCache();
+        startLoop();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    startLoop();
 
     return () => {
       cancelled = true;
-      window.cancelAnimationFrame(rafId);
+      stopLoop();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      releaseFaceDetector();
       const canvas = canvasRef.current;
       if (canvas) {
         const ctx = canvas.getContext("2d");

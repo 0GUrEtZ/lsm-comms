@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { and, count, desc, eq, ilike, ne, or } from "drizzle-orm";
+import { and, count, desc, eq, ilike, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   adminUpdateAgentSchema,
@@ -28,6 +28,7 @@ import {
   getAllUsersStorageUsage,
   getGlobalStorageUsage,
   getSystemSettings,
+  getUserStorageUsage,
   updateSystemSettings,
 } from "../services/quotas.js";
 import { validateOutboundUrl } from "../services/url-guard.js";
@@ -56,45 +57,60 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (!auth) return;
 
     const [
-      userRows,
-      meetingRows,
-      recRows,
-      webhookRows,
+      [userCounts],
+      [meetingCounts],
+      [recCounts],
+      [webhookCounts],
       storageUsage,
       settings,
     ] = await Promise.all([
       db
         .select({
-          role: users.role,
-          isBlocked: users.isBlocked,
+          total: sql<number>`count(*)::int`,
+          admins: sql<number>`count(*) filter (where ${users.role} = 'admin')::int`,
+          employees: sql<number>`count(*) filter (where ${users.role} = 'employee')::int`,
+          guests: sql<number>`count(*) filter (where ${users.role} = 'guest')::int`,
+          blocked: sql<number>`count(*) filter (where ${users.isBlocked} = true)::int`,
         })
         .from(users),
       db
         .select({
-          status: callSessions.status,
-          kind: callSessions.kind,
+          total: sql<number>`count(*)::int`,
+          active: sql<number>`count(*) filter (where ${callSessions.status} = 'active')::int`,
         })
         .from(callSessions)
         .where(eq(callSessions.kind, "meeting")),
-      db.select({ status: recordings.status }).from(recordings),
-      db.select({ status: webhookDeliveries.status }).from(webhookDeliveries),
+      db
+        .select({
+          total: sql<number>`count(*)::int`,
+          completed: sql<number>`count(*) filter (where ${recordings.status} = 'completed')::int`,
+        })
+        .from(recordings),
+      db
+        .select({
+          total: sql<number>`count(*)::int`,
+          delivered: sql<number>`count(*) filter (where ${webhookDeliveries.status} = 'delivered')::int`,
+          pending: sql<number>`count(*) filter (where ${webhookDeliveries.status} = 'pending')::int`,
+          failed: sql<number>`count(*) filter (where ${webhookDeliveries.status} = 'failed')::int`,
+        })
+        .from(webhookDeliveries),
       getGlobalStorageUsage(),
       getSystemSettings(),
     ]);
 
     const overview: AdminOverviewDTO = {
       users: {
-        total: userRows.length,
-        admins: userRows.filter((u) => u.role === "admin").length,
-        employees: userRows.filter((u) => u.role === "employee").length,
-        guests: userRows.filter((u) => u.role === "guest").length,
-        blocked: userRows.filter((u) => u.isBlocked).length,
+        total: Number(userCounts?.total ?? 0),
+        admins: Number(userCounts?.admins ?? 0),
+        employees: Number(userCounts?.employees ?? 0),
+        guests: Number(userCounts?.guests ?? 0),
+        blocked: Number(userCounts?.blocked ?? 0),
       },
       meetings: {
-        total: meetingRows.length,
-        active: meetingRows.filter((m) => m.status === "active").length,
-        recordingsTotal: recRows.length,
-        recordingsCompleted: recRows.filter((r) => r.status === "completed").length,
+        total: Number(meetingCounts?.total ?? 0),
+        active: Number(meetingCounts?.active ?? 0),
+        recordingsTotal: Number(recCounts?.total ?? 0),
+        recordingsCompleted: Number(recCounts?.completed ?? 0),
       },
       storage: {
         attachmentsBytes: storageUsage.attachmentsBytes,
@@ -103,10 +119,10 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
         globalQuotaBytes: settings.globalStorageQuotaGb * GB,
       },
       webhooks: {
-        total: webhookRows.length,
-        delivered: webhookRows.filter((w) => w.status === "delivered").length,
-        pending: webhookRows.filter((w) => w.status === "pending").length,
-        failed: webhookRows.filter((w) => w.status === "failed").length,
+        total: Number(webhookCounts?.total ?? 0),
+        delivered: Number(webhookCounts?.delivered ?? 0),
+        pending: Number(webhookCounts?.pending ?? 0),
+        failed: Number(webhookCounts?.failed ?? 0),
       },
       settings,
     };
@@ -296,15 +312,10 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    const [usageMap, settings] = await Promise.all([
-      getAllUsersStorageUsage(),
+    const [usage, settings] = await Promise.all([
+      getUserStorageUsage(updated!.id),
       getSystemSettings(),
     ]);
-    const usage = usageMap.get(updated!.id) ?? {
-      attachmentsBytes: 0,
-      recordingsBytes: 0,
-      totalBytes: 0,
-    };
 
     const dto: AdminUserDTO = {
       id: updated!.id,
