@@ -72,6 +72,7 @@ class PythonTtsWorkerClient {
         },
       });
       this.child = child;
+      child.stdin.on("error", () => {});
 
       const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
       this.rl = rl;

@@ -317,6 +317,7 @@ export interface AgentSpeechEventDTO {
   text: string;
   priority: "direct" | "heartbeat";
   ttsEngine?: string | null;
+  deliveredViaLivekit?: boolean;
   audioBase64?: string | null;
   audioMimeType?: string | null;
   createdAt: string;

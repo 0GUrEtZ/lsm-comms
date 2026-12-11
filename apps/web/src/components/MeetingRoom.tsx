@@ -31,6 +31,7 @@ import {
   type LocalAudioTrack,
   type LocalVideoTrack,
   type Participant,
+  type RemoteAudioTrack,
   type RemoteParticipant,
   type RemoteTrackPublication,
   type TrackPublication,
@@ -293,6 +294,15 @@ function CallParticipantTile({
   const participantName = participant.name || participant.identity;
   const displayLabel = isLocal ? "Вы" : participantName;
   const avatarUrl = parseAvatarFromMetadata(participant.metadata);
+  let isAiAgent = participant.identity.startsWith("agent:");
+  if (!isAiAgent && participant.metadata) {
+    try {
+      const meta = JSON.parse(participant.metadata) as { isAiAgent?: boolean };
+      isAiAgent = Boolean(meta?.isAiAgent);
+    } catch {
+      // ignore malformed metadata
+    }
+  }
 
   const hasActiveVideo =
     isTrackReference(trackRef) &&
@@ -389,6 +399,11 @@ function CallParticipantTile({
         )}
         <span className="h-3 w-px bg-white/20" aria-hidden="true" />
         <span className="max-w-[160px] truncate font-medium leading-none">{displayLabel}</span>
+        {isAiAgent && (
+          <span className="rounded bg-violet-500/80 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white">
+            ИИ
+          </span>
+        )}
       </div>
 
       <ClownMaskOverlay
@@ -4197,7 +4212,43 @@ export function MeetingRoom({
 
   useEffect(() => {
     audioPlayerRef.current?.setMuted(agentVoiceMuted);
-  }, [agentVoiceMuted]);
+    const isAgentParticipant = (p: RemoteParticipant) => {
+      if (p.identity.startsWith("agent:")) return true;
+      if (!p.metadata) return false;
+      try {
+        const meta = JSON.parse(p.metadata) as { isAiAgent?: boolean };
+        return Boolean(meta?.isAiAgent);
+      } catch {
+        return false;
+      }
+    };
+    const syncAgentLivekitVolume = () => {
+      const targetVolume = agentVoiceMuted ? 0 : 1;
+      for (const p of room.remoteParticipants.values()) {
+        if (!isAgentParticipant(p)) continue;
+        for (const pub of p.audioTrackPublications.values()) {
+          const remoteTrack = pub.track as RemoteAudioTrack | undefined;
+          if (remoteTrack && typeof remoteTrack.setVolume === "function") {
+            remoteTrack.setVolume(targetVolume);
+          }
+        }
+      }
+    };
+
+    syncAgentLivekitVolume();
+    room.on(RoomEvent.TrackSubscribed, syncAgentLivekitVolume);
+    room.on(RoomEvent.TrackUnmuted, syncAgentLivekitVolume);
+    room.on(RoomEvent.ParticipantConnected, syncAgentLivekitVolume);
+    room.on(RoomEvent.Connected, syncAgentLivekitVolume);
+    room.on(RoomEvent.Reconnected, syncAgentLivekitVolume);
+    return () => {
+      room.off(RoomEvent.TrackSubscribed, syncAgentLivekitVolume);
+      room.off(RoomEvent.TrackUnmuted, syncAgentLivekitVolume);
+      room.off(RoomEvent.ParticipantConnected, syncAgentLivekitVolume);
+      room.off(RoomEvent.Connected, syncAgentLivekitVolume);
+      room.off(RoomEvent.Reconnected, syncAgentLivekitVolume);
+    };
+  }, [room, agentVoiceMuted]);
 
   useEffect(() => {
     audioPlayerRef.current?.setSinkId(mediaConfig.audioOutputDeviceId || "");

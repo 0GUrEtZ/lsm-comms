@@ -1637,6 +1637,7 @@ export const connectorSpeechSchema = z.object({
   alsoPostToChat: z.boolean().default(true),
   priority: agentSpeechPrioritySchema.default("direct"),
   ttsEngine: ttsEngineSchema.default("client_browser"),
+  deliveredViaLivekit: z.boolean().optional(),
   audioBase64: z.string().max(4_000_000).nullable().optional(),
   audioMimeType: z.string().trim().max(64).nullable().optional(),
   replyToSpeaker: z.string().trim().max(120).nullable().optional(),
@@ -1652,6 +1653,7 @@ export interface AgentSpeechEventDTO {
   chatMessageId: string | null;
   priority: AgentSpeechPriority;
   ttsEngine: TtsEngine;
+  deliveredViaLivekit?: boolean;
   audioBase64: string | null;
   audioMimeType: string | null;
   replyToSpeaker: string | null;

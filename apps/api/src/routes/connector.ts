@@ -56,7 +56,7 @@ import {
   verifyRecordingDownloadToken,
   type ConnectorTokenPayload,
 } from "../services/auth.js";
-import { receiveLivekitWebhook } from "../services/livekit.js";
+import { createLivekitParticipantToken, receiveLivekitWebhook } from "../services/livekit.js";
 import {
   controlRoomEndMeeting,
   controlRoomInviteColleague,
@@ -597,6 +597,7 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
         chatMessageId,
         priority: parsed.data.priority,
         ttsEngine: parsed.data.ttsEngine,
+        deliveredViaLivekit: Boolean(parsed.data.deliveredViaLivekit),
         audioBase64: parsed.data.audioBase64 ?? null,
         audioMimeType: parsed.data.audioMimeType ?? null,
         replyToSpeaker: parsed.data.replyToSpeaker ?? null,
@@ -919,6 +920,18 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
         capabilities: agent.capabilities,
       });
 
+      const canPublish =
+        row.session.mode === "active_voice" && agent.capabilities.includes("voice_speak");
+      const lkToken = await createLivekitParticipantToken({
+        roomName: row.meeting.livekitRoomName,
+        identity: row.session.livekitIdentity,
+        name: agent.displayName,
+        isExternal: false,
+        isAiAgent: true,
+        canSubscribe: agent.capabilities.includes("voice_listen"),
+        canPublish,
+      });
+
       return reply.send({
         sessionId: row.session.id,
         meetingId: row.meeting.id,
@@ -926,6 +939,13 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
         mode: row.session.mode,
         livekitRoomName: row.meeting.livekitRoomName,
         bearerToken,
+        livekit: {
+          url: env.LIVEKIT_PUBLIC_URL,
+          roomName: row.meeting.livekitRoomName,
+          token: lkToken,
+          identity: row.session.livekitIdentity,
+          canPublish,
+        },
       });
     },
   );

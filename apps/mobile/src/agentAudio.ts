@@ -108,6 +108,10 @@ export class MobileAgentAudioPlayer {
   }
 
   public play(event: AgentSpeechEventDTO): void {
+    if (event.deliveredViaLivekit) {
+      this.stop();
+      return;
+    }
     if (this.muted) return;
     this.stop();
     const seq = ++this.playSeq;

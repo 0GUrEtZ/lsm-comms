@@ -171,6 +171,7 @@ services:
       NODE_ENV: production
       PLUSHKIN_PORT: 4150
       API_PUBLIC_URL: http://api:4000
+      LIVEKIT_HOST: http://livekit:7880
       PLUSHKIN_STT_CACHE_DIR: /opt/stt-models
       PLUSHKIN_STT_IDLE_UNLOAD_SEC: 1800
       PLUSHKIN_TTS_MODELS_DIR: /opt/tts-models

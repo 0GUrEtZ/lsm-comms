@@ -10,6 +10,7 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
+    "@livekit/rtc-node": "^1.2.4",
     "@lsm/shared": "workspace:*",
     "dotenv": "^16.4.7",
     "fastify": "^5.3.2"

@@ -111,3 +111,17 @@
    - Сырой PCM 44.1/48 кГц кодируется в памяти через `ffmpeg` в **MP3 128 kbps** (в ~6 раз компактнее WAV 48 кГц) с безопасным fallback на WAV, для `Silero v5` поддерживается регулировка скорости через фильтр `atempo`.
 3. **Лицензионная прозрачность и синхронизация клиентов:**
    - В интерфейсах Web/Desktop (`AdminAiConfigTab`, `PlushkinDrawer`) и Mobile (`SettingsScreen`, `PlushkinModal`, API `/tts/preview` / `/api/v1/ai/client-settings`) отображается лицензия выбранного голоса: `TeraTTSv2` — `Open RAIL-M` (коммерческое использование разрешено с атрибуцией), `Silero v5_ru` — `CC-BY-NC` (только некоммерческое использование; для коммерческого без атрибуции используется `TeraTTSv2` или `Piper` MIT).
+
+---
+
+## Дополнение v2.2 (2026-12-11): Публикация голоса Плюшкина в LiveKit-комнату и запись через Egress
+
+1. **Проблема:** ранее голос Плюшкина отправлялся только через Socket.IO (`meeting:agent_speech`) как `audioBase64` и воспроизводился локально каждым клиентом (`AgentAudioPlayer` / `MobileAgentAudioPlayer`). Внутри самой LiveKit-комнаты у Плюшкина не было WebRTC-участника и аудиотрека, поэтому серверная запись LiveKit Egress (которая пишет композитный звук/видео LiveKit-комнаты) не содержала речи Плюшкина.
+2. **Архитектура доставки через LiveKit (`apps/ai-agent/src/livekit-publisher.ts`):**
+   - Подключён официальный FOSS SDK `@livekit/rtc-node` (Apache-2.0); `Dockerfile.ai-agent` переведён на `node:22-bookworm-slim` в builder-стадии для совпадения нативных биндингов `linux-*-gnu`.
+   - При активной сессии (`active_voice`) Плюшкин входит в LiveKit-комнату под своим `livekitIdentity` (предпочитая внутренний `LIVEKIT_HOST` вроде `ws://livekit:7880`, с fallback на `LIVEKIT_PUBLIC_URL`, режим `autoSubscribe: false` / `dynacast: false`), публикует аудиотрек `plushkin-voice` (`48 кГц` mono `AudioSource` + `TrackSource.SOURCE_MICROPHONE`) и подаёт 100 мс тишины, чтобы LiveKit Egress и SFU сразу подписались на трек.
+   - Синтезированный ответ декодируется через `ffmpeg` (`48 кГц s16le` + мягкая нормализация `volume=1.45,alimiter=limit=0.95`) и стримится 20-мс кадрами (`AudioFrame`); при `bargeIn` очередь `AudioSource.clearQueue()` мгновенно сбрасывается.
+   - В `GET /api/v1/connector/sessions/:sessionId/bootstrap` добавлен перевыпуск LiveKit-токена для устойчивости при реанимации сессии и переключении режима в `active_voice`.
+3. **Защита от двойного эха и мьют агента во всех клиентах:**
+   - В `connectorSpeechSchema` и `AgentSpeechEventDTO` добавлено поле `deliveredViaLivekit?: boolean`. Когда звук успешно опубликован в LiveKit, `audioBase64` в сокете не передаётся (`null`), а `AgentAudioPlayer` (Web/Desktop) и `MobileAgentAudioPlayer` (Mobile) пропускают локальное аудиовоспроизведение (сохраняя `lastSpokenText` и индикацию говорения для эхоподавления). При недоступности LiveKit сохраняется автоматический откат на `socket_fallback` (`audioBase64`).
+   - В `apps/web/src/components/MeetingRoom.tsx` кнопка «Заглушить голос агента» (`agentVoiceMuted`) дополнительно управляет `RemoteAudioTrack.setVolume(0|1)` и отображает бейдж `ИИ` на плитке агента; в `apps/mobile/src/screens/MeetingRoomScreen.tsx` управляет `pub.setSubscribed(!agentVoiceMuted)` на аудиотреках участника с `agent:` / `isAiAgent`.

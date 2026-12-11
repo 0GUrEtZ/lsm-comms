@@ -117,6 +117,7 @@ function RoomContent({
   onOpenChat,
   onOpenPlushkin,
   hasActiveAgent,
+  agentVoiceMuted,
   onFloorUpdate,
   onMinimize,
   onExpand,
@@ -140,6 +141,7 @@ function RoomContent({
   onOpenChat: () => void;
   onOpenPlushkin: () => void;
   hasActiveAgent: boolean;
+  agentVoiceMuted: boolean;
   onFloorUpdate: (speakingIdentities: string[]) => void;
   onMinimize: () => void;
   onExpand: () => void;
@@ -263,6 +265,42 @@ function RoomContent({
       }
     };
   }, [room, resyncLocalMedia, onSyncInvites, onFloorUpdate]);
+
+  useEffect(() => {
+    const isAgentRemote = (identity: string, metadata?: string) => {
+      if (identity.startsWith("agent:")) return true;
+      if (!metadata) return false;
+      try {
+        const meta = JSON.parse(metadata) as { isAiAgent?: boolean };
+        return Boolean(meta?.isAiAgent);
+      } catch {
+        return false;
+      }
+    };
+
+    const syncAgentSubscriptions = () => {
+      for (const participant of room.remoteParticipants.values()) {
+        if (!isAgentRemote(participant.identity, participant.metadata)) continue;
+        for (const pub of participant.audioTrackPublications.values()) {
+          if (pub.kind === Track.Kind.Audio && typeof pub.setSubscribed === "function") {
+            pub.setSubscribed(!agentVoiceMuted);
+          }
+        }
+      }
+    };
+
+    syncAgentSubscriptions();
+    room.on(RoomEvent.TrackPublished, syncAgentSubscriptions);
+    room.on(RoomEvent.ParticipantConnected, syncAgentSubscriptions);
+    room.on(RoomEvent.Connected, syncAgentSubscriptions);
+    room.on(RoomEvent.Reconnected, syncAgentSubscriptions);
+    return () => {
+      room.off(RoomEvent.TrackPublished, syncAgentSubscriptions);
+      room.off(RoomEvent.ParticipantConnected, syncAgentSubscriptions);
+      room.off(RoomEvent.Connected, syncAgentSubscriptions);
+      room.off(RoomEvent.Reconnected, syncAgentSubscriptions);
+    };
+  }, [room, agentVoiceMuted]);
 
   useEffect(() => {
     let appStateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1592,6 +1630,7 @@ export function MeetingRoomScreen({
           onOpenChat={() => setChatOpen(true)}
           onOpenPlushkin={() => setPlushkinOpen(true)}
           hasActiveAgent={Boolean(activeAgent)}
+          agentVoiceMuted={agentVoiceMuted}
           onFloorUpdate={handleFloorUpdate}
           onMinimize={onMinimize}
           onExpand={onExpand}

@@ -14,6 +14,11 @@ import {
   type TranscriptUtteranceDTO,
 } from "@lsm/shared";
 import { getAgentSecret, getApiBaseUrl, getPlushkinConfig } from "./config-client.js";
+import {
+  decodeAudioToPcm48k,
+  LivekitVoicePublisher,
+  resolveLivekitWsUrls,
+} from "./livekit-publisher.js";
 import { runLlmCompletion, type LlmMessage } from "./llm/router.js";
 import { processCallEndedSummaryIfApplicable } from "./stt/postprocess.js";
 import type { CommsSessionContext } from "./tools/comms.js";
@@ -33,6 +38,12 @@ export interface PlushkinSession {
   apiBaseUrl: string;
   bearerToken: string;
   livekitRoomName: string;
+  livekitUrl: string;
+  livekitToken: string;
+  livekitIdentity: string;
+  livekitCanPublish: boolean;
+  livekitPublisher?: LivekitVoicePublisher;
+  livekitConnectPromise?: Promise<LivekitVoicePublisher | null>;
   mode: AgentMode;
   status: AgentSessionStatus;
   createdAt: number;
@@ -106,6 +117,111 @@ function clearSessionTimers(session: PlushkinSession): void {
   session.followUpSpeakers.clear();
 }
 
+async function refreshSessionLivekitBootstrap(session: PlushkinSession): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `${getApiBaseUrl()}/api/v1/connector/sessions/${session.sessionId}/bootstrap`,
+      {
+        headers: { "x-lsm-agent-secret": getAgentSecret() },
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+    if (!res.ok) return false;
+    const data = (await res.json()) as {
+      bearerToken?: string;
+      livekit?: {
+        url: string;
+        roomName: string;
+        token: string;
+        identity: string;
+        canPublish: boolean;
+      };
+    };
+    if (data.bearerToken) {
+      session.bearerToken = data.bearerToken;
+    }
+    if (data.livekit) {
+      session.livekitUrl = data.livekit.url;
+      session.livekitRoomName = data.livekit.roomName;
+      session.livekitToken = data.livekit.token;
+      session.livekitIdentity = data.livekit.identity;
+      session.livekitCanPublish = Boolean(data.livekit.canPublish);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureLivekitPublisher(
+  session: PlushkinSession,
+): Promise<LivekitVoicePublisher | null> {
+  if (process.env.PLUSHKIN_LIVEKIT_AUDIO_ENABLED === "false" || session.mode !== "active_voice") {
+    return null;
+  }
+  if (session.livekitPublisher?.isConnected()) {
+    return session.livekitPublisher;
+  }
+  if (session.livekitConnectPromise) {
+    return session.livekitConnectPromise;
+  }
+
+  const promise = (async (): Promise<LivekitVoicePublisher | null> => {
+    if (!session.livekitToken || !session.livekitCanPublish) {
+      const refreshed = await refreshSessionLivekitBootstrap(session);
+      if (!refreshed || !session.livekitToken || !session.livekitCanPublish) {
+        return null;
+      }
+      if (session.livekitPublisher) {
+        await session.livekitPublisher.disconnect().catch(() => {});
+        session.livekitPublisher = undefined;
+      }
+    }
+
+    if (!session.livekitPublisher) {
+      const urls = resolveLivekitWsUrls(session.livekitUrl);
+      if (urls.length === 0) return null;
+      session.livekitPublisher = new LivekitVoicePublisher({
+        urls,
+        token: session.livekitToken,
+        roomName: session.livekitRoomName,
+        identity: session.livekitIdentity,
+        sessionId: session.sessionId,
+      });
+    }
+
+    if (await session.livekitPublisher.connect(4_500)) {
+      return session.livekitPublisher;
+    }
+
+    const refreshed = await refreshSessionLivekitBootstrap(session);
+    if (refreshed && session.livekitToken && session.livekitCanPublish) {
+      await session.livekitPublisher.disconnect().catch(() => {});
+      const urls = resolveLivekitWsUrls(session.livekitUrl);
+      if (urls.length > 0) {
+        session.livekitPublisher = new LivekitVoicePublisher({
+          urls,
+          token: session.livekitToken,
+          roomName: session.livekitRoomName,
+          identity: session.livekitIdentity,
+          sessionId: session.sessionId,
+        });
+        if (await session.livekitPublisher.connect(4_500)) {
+          return session.livekitPublisher;
+        }
+      }
+    }
+
+    return null;
+  })().finally(() => {
+    session.livekitConnectPromise = undefined;
+  });
+
+  session.livekitConnectPromise = promise;
+  return promise;
+}
+
 async function rehydrateSession(sessionId: string): Promise<PlushkinSession | null> {
   const existing = sessions.get(sessionId);
   if (existing) return existing;
@@ -131,6 +247,13 @@ async function rehydrateSession(sessionId: string): Promise<PlushkinSession | nu
         mode: AgentMode;
         livekitRoomName: string;
         bearerToken: string;
+        livekit?: {
+          url: string;
+          roomName: string;
+          token: string;
+          identity: string;
+          canPublish: boolean;
+        };
       };
 
       const cfg = await getPlushkinConfig();
@@ -140,7 +263,11 @@ async function rehydrateSession(sessionId: string): Promise<PlushkinSession | nu
         conversationId: data.conversationId,
         apiBaseUrl: `${getApiBaseUrl()}/api/v1/connector`,
         bearerToken: data.bearerToken,
-        livekitRoomName: data.livekitRoomName,
+        livekitRoomName: data.livekit?.roomName || data.livekitRoomName,
+        livekitUrl: data.livekit?.url || "",
+        livekitToken: data.livekit?.token || "",
+        livekitIdentity: data.livekit?.identity || "agent:plushkin",
+        livekitCanPublish: Boolean(data.livekit?.canPublish),
         mode: data.mode,
         status: "listening",
         createdAt: Date.now(),
@@ -164,6 +291,7 @@ async function rehydrateSession(sessionId: string): Promise<PlushkinSession | nu
       meetingModeHistory.set(session.meetingId, session.mode);
       if (session.mode === "active_voice") {
         startHeartbeatLoop(session, cfg.heartbeatIntervalSec);
+        void ensureLivekitPublisher(session).catch(() => {});
       }
       console.info(`[plushkin:rehydrate] Restored session ${session.sessionId} for meeting ${session.meetingId}`);
       return session;
@@ -367,6 +495,20 @@ async function deliverPoliteSpeech(input: {
     return;
   }
 
+  let pcm16: Int16Array | null = null;
+  let publisher: LivekitVoicePublisher | null = null;
+  if (
+    synth.audioBase64 &&
+    synth.audioMimeType &&
+    session.mode === "active_voice" &&
+    process.env.PLUSHKIN_LIVEKIT_AUDIO_ENABLED !== "false"
+  ) {
+    [pcm16, publisher] = await Promise.all([
+      decodeAudioToPcm48k(synth.audioBase64, synth.audioMimeType),
+      ensureLivekitPublisher(session),
+    ]);
+  }
+
   if (
     !input.skipFloorWait &&
     (session.bargeInCounter !== startBargeIn || !sessions.has(session.sessionId))
@@ -378,6 +520,7 @@ async function deliverPoliteSpeech(input: {
     return;
   }
 
+  const useLivekit = Boolean(pcm16 && publisher && publisher.isConnected());
   void postStatus(session, "speaking", "Озвучиваю ответ");
 
   try {
@@ -393,8 +536,9 @@ async function deliverPoliteSpeech(input: {
         alsoPostToChat: shouldPostToChat,
         priority,
         ttsEngine: synth.ttsEngine,
-        audioBase64: synth.audioBase64,
-        audioMimeType: synth.audioMimeType,
+        deliveredViaLivekit: useLivekit,
+        audioBase64: useLivekit ? null : synth.audioBase64,
+        audioMimeType: useLivekit ? null : synth.audioMimeType,
         replyToSpeaker: replyToSpeaker ?? null,
       }),
       signal: AbortSignal.timeout(15_000),
@@ -403,26 +547,45 @@ async function deliverPoliteSpeech(input: {
     console.error("[plushkin] Failed to send speech event:", err);
   }
 
+  let speakResult: { completed: boolean; durationMs: number } | null = null;
+  if (useLivekit && pcm16 && publisher) {
+    speakResult = await publisher.speakPcm(
+      pcm16,
+      () => session.bargeInCounter !== startBargeIn || !sessions.has(session.sessionId),
+    );
+    if (session.speakingDoneTimer) {
+      clearTimeout(session.speakingDoneTimer);
+      session.speakingDoneTimer = undefined;
+    }
+    if (sessions.has(session.sessionId) && session.status === "speaking") {
+      void postStatus(session, "listening", "Слушаю участников");
+    }
+  } else {
+    const estMs = Math.min(8000, Math.max(1200, finalSpokenText.length * 45));
+    if (session.speakingDoneTimer) clearTimeout(session.speakingDoneTimer);
+    session.speakingDoneTimer = setTimeout(() => {
+      if (sessions.has(session.sessionId) && session.status === "speaking") {
+        void postStatus(session, "listening", "Слушаю участников");
+      }
+    }, estMs);
+    session.speakingDoneTimer.unref?.();
+  }
+
   // Open 10s follow-up window if Plushkin asked a question to a specific participant
-  if (replyToSpeakerKey && spokenText.trim().endsWith("?")) {
+  if (
+    replyToSpeakerKey &&
+    spokenText.trim().endsWith("?") &&
+    (!speakResult || speakResult.completed)
+  ) {
     session.followUpSpeakers.set(replyToSpeakerKey, Date.now() + FOLLOW_UP_TTL_MS);
   }
 
   if (input.timingStartMs) {
     const totalMs = Date.now() - input.timingStartMs;
     console.info(
-      `[plushkin:timing] session=${session.sessionId.slice(0, 8)} llm=${input.llmMs ?? 0}ms floor=${floorMs}ms tts=${synth.latencyMs}ms engine=${synth.ttsEngine} voice=${synth.voiceUsed || cfg.ttsVoice || "default"} total=${totalMs}ms`,
+      `[plushkin:timing] session=${session.sessionId.slice(0, 8)} llm=${input.llmMs ?? 0}ms floor=${floorMs}ms tts=${synth.latencyMs}ms engine=${synth.ttsEngine} voice=${synth.voiceUsed || cfg.ttsVoice || "default"} delivery=${useLivekit ? "livekit" : "socket_fallback"} total=${totalMs}ms`,
     );
   }
-
-  const estMs = Math.min(8000, Math.max(1200, finalSpokenText.length * 45));
-  if (session.speakingDoneTimer) clearTimeout(session.speakingDoneTimer);
-  session.speakingDoneTimer = setTimeout(() => {
-    if (sessions.has(session.sessionId) && session.status === "speaking") {
-      void postStatus(session, "listening", "Слушаю участников");
-    }
-  }, estMs);
-  session.speakingDoneTimer.unref?.();
 }
 
 async function runAgentTurnWithTools(input: {
@@ -789,6 +952,10 @@ export async function handleSessionRequested(
     apiBaseUrl: payload.api.baseUrl,
     bearerToken: payload.api.bearerToken,
     livekitRoomName: payload.livekit.roomName,
+    livekitUrl: payload.livekit.url,
+    livekitToken: payload.livekit.token,
+    livekitIdentity: payload.livekit.identity,
+    livekitCanPublish: payload.mode === "active_voice",
     mode: payload.mode,
     status: "joining",
     createdAt: Date.now(),
@@ -813,6 +980,7 @@ export async function handleSessionRequested(
 
   if (session.mode === "active_voice") {
     startHeartbeatLoop(session, cfg.heartbeatIntervalSec);
+    void ensureLivekitPublisher(session).catch(() => {});
   }
 
   void (async () => {
@@ -957,6 +1125,7 @@ export async function handleFloorUpdated(payload: AgentFloorUpdateWebhook): Prom
   }
   if (payload.bargeIn) {
     session.bargeInCounter++;
+    session.livekitPublisher?.stopSpeaking();
     if (session.status === "speaking" || session.status === "waiting_for_silence") {
       void postStatus(
         session,
@@ -979,7 +1148,9 @@ export async function handleModeChanged(payload: AgentModeChangedWebhook): Promi
   const cfg = await getPlushkinConfig();
 
   if (payload.mode === "active_voice") {
+    session.livekitCanPublish = false; // Force fresh token with canPublish=true via bootstrap
     startHeartbeatLoop(session, cfg.heartbeatIntervalSec);
+    void ensureLivekitPublisher(session).catch(() => {});
     await postStatus(
       session,
       "listening",
@@ -990,6 +1161,9 @@ export async function handleModeChanged(payload: AgentModeChangedWebhook): Promi
       clearInterval(session.heartbeatTimer);
       session.heartbeatTimer = undefined;
     }
+    const pub = session.livekitPublisher;
+    session.livekitPublisher = undefined;
+    void pub?.disconnect().catch(() => {});
     await postStatus(session, "listening", "Переключён в режим постобработки");
   }
 }
@@ -1002,6 +1176,9 @@ export async function handleSessionTerminated(
 
   clearSessionTimers(session);
   sessions.delete(payload.sessionId);
+  const pub = session.livekitPublisher;
+  session.livekitPublisher = undefined;
+  void pub?.disconnect().catch(() => {});
 
   if (session.rollingSummary && session.mode === "active_voice") {
     await postChatMessage(
@@ -1020,6 +1197,9 @@ export async function handleCallEnded(payload: AgentCallEndedWebhook): Promise<v
       if (session.mode === "active_voice") wasActiveMode = true;
       clearSessionTimers(session);
       sessions.delete(id);
+      const pub = session.livekitPublisher;
+      session.livekitPublisher = undefined;
+      void pub?.disconnect().catch(() => {});
     }
   }
 

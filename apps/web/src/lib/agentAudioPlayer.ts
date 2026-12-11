@@ -94,10 +94,31 @@ export class AgentAudioPlayer {
   }
 
   public play(event: AgentSpeechEventDTO): void {
+    const cleanText = sanitizeTextForSpeech(event.text) || event.text.trim();
+    if (event.deliveredViaLivekit) {
+      this.stop();
+      this.lastSpokenText = cleanText;
+      if (!this.muted) {
+        const seq = this.playSeq;
+        this.isPlaying = true;
+        this.onSpeakingChange?.(true, event.speechId);
+        if (typeof window !== "undefined") {
+          const estMs = Math.min(25_000, Math.max(1_800, cleanText.length * 65));
+          this.watchdogTimer = window.setTimeout(() => {
+            if (seq === this.playSeq && this.isPlaying) {
+              this.isPlaying = false;
+              this.lastEndedAt = Date.now();
+              this.onSpeakingChange?.(false, null);
+            }
+          }, estMs);
+        }
+      }
+      return;
+    }
+
     if (this.muted) return;
     this.stop();
     const seq = ++this.playSeq;
-    const cleanText = sanitizeTextForSpeech(event.text) || event.text.trim();
     this.lastSpokenText = cleanText;
 
     // 1. Server-synthesized neural/local TTS (Edge Neural / Piper / OpenAI-compatible / OS TTS)

@@ -1312,14 +1312,15 @@ async function main() {
             .find(
               (e) =>
                 e.ttsEngine === "silero_v5" &&
-                e.audioMimeType === "audio/mpeg" &&
-                typeof e.audioBase64 === "string" &&
-                e.audioBase64.length > 1000,
+                (e.deliveredViaLivekit === true ||
+                  (e.audioMimeType === "audio/mpeg" &&
+                    typeof e.audioBase64 === "string" &&
+                    e.audioBase64.length > 1000)),
             ),
-        20_000,
+        25_000,
         150,
       );
-      assert(sileroSpeech, "Live meeting:agent_speech did not arrive with silero_v5 + audio/mpeg");
+      assert(sileroSpeech, "Live meeting:agent_speech did not arrive with silero_v5 (LiveKit or audio/mpeg)");
 
       // Switch live to TeraTTSv2 (ru_m5)
       await page.waitForTimeout(600);
@@ -1351,20 +1352,23 @@ async function main() {
             .find(
               (e) =>
                 e.ttsEngine === "teratts_v2" &&
-                e.audioMimeType === "audio/mpeg" &&
-                typeof e.audioBase64 === "string" &&
-                e.audioBase64.length > 1000,
+                (e.deliveredViaLivekit === true ||
+                  (e.audioMimeType === "audio/mpeg" &&
+                    typeof e.audioBase64 === "string" &&
+                    e.audioBase64.length > 1000)),
             ),
-        25_000,
+        30_000,
         150,
       );
-      assert(teraSpeech, "Live meeting:agent_speech did not arrive with teratts_v2 + audio/mpeg");
+      assert(teraSpeech, "Live meeting:agent_speech did not arrive with teratts_v2 (LiveKit or audio/mpeg)");
 
       report.checks.liveDrawerVoiceSwitch = {
-        sileroAudioB64Len: sileroSpeech.audioBase64.length,
-        sileroMime: sileroSpeech.audioMimeType,
-        terattsAudioB64Len: teraSpeech.audioBase64.length,
-        terattsMime: teraSpeech.audioMimeType,
+        sileroDeliveredViaLivekit: Boolean(sileroSpeech.deliveredViaLivekit),
+        sileroAudioB64Len: sileroSpeech.audioBase64?.length ?? 0,
+        sileroMime: sileroSpeech.audioMimeType ?? null,
+        terattsDeliveredViaLivekit: Boolean(teraSpeech.deliveredViaLivekit),
+        terattsAudioB64Len: teraSpeech.audioBase64?.length ?? 0,
+        terattsMime: teraSpeech.audioMimeType ?? null,
       };
 
       // Switch back to client_browser for remaining security/postprocess checks
