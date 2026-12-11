@@ -12,7 +12,13 @@ import {
 import { LSM_SIGNATURE_HEADER, verifyWebhookSignature } from "@lsm/shared/crypto";
 import { getAgentSecret, getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
 import { PlushkinPoolSupervisor } from "./pool-supervisor.js";
-import { testServerStt, transcribeAudioChunk, warmupServerStt } from "./stt/transcriber.js";
+import {
+  testServerStt,
+  transcribeAudioChunk,
+  transcribePreparedFileWithGigaAm,
+  warmupServerStt,
+} from "./stt/transcriber.js";
+import { jiraCreateIssue } from "./tools/jira.js";
 import { synthesizeLocalSpeech, warmupLocalTts } from "./tts/synthesizer.js";
 
 config({ path: path.resolve(import.meta.dirname, "../../../.env") });
@@ -86,6 +92,16 @@ async function main() {
     return reply.send({ ok: true, pool: supervisor.getStatus() });
   });
 
+  function triggerActiveVoiceWarmup(): void {
+    // Pre-warm local GigaAM STT and heavy TTS workers sequentially so CPU doesn't contend
+    void getPlushkinConfig()
+      .then(async (cfg) => {
+        await warmupServerStt(cfg);
+        await warmupLocalTts(cfg);
+      })
+      .catch(() => {});
+  }
+
   app.post("/tts/preview", async (request, reply) => {
     if (!verifyAdminHeader(request, reply)) return;
     let bodyObj: {
@@ -97,6 +113,7 @@ async function main() {
       ttsModel?: string;
       piperModelPath?: string;
       text?: string;
+      preferredFormat?: string;
       internalProxy?: boolean;
     } = {};
     try {
@@ -122,7 +139,8 @@ async function main() {
     const previewText =
       bodyObj.text?.trim() ||
       "Привет! Я Плюшкин. Голос настроен, задержки снижены, готов помочь на встрече.";
-    const synth = await synthesizeLocalSpeech(effectiveCfg, previewText);
+    const preferredFormat = bodyObj.preferredFormat === "wav" ? "wav" : "mp3";
+    const synth = await synthesizeLocalSpeech(effectiveCfg, previewText, { preferredFormat });
 
     const resolvedVoice = synth.voiceUsed ?? effectiveCfg.ttsVoice;
     return reply.send({
@@ -144,6 +162,10 @@ async function main() {
       audioBase64?: string;
       mimeType?: string;
       language?: string;
+      filePath?: string;
+      engine?: string;
+      model?: string;
+      internalProxy?: boolean;
     } = {};
     try {
       bodyObj = typeof request.body === "string" && request.body ? JSON.parse(request.body) : {};
@@ -151,12 +173,42 @@ async function main() {
       return reply.code(400).send({ ok: false, error: "Invalid JSON body" });
     }
 
+    const baseCfg = await getPlushkinConfig();
+    const effectiveCfg = {
+      ...baseCfg,
+      ...(bodyObj.internalProxy && bodyObj.engine === "gigaam_onnx"
+        ? { serverSttEngine: "gigaam_onnx" as const }
+        : {}),
+      ...(bodyObj.model?.trim() ? { serverSttModel: bodyObj.model.trim() } : {}),
+    };
+
+    if (bodyObj.filePath && typeof bodyObj.filePath === "string") {
+      const res = await transcribePreparedFileWithGigaAm(effectiveCfg, bodyObj.filePath);
+      if (res.error) {
+        return reply.code(502).send({
+          ok: false,
+          text: null,
+          engine: res.engineUsed,
+          model: res.modelUsed,
+          latencyMs: res.latencyMs,
+          error: res.error,
+        });
+      }
+      return reply.send({
+        ok: true,
+        text: res.text,
+        engine: res.engineUsed,
+        model: res.modelUsed,
+        latencyMs: res.latencyMs,
+        confidence: res.confidence,
+      });
+    }
+
     if (!bodyObj.audioBase64 || typeof bodyObj.audioBase64 !== "string") {
       return reply.code(400).send({ ok: false, error: "Missing audioBase64" });
     }
 
-    const cfg = await getPlushkinConfig();
-    const res = await transcribeAudioChunk(cfg, {
+    const res = await transcribeAudioChunk(effectiveCfg, {
       audioBase64: bodyObj.audioBase64,
       mimeType: bodyObj.mimeType || "audio/wav",
       language: bodyObj.language || "ru",
@@ -243,6 +295,80 @@ async function main() {
     },
   );
 
+  app.post<{ Params: { sessionId: string } }>(
+    "/sessions/:sessionId/catch-up",
+    async (request, reply) => {
+      if (!verifyAdminHeader(request, reply)) return;
+      let bodyObj: {
+        meetingId?: string;
+        requesterName?: string;
+        sinceMinutes?: number;
+      } = {};
+      try {
+        bodyObj = typeof request.body === "string" && request.body ? JSON.parse(request.body) : {};
+      } catch {
+        return reply.code(400).send({ error: "Invalid JSON body" });
+      }
+
+      const catchUp = await supervisor.requestCatchUp(request.params.sessionId, {
+        meetingId: typeof bodyObj.meetingId === "string" ? bodyObj.meetingId : undefined,
+        requesterName: typeof bodyObj.requesterName === "string" ? bodyObj.requesterName : undefined,
+        sinceMinutes:
+          typeof bodyObj.sinceMinutes === "number" && Number.isFinite(bodyObj.sinceMinutes)
+            ? bodyObj.sinceMinutes
+            : undefined,
+      });
+
+      if (!catchUp) {
+        return reply.code(404).send({ error: "Active session not found" });
+      }
+      return reply.send(catchUp);
+    },
+  );
+
+  app.post("/tools/create-jira", async (request, reply) => {
+    if (!verifyAdminHeader(request, reply)) return;
+    let bodyObj: {
+      meetingId?: string;
+      actionItemId?: string;
+      summary?: string;
+      description?: string;
+      projectKey?: string;
+      issueType?: string;
+    } = {};
+    try {
+      bodyObj = typeof request.body === "string" && request.body ? JSON.parse(request.body) : {};
+    } catch {
+      return reply.code(400).send({ ok: false, error: "Invalid JSON body" });
+    }
+
+    const summary = typeof bodyObj.summary === "string" ? bodyObj.summary.trim() : "";
+    if (!summary) {
+      return reply.code(400).send({ ok: false, error: "Missing summary" });
+    }
+
+    const cfg = await getPlushkinConfig(true);
+    const result = await jiraCreateIssue(cfg, {
+      summary,
+      description: typeof bodyObj.description === "string" ? bodyObj.description : undefined,
+      projectKey: typeof bodyObj.projectKey === "string" ? bodyObj.projectKey : undefined,
+      issueType: typeof bodyObj.issueType === "string" ? bodyObj.issueType : undefined,
+    });
+
+    if (!result.ok) {
+      return reply.code(502).send(result);
+    }
+
+    return reply.send({
+      ok: true,
+      key: result.key,
+      jiraKey: result.key,
+      url: result.url,
+      jiraUrl: result.url,
+      summary: result.summary,
+    });
+  });
+
   app.post("/v1/lsm-hook/sessions", async (request, reply) => {
     const rawBody = typeof request.body === "string" ? request.body : "";
     const sig = request.headers[LSM_SIGNATURE_HEADER];
@@ -265,13 +391,7 @@ async function main() {
 
     const assigned = await supervisor.dispatchSessionRequested(payload);
     if (payload.mode === "active_voice") {
-      // Pre-warm local GigaAM STT and heavy TTS workers sequentially so CPU doesn't contend
-      void getPlushkinConfig()
-        .then(async (cfg) => {
-          await warmupServerStt(cfg);
-          await warmupLocalTts(cfg);
-        })
-        .catch(() => {});
+      triggerActiveVoiceWarmup();
     }
     app.log.info(
       {
@@ -307,6 +427,9 @@ async function main() {
     }
 
     supervisor.dispatchEvent(payload);
+    if (payload.event === "agent.mode.changed" && payload.mode === "active_voice") {
+      triggerActiveVoiceWarmup();
+    }
     return reply.send({ ok: true });
   });
 
@@ -316,13 +439,12 @@ async function main() {
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    supervisor.stop();
-    void app
-      .close()
-      .catch(() => {})
-      .finally(() => {
-        setTimeout(() => process.exit(0), 500).unref();
-      });
+    void Promise.allSettled([
+      supervisor.stopAndDrain(2_500),
+      app.close().catch(() => {}),
+    ]).finally(() => {
+      process.exit(0);
+    });
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);

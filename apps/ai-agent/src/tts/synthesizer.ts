@@ -18,6 +18,10 @@ import { getAgentSecret } from "../config-client.js";
 
 const execFileAsync = promisify(execFile);
 
+export interface SynthesizeSpeechOptions {
+  preferredFormat?: "mp3" | "wav";
+}
+
 export interface SynthesizedSpeech {
   ttsEngine: TtsEngine;
   audioBase64: string | null;
@@ -139,6 +143,7 @@ class PythonTtsWorkerClient {
       speed: number;
       modelPath?: string;
       timeoutSec?: number;
+      preferredFormat?: "mp3" | "wav";
     },
     timeoutMs: number,
   ): Promise<{ audioBase64: string; audioMimeType: string; voiceUsed?: string } | null> {
@@ -401,41 +406,48 @@ async function synthesizeWithPiper(
 async function synthesizeWithOpenAiTts(
   cfg: AiAgentRuntimeConfigDTO,
   text: string,
+  preferredFormat: "mp3" | "wav" = "mp3",
 ): Promise<{ audioBase64: string; audioMimeType: string; voiceUsed: string } | null> {
   if (!cfg.ttsApiUrl) return null;
-  try {
-    const headers: Record<string, string> = { "content-type": "application/json" };
-    if (cfg.ttsApiKey) headers.authorization = `Bearer ${cfg.ttsApiKey}`;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (cfg.ttsApiKey) headers.authorization = `Bearer ${cfg.ttsApiKey}`;
 
-    const base = cfg.ttsApiUrl.replace(/\/+$/, "");
-    const url = base.endsWith("/audio/speech") ? base : `${base}/audio/speech`;
-    const voice = cfg.ttsVoice || "alloy";
-    const model = cfg.ttsModel || "gpt-4o-mini-tts";
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        voice,
-        input: text,
-        speed: cfg.ttsSpeed || 1.0,
-        response_format: "mp3",
-      }),
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!res.ok) return null;
+  const base = cfg.ttsApiUrl.replace(/\/+$/, "");
+  const url = base.endsWith("/audio/speech") ? base : `${base}/audio/speech`;
+  const voice = cfg.ttsVoice || "alloy";
+  const model = cfg.ttsModel || "gpt-4o-mini-tts";
+  const formats: Array<"mp3" | "wav"> = preferredFormat === "wav" ? ["wav", "mp3"] : ["mp3"];
 
-    const arr = Buffer.from(await res.arrayBuffer());
-    if (arr.length < 100 || arr.length > 2_800_000) return null;
-    const contentType = res.headers.get("content-type") || "audio/mpeg";
-    return {
-      audioBase64: arr.toString("base64"),
-      audioMimeType: contentType.split(";")[0] || "audio/mpeg",
-      voiceUsed: voice,
-    };
-  } catch {
-    return null;
+  for (const responseFormat of formats) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          voice,
+          input: text,
+          speed: cfg.ttsSpeed || 1.0,
+          response_format: responseFormat,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) continue;
+
+      const arr = Buffer.from(await res.arrayBuffer());
+      if (arr.length < 100 || arr.length > 2_800_000) continue;
+      const defaultMime = responseFormat === "wav" ? "audio/wav" : "audio/mpeg";
+      const contentType = res.headers.get("content-type") || defaultMime;
+      return {
+        audioBase64: arr.toString("base64"),
+        audioMimeType: contentType.split(";")[0] || defaultMime,
+        voiceUsed: voice,
+      };
+    } catch {
+      // try next format or return null
+    }
   }
+  return null;
 }
 
 async function synthesizeWithSystemOs(
@@ -475,6 +487,7 @@ async function synthesizeWithSystemOs(
 async function synthesizeWithTeraTts(
   cfg: AiAgentRuntimeConfigDTO,
   text: string,
+  preferredFormat: "mp3" | "wav" = "mp3",
 ): Promise<{ audioBase64: string; audioMimeType: string; voiceUsed: string } | null> {
   const voice = resolveTeraTtsVoice(cfg.ttsVoice);
   const res = await ttsWorker.request(
@@ -483,6 +496,7 @@ async function synthesizeWithTeraTts(
       text,
       voice,
       speed: cfg.ttsSpeed || 1.0,
+      preferredFormat,
     },
     24_000,
   );
@@ -497,6 +511,7 @@ async function synthesizeWithTeraTts(
 async function synthesizeWithSilero(
   cfg: AiAgentRuntimeConfigDTO,
   text: string,
+  preferredFormat: "mp3" | "wav" = "mp3",
 ): Promise<{ audioBase64: string; audioMimeType: string; voiceUsed: string } | null> {
   const voice = resolveSileroVoice(cfg.ttsVoice);
   const res = await ttsWorker.request(
@@ -505,6 +520,7 @@ async function synthesizeWithSilero(
       text,
       voice,
       speed: cfg.ttsSpeed || 1.0,
+      preferredFormat,
     },
     16_000,
   );
@@ -520,6 +536,7 @@ async function synthesizeViaSupervisorProxy(
   cfg: AiAgentRuntimeConfigDTO,
   cleanText: string,
   startedAt: number,
+  preferredFormat: "mp3" | "wav" = "mp3",
 ): Promise<SynthesizedSpeech | null> {
   const port = Number(process.env.PLUSHKIN_PORT ?? 4150);
   try {
@@ -537,6 +554,7 @@ async function synthesizeViaSupervisorProxy(
         ttsModel: cfg.ttsModel,
         piperModelPath: cfg.piperModelPath,
         text: cleanText,
+        preferredFormat,
         internalProxy: true,
       }),
       signal: AbortSignal.timeout(30_000),
@@ -576,9 +594,11 @@ async function synthesizeViaSupervisorProxy(
 export async function synthesizeLocalSpeech(
   cfg: AiAgentRuntimeConfigDTO,
   rawText: string,
+  options?: SynthesizeSpeechOptions,
 ): Promise<SynthesizedSpeech> {
   const startedAt = Date.now();
-  const cleanText = sanitizeTextForSpeech(rawText);
+  const preferredFormat = options?.preferredFormat === "wav" ? "wav" : "mp3";
+  const cleanText = sanitizeTextForSpeech(rawText, cfg.glossary);
   if (!cleanText || cfg.ttsEngine === "client_browser") {
     return {
       ttsEngine: "client_browser",
@@ -592,12 +612,12 @@ export async function synthesizeLocalSpeech(
   // Forked pool workers MUST ONLY delegate heavy Python synthesis to the supervisor process
   // so at most ONE Python tts_worker stays resident in RAM (never spawn duplicate ~800 MiB workers!).
   if (process.env.PLUSHKIN_WORKER_ID && process.env.PLUSHKIN_TTS_PROXY_SUPERVISOR !== "false") {
-    const proxied = await synthesizeViaSupervisorProxy(cfg, cleanText, startedAt);
+    const proxied = await synthesizeViaSupervisorProxy(cfg, cleanText, startedAt, preferredFormat);
     if (proxied) return proxied;
 
     // Lightweight HTTP fallback only (zero local Python/PyTorch RAM)
     if (cfg.ttsApiUrl) {
-      const api = await synthesizeWithOpenAiTts(cfg, cleanText);
+      const api = await synthesizeWithOpenAiTts(cfg, cleanText, preferredFormat);
       if (api) {
         return {
           ttsEngine: "openai_compatible",
@@ -620,7 +640,7 @@ export async function synthesizeLocalSpeech(
   }
 
   const tryTeraTts = async (): Promise<SynthesizedSpeech | null> => {
-    const tera = await synthesizeWithTeraTts(cfg, cleanText);
+    const tera = await synthesizeWithTeraTts(cfg, cleanText, preferredFormat);
     if (!tera) return null;
     return {
       ttsEngine: "teratts_v2",
@@ -633,7 +653,7 @@ export async function synthesizeLocalSpeech(
   };
 
   const trySilero = async (): Promise<SynthesizedSpeech | null> => {
-    const silero = await synthesizeWithSilero(cfg, cleanText);
+    const silero = await synthesizeWithSilero(cfg, cleanText, preferredFormat);
     if (!silero) return null;
     return {
       ttsEngine: "silero_v5",
@@ -646,7 +666,7 @@ export async function synthesizeLocalSpeech(
   };
 
   const tryOpenAi = async (): Promise<SynthesizedSpeech | null> => {
-    const api = await synthesizeWithOpenAiTts(cfg, cleanText);
+    const api = await synthesizeWithOpenAiTts(cfg, cleanText, preferredFormat);
     if (!api) return null;
     return {
       ttsEngine: "openai_compatible",
@@ -798,8 +818,8 @@ export function warmupLocalTts(cfg: AiAgentRuntimeConfigDTO): Promise<void> {
     try {
       const res =
         targetEngine === "teratts_v2"
-          ? await synthesizeWithTeraTts(cfg, "Привет.")
-          : await synthesizeWithSilero(cfg, "Привет.");
+          ? await synthesizeWithTeraTts(cfg, "Привет.", "wav")
+          : await synthesizeWithSilero(cfg, "Привет.", "wav");
       if (res) {
         lastWarmedEngine = targetEngine;
         lastWarmedAt = Date.now();

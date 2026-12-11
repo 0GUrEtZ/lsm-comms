@@ -235,6 +235,7 @@ async function callAnthropicStyle(input: {
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
   temperature: number;
+  jsonMode?: boolean;
   maxTokens?: number;
   timeoutMs?: number;
 }): Promise<LlmCompletionResult> {
@@ -281,20 +282,18 @@ async function callAnthropicStyle(input: {
     });
   }
 
-  const payload: Record<string, unknown> = {
-    model: input.model,
-    max_tokens: input.maxTokens ?? 1024,
-    temperature: input.temperature,
-    messages: nonSystem,
-  };
-  if (systemMsg) payload.system = systemMsg;
-  if (input.tools && input.tools.length > 0) {
-    payload.tools = input.tools.map((t) => ({
-      name: t.name,
-      description: t.description,
-      input_schema: t.parameters,
-    }));
-  }
+  const wantJson = Boolean(input.jsonMode && (!input.tools || input.tools.length === 0));
+  const effectiveSystem = wantJson
+    ? [
+        systemMsg,
+        "STRICT OUTPUT FORMAT: Respond ONLY with a single valid raw JSON object. Never include markdown code fences (```) or explanatory text.",
+      ]
+        .filter(Boolean)
+        .join("\n\n")
+    : systemMsg;
+
+  const canPrefill =
+    wantJson && nonSystem.length > 0 && nonSystem[nonSystem.length - 1]?.role === "user";
 
   const reqHeaders: Record<string, string> = {
     "content-type": "application/json",
@@ -307,28 +306,59 @@ async function callAnthropicStyle(input: {
     reqHeaders["x-api-key"] = input.token;
   }
 
-  const res = await fetch(`${input.baseUrl.replace(/\/+$/, "")}/messages`, {
-    method: "POST",
-    headers: reqHeaders,
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
-  });
+  const sendAnthropic = async (usePrefill: boolean) => {
+    const payload: Record<string, unknown> = {
+      model: input.model,
+      max_tokens: input.maxTokens ?? 1024,
+      temperature: input.temperature,
+      messages: usePrefill
+        ? [...nonSystem, { role: "assistant" as const, content: "{" }]
+        : nonSystem,
+    };
+    if (effectiveSystem) payload.system = effectiveSystem;
+    if (input.tools && input.tools.length > 0) {
+      payload.tools = input.tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+      }));
+    }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Anthropic HTTP ${res.status}: ${errText.slice(0, 260)}`);
-  }
+    const res = await fetch(`${input.baseUrl.replace(/\/+$/, "")}/messages`, {
+      method: "POST",
+      headers: reqHeaders,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
+    });
 
-  const data = (await res.json()) as {
-    content?: Array<
-      | { type: "text"; text?: string }
-      | { type: "tool_use"; id?: string; name?: string; input?: Record<string, unknown> }
-    >;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      if (usePrefill && res.status === 400) {
+        return null;
+      }
+      throw new Error(`Anthropic HTTP ${res.status}: ${errText.slice(0, 260)}`);
+    }
+
+    const data = (await res.json()) as {
+      content?: Array<
+        | { type: "text"; text?: string }
+        | { type: "tool_use"; id?: string; name?: string; input?: Record<string, unknown> }
+      >;
+    };
+    return { data, usedPrefill: usePrefill };
   };
+
+  let resp = await sendAnthropic(canPrefill);
+  if (resp === null) {
+    resp = await sendAnthropic(false);
+  }
+  if (!resp) {
+    throw new Error("Anthropic HTTP 400: request rejected");
+  }
 
   let text = "";
   const toolCalls: LlmToolCall[] = [];
-  for (const block of data.content ?? []) {
+  for (const block of resp.data.content ?? []) {
     if (block.type === "text" && block.text) {
       text += (text ? "\n" : "") + block.text;
     } else if (block.type === "tool_use" && block.name) {
@@ -340,8 +370,16 @@ async function callAnthropicStyle(input: {
     }
   }
 
+  let finalContent = text.trim();
+  if (resp.usedPrefill && finalContent && !finalContent.startsWith("{")) {
+    finalContent = `{${finalContent}`;
+  }
+  if (wantJson) {
+    finalContent = finalContent.replace(/^```json\s*|\s*```$/gi, "").trim();
+  }
+
   return {
-    content: text.trim(),
+    content: finalContent,
     toolCalls,
     providerUsed: input.isOAuthBearer ? "oauth_anthropic" : "anthropic",
     modelUsed: input.model,
@@ -357,6 +395,7 @@ async function callGeminiStyle(input: {
   messages: LlmMessage[];
   tools?: LlmToolDefinition[];
   temperature: number;
+  jsonMode?: boolean;
   maxTokens?: number;
   timeoutMs?: number;
 }): Promise<LlmCompletionResult> {
@@ -419,6 +458,9 @@ async function callGeminiStyle(input: {
   };
   if (typeof input.maxTokens === "number" && input.maxTokens > 0) {
     generationConfig.maxOutputTokens = input.maxTokens;
+  }
+  if (input.jsonMode && (!input.tools || input.tools.length === 0)) {
+    generationConfig.responseMimeType = "application/json";
   }
 
   const payload: Record<string, unknown> = {
@@ -504,6 +546,67 @@ function extractTargetNameFromCommand(command: string, triggerPattern: RegExp): 
   return cleaned.slice(0, 80);
 }
 
+function extractHeuristicInsights(rawLines: string[]): {
+  summary: string;
+  decisions: string[];
+  actionItems: Array<{ text: string; assigneeName: string | null; dueDate: string | null }>;
+  openQuestions: string[];
+} {
+  const cleanLines = rawLines
+    .map((l) => l.trim())
+    .filter((l) => l.length > 3 && !l.startsWith("===") && !l.startsWith("###"));
+
+  const decisions: string[] = [];
+  const actionItems: Array<{ text: string; assigneeName: string | null; dueDate: string | null }> = [];
+  const openQuestions: string[] = [];
+
+  for (const line of cleanLines) {
+    const match = line.match(/^(?:\[[^\]]+\]\s*)?([^:]{1,60}):\s*(.+)$/);
+    const speaker = match?.[1]?.trim() || null;
+    const body = (match?.[2] ?? line).trim();
+    if (body.length < 4) continue;
+
+    if (
+      /(решили|договорились|согласовали|утвердили|приняли решение|будем использовать|остановились на)/i.test(
+        body,
+      ) &&
+      decisions.length < 10
+    ) {
+      decisions.push(body.slice(0, 260));
+    }
+
+    if (
+      /(нужно|надо|задача|экшен|action|сдела[тьй]|подготов[иь]|провер[иь]|завед[иь]|отправ[иь]|напиш[иь]|назнач[иь]|постав[иь]|обнов[иь])/i.test(
+        body,
+      ) &&
+      actionItems.length < 15
+    ) {
+      const dueMatch = body.match(
+        /\b(до\s+(?:завтра|понедельника|вторника|среды|четверга|пятницы|субботы|воскресенья|конца\s+(?:дня|недели)|\d{1,2}[./]\d{1,2}))\b/i,
+      );
+      actionItems.push({
+        text: body.slice(0, 280),
+        assigneeName: speaker,
+        dueDate: dueMatch?.[1] ?? null,
+      });
+    }
+
+    if (
+      body.endsWith("?") &&
+      !/(ты\s+тут|ты\s+здесь|слышишь|как\s+дела)\??$/i.test(body) &&
+      openQuestions.length < 10
+    ) {
+      openQuestions.push((speaker ? `${speaker}: ${body}` : body).slice(0, 260));
+    }
+  }
+
+  const recentSnippets = cleanLines.slice(-6).map((l) => `- ${l.slice(0, 160)}`).join("\n");
+  const summary =
+    recentSnippets || "Обсуждение идёт в штатном режиме, явных поручений пока не было.";
+
+  return { summary, decisions, actionItems, openQuestions };
+}
+
 /**
  * Local deterministic Russian heuristic engine used when llmProvider === "local_heuristic"
  * or as graceful fallback if all configured external LLM models fail.
@@ -554,26 +657,68 @@ function runLocalHeuristic(input: {
     }
   }
 
-  // Heartbeat JSON decision mode
+  // JSON decision / structured insights / catch-up modes
   if (input.jsonMode) {
-    const lines = lastUser
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith("[") || l.includes(":"));
-    const recentSnippets = lines.slice(-5).map((l) => `- ${l.slice(0, 140)}`).join("\n");
-    const summary =
-      recentSnippets || "Обсуждение идёт в штатном режиме, явных поручений пока не было.";
-
-    const wantsJira = /(заведи|создай|поставь)\s+(задач|тикет|баг).*(jira|джир)/i.test(lastUser);
-    const wantsConfluence = /(найди|посмотри|проверь).*(confluence|конфлю|документац|регламент)/i.test(
-      lastUser,
+    const rawLines = lastUser.split("\n").map((l) => l.trim());
+    const speakerLines = rawLines.filter((l) => l.startsWith("[") || l.includes(":"));
+    const extracted = extractHeuristicInsights(
+      speakerLines.length > 0 ? speakerLines : rawLines,
     );
-    const wantsMeeting = /(назначь|запланируй|поставь)\s+встреч/i.test(lastUser);
+
+    if (lower.includes("catch-up") || lower.includes("что я пропустил")) {
+      const keyPoints = speakerLines.slice(-5).map((l) => l.slice(0, 180));
+      return {
+        content: JSON.stringify({
+          summary: extracted.summary,
+          keyPoints,
+          decisions: extracted.decisions,
+          actionItems: extracted.actionItems,
+        }),
+        toolCalls: [],
+        providerUsed: "local_heuristic",
+        modelUsed: "builtin-ru-v2",
+      };
+    }
+
+    if (lower.includes("итоговое саммари") || lower.includes("структурированное саммари")) {
+      return {
+        content: JSON.stringify({
+          summary: extracted.summary,
+          decisions: extracted.decisions,
+          actionItems: extracted.actionItems,
+          openQuestions: extracted.openQuestions,
+        }),
+        toolCalls: [],
+        providerUsed: "local_heuristic",
+        modelUsed: "builtin-ru-v2",
+      };
+    }
+
+    // Heartbeat JSON decision mode — external speakers NEVER trigger corporate tool actions
+    const canProactivelyAct = input.speakerTier !== "external";
+    const wantsJira =
+      canProactivelyAct &&
+      /(заведи|завести|завед[ёе]м|создай|создать|создадим|поставь|поставить|поставим)\s+(задач|тикет|баг).*(jira|джир)/i.test(
+        lastUser,
+      );
+    const wantsConfluence =
+      canProactivelyAct &&
+      /(найди|найти|посмотри|посмотреть|проверь|проверить).*(confluence|конфлю|документац|регламент)/i.test(
+        lastUser,
+      );
+    const wantsMeeting =
+      canProactivelyAct &&
+      /(назначь|назначить|назначим|запланируй|запланировать|запланируем|поставь|поставить)\s+встреч/i.test(
+        lastUser,
+      );
 
     if (wantsJira || wantsConfluence || wantsMeeting) {
       return {
         content: JSON.stringify({
-          updatedSummary: summary,
+          updatedSummary: extracted.summary,
+          decisions: extracted.decisions,
+          actionItems: extracted.actionItems,
+          openQuestions: extracted.openQuestions,
           decision: "speak_and_act",
           confidence: 0.86,
           reason: wantsJira
@@ -587,7 +732,7 @@ function runLocalHeuristic(input: {
               ? "Коллеги, сейчас проверю документацию в Конфлюенс и пришлю ссылку в чат."
               : "Коллеги, запланирую следующую встречу и отправлю ссылку в чат.",
           suggestedAction: wantsJira ? "jira_create" : wantsConfluence ? "confluence_search" : "comms_meeting",
-          actionQuery: lines[lines.length - 1] ?? "",
+          actionQuery: speakerLines[speakerLines.length - 1] ?? "",
         }),
         toolCalls: [],
         providerUsed: "local_heuristic",
@@ -597,7 +742,10 @@ function runLocalHeuristic(input: {
 
     return {
       content: JSON.stringify({
-        updatedSummary: summary,
+        updatedSummary: extracted.summary,
+        decisions: extracted.decisions,
+        actionItems: extracted.actionItems,
+        openQuestions: extracted.openQuestions,
         decision: "silent",
         confidence: 0.35,
         reason: "Идёт рабочее обсуждение, вмешательство не требуется.",
@@ -617,7 +765,7 @@ function runLocalHeuristic(input: {
   // If external guest asked for restricted room/corporate actions, politely refuse
   if (
     input.speakerTier === "external" &&
-    /(запис|замьют|заглуш|микрофон|кик|удали|выгони|впусти|лобби|заверши\s+встреч|jira|джир|confluence|конфлю|позови|сотрудник|назначь\s+встреч)/i.test(
+    /(запис|замьют|заглуш|микрофон|кик|удали|выгони|впусти|лобби|заверши\s+встреч|jira|джир|confluence|конфлю|позови|сотрудник|назначь\s+встреч|календар|занятост|расписан|опрос|истори[юя]\s+чат|транскрипт)/i.test(
       cmdLower,
     )
   ) {
@@ -896,6 +1044,117 @@ function runLocalHeuristic(input: {
     };
   }
 
+  // Poll creation
+  if (
+    availableTools.has("room_create_poll") &&
+    /(создай|запусти|сделай|проведи).*(опрос|голосование)/i.test(cmdLower)
+  ) {
+    const cleanQ = commandFocus
+      .replace(/^.*?(?:опрос|голосование)\s*(?:на тему|по вопросу|про|о)?\s*/i, "")
+      .trim();
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_room_poll",
+          name: "room_create_poll",
+          arguments: {
+            question: cleanQ || "Согласны с предложением?",
+            options: ["Да", "Нет", "Нужно обсудить"],
+          },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  // Calendar availability / schedule
+  if (
+    availableTools.has("calendar_check_availability") &&
+    /(когда\s+свобод|проверь\s+занятост|подбери\s+слот|свободное\s+окно|свободен\s+ли)/i.test(
+      cmdLower,
+    )
+  ) {
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_cal_avail",
+          name: "calendar_check_availability",
+          arguments: { durationMinutes: 30 },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (
+    availableTools.has("calendar_list_schedule") &&
+    /(мо[ёе]\s+расписани|что\s+в\s+календаре|какие\s+встречи\s+сегодня|расписание\s+на)/i.test(
+      cmdLower,
+    )
+  ) {
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_cal_sched",
+          name: "calendar_list_schedule",
+          arguments: {},
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  // Transcript / chat history search
+  if (
+    availableTools.has("meeting_search_transcript") &&
+    /(что\s+говорил|найди\s+в\s+транскрипте|напомни\s+что\s+обсуждали|поищи\s+в\s+записи|кто\s+сказал)/i.test(
+      cmdLower,
+    )
+  ) {
+    const q = commandFocus
+      .replace(/^.*?(?:говорил[аи]?|сказал[аи]?|обсуждали|транскрипте)\s*(?:про|о|об)?\s*/i, "")
+      .trim()
+      .slice(0, 100);
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_search_transcript",
+          name: "meeting_search_transcript",
+          arguments: { query: q || "" },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
+  if (
+    availableTools.has("comms_read_chat_history") &&
+    /(что\s+писали\s+в\s+чате|прочитай\s+чат|истори[яю]\s+чата|последние\s+сообщения)/i.test(
+      cmdLower,
+    )
+  ) {
+    return {
+      content: "",
+      toolCalls: [
+        {
+          id: "heur_read_chat",
+          name: "comms_read_chat_history",
+          arguments: { limit: 15 },
+        },
+      ],
+      providerUsed: "local_heuristic",
+      modelUsed: "builtin-ru-v2",
+    };
+  }
+
   // Chat send
   if (
     availableTools.has("comms_send_chat_message") &&
@@ -1056,6 +1315,7 @@ export async function runLlmCompletion(input: {
         messages,
         tools,
         temperature: cfg.llmTemperature,
+        jsonMode,
         maxTokens: input.maxTokens,
         timeoutMs: input.timeoutMs,
       });
@@ -1072,6 +1332,7 @@ export async function runLlmCompletion(input: {
         messages,
         tools,
         temperature: cfg.llmTemperature,
+        jsonMode,
         maxTokens: input.maxTokens,
         timeoutMs: input.timeoutMs,
       });
@@ -1091,6 +1352,7 @@ export async function runLlmCompletion(input: {
           messages,
           tools,
           temperature: cfg.llmTemperature,
+          jsonMode,
           maxTokens: input.maxTokens,
           timeoutMs: input.timeoutMs,
         });
@@ -1105,6 +1367,7 @@ export async function runLlmCompletion(input: {
           messages,
           tools,
           temperature: cfg.llmTemperature,
+          jsonMode,
           maxTokens: input.maxTokens,
           timeoutMs: input.timeoutMs,
         });

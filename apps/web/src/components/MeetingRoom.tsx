@@ -86,12 +86,15 @@ import {
   type AgentMode,
   type AgentSessionStatus,
   type AgentToolExecutionDTO,
+  type AgentToolProgressEventDTO,
   type CallInviteDTO,
   type ClientSttMode,
   type JoinMeetingResponse,
   type LobbyRequestDTO,
+  type MeetingAiInsightsDTO,
   type RecordingMode,
   type ServerToClientEvents,
+  type SpeakerTalkTimeDTO,
   type TranscriptUtteranceDTO,
   type TtsEngine,
   type UserRole,
@@ -486,6 +489,11 @@ interface MeetingWorkspaceProps {
   transcriptSegments: TranscriptUtteranceDTO[];
   latestHeartbeat: AgentHeartbeatEventDTO | null;
   toolLogs: AgentToolExecutionDTO[];
+  toolProgress: AgentToolProgressEventDTO | null;
+  meetingInsights: MeetingAiInsightsDTO | null;
+  speakerTalkTime: SpeakerTalkTimeDTO[];
+  onInsightsChange: (next: MeetingAiInsightsDTO | null) => void;
+  onRefreshInsights: () => Promise<void>;
   onSendManualUtterance: (text: string, forceDirect: boolean) => Promise<void>;
   plushkinTtsEngine?: TtsEngine;
   plushkinTtsVoice?: string;
@@ -608,6 +616,11 @@ function MeetingWorkspace({
   transcriptSegments,
   latestHeartbeat,
   toolLogs,
+  toolProgress,
+  meetingInsights,
+  speakerTalkTime,
+  onInsightsChange,
+  onRefreshInsights,
   onSendManualUtterance,
   plushkinTtsEngine,
   plushkinTtsVoice,
@@ -2502,7 +2515,11 @@ function MeetingWorkspace({
       {/* Центральная область: видеосцена + опциональная правая панель (Чат / Участники) */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Видеосцена */}
-        <div className="relative flex flex-1 min-w-0 flex-col px-5 py-2 gap-3 overflow-hidden">
+        <div
+          className={`relative flex-1 min-w-0 flex-col px-3 sm:px-5 py-2 gap-3 overflow-hidden ${
+            rightPanel ? "hidden sm:flex" : "flex"
+          }`}
+        >
           <CallToastStack toasts={toasts} />
           <CallReactionsLayer reactions={floatingReactions} />
 
@@ -2691,6 +2708,11 @@ function MeetingWorkspace({
           <PlushkinDrawer
             open={true}
             onClose={() => setRightPanel(null)}
+            meetingId={session.meeting.id}
+            meetingTitle={meetingTitle}
+            authToken={session.chatToken}
+            mutationToken={userToken}
+            canManageInsights={isEmployee}
             isHost={isHost}
             agents={agents}
             activeAgent={activeAgent}
@@ -2710,6 +2732,11 @@ function MeetingWorkspace({
             segments={transcriptSegments}
             latestHeartbeat={latestHeartbeat}
             toolLogs={toolLogs}
+            toolProgress={toolProgress}
+            insights={meetingInsights}
+            talkTime={speakerTalkTime}
+            onInsightsChange={onInsightsChange}
+            onRefreshInsights={onRefreshInsights}
             onSendManualUtterance={onSendManualUtterance}
             ttsEngine={plushkinTtsEngine}
             ttsVoice={plushkinTtsVoice}
@@ -3414,6 +3441,9 @@ export function MeetingRoom({
   const [transcriptSegments, setTranscriptSegments] = useState<TranscriptUtteranceDTO[]>([]);
   const [latestHeartbeat, setLatestHeartbeat] = useState<AgentHeartbeatEventDTO | null>(null);
   const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
+  const [toolProgress, setToolProgress] = useState<AgentToolProgressEventDTO | null>(null);
+  const [meetingInsights, setMeetingInsights] = useState<MeetingAiInsightsDTO | null>(null);
+  const [speakerTalkTime, setSpeakerTalkTime] = useState<SpeakerTalkTimeDTO[]>([]);
   const [clientAiSettings, setClientAiSettings] = useState<{
     wakeWords: string[];
     serverSttAvailable: boolean;
@@ -3424,6 +3454,8 @@ export function MeetingRoom({
 
   const audioPlayerRef = useRef<AgentAudioPlayer | null>(null);
   const sttControllerRef = useRef<ClientLocalSttController | null>(null);
+  const toolProgressClearTimerRef = useRef<number | null>(null);
+  const insightsRefreshTimerRef = useRef<number | null>(null);
   const activeAgentRef = useRef<ActiveAgentState>(activeAgent);
   activeAgentRef.current = activeAgent;
   const clientAiSettingsRef = useRef(clientAiSettings);
@@ -4147,6 +4179,19 @@ export function MeetingRoom({
     }
   }, [pushToast, recordingBusy, session.meeting.id, userToken]);
 
+  const refreshInsights = useCallback(async () => {
+    if (!isEmployee) return;
+    try {
+      const res = await api.getMeetingInsights(session.chatToken, session.meeting.id);
+      if (!unmountedRef.current) {
+        setMeetingInsights(res?.insights ?? null);
+        setSpeakerTalkTime(Array.isArray(res?.talkTime) ? res.talkTime : []);
+      }
+    } catch {
+      // Ignore transient insights fetch errors
+    }
+  }, [isEmployee, session.chatToken, session.meeting.id]);
+
   // Phase 4: инициализация AudioPlayer, загрузка настроек STT и транскрипта, Socket.IO события Плюшкина
   useEffect(() => {
     const player = new AgentAudioPlayer((playing) => {
@@ -4168,7 +4213,7 @@ export function MeetingRoom({
       .catch(() => {});
 
     let active = true;
-    const reloadTranscript = () => {
+    const reloadTranscriptAndInsights = () => {
       api
         .getMeetingTranscript(session.chatToken, session.meeting.id)
         .then((res) => {
@@ -4178,9 +4223,19 @@ export function MeetingRoom({
           setToolLogs(res.toolLogs);
         })
         .catch(() => {});
+      if (isEmployee) {
+        api
+          .getMeetingInsights(session.chatToken, session.meeting.id)
+          .then((res) => {
+            if (!active) return;
+            setMeetingInsights(res?.insights ?? null);
+            setSpeakerTalkTime(Array.isArray(res?.talkTime) ? res.talkTime : []);
+          })
+          .catch(() => {});
+      }
     };
 
-    reloadTranscript();
+    reloadTranscriptAndInsights();
 
     const { socket, release } = acquireSharedSocket(session.chatToken);
     const releaseRoom = retainSharedRoom(
@@ -4190,17 +4245,23 @@ export function MeetingRoom({
       session.meeting.conversationId,
     );
     const detachRecovery = attachSocketLifecycleRecovery(socket, () => {
-      if (active) reloadTranscript();
+      if (active) reloadTranscriptAndInsights();
     });
 
     const onConnect = () => {
-      if (active) reloadTranscript();
+      if (active) reloadTranscriptAndInsights();
     };
 
     const onAgentStatus: ServerToClientEvents["meeting:agent_status"] = (ev) => {
       if (ev.meetingId !== session.meeting.id) return;
-      if (ev.status === "disconnected" || ev.status === "error") {
+      const statusStr = ev.status as string;
+      if (statusStr === "disconnected" || statusStr === "error") {
         setActiveAgent(null);
+        setToolProgress(null);
+        if (toolProgressClearTimerRef.current !== null) {
+          window.clearTimeout(toolProgressClearTimerRef.current);
+          toolProgressClearTimerRef.current = null;
+        }
         player.stop();
       } else {
         setActiveAgent({
@@ -4211,6 +4272,9 @@ export function MeetingRoom({
           status: ev.status,
           detail: ev.detail ?? null,
         });
+        if (statusStr === "listening" || statusStr === "idle") {
+          player.finishLivekitPlayback();
+        }
       }
     };
 
@@ -4220,6 +4284,15 @@ export function MeetingRoom({
         if (prev.some((p) => p.id === seg.id)) return prev;
         return [...prev.slice(-199), seg];
       });
+      if (insightsRefreshTimerRef.current !== null) {
+        window.clearTimeout(insightsRefreshTimerRef.current);
+      }
+      insightsRefreshTimerRef.current = window.setTimeout(() => {
+        insightsRefreshTimerRef.current = null;
+        if (active) {
+          void refreshInsights();
+        }
+      }, 1500);
     };
 
     const onAgentSpeech: ServerToClientEvents["meeting:agent_speech"] = (speech) => {
@@ -4252,6 +4325,26 @@ export function MeetingRoom({
       });
     };
 
+    const onAgentToolProgress: ServerToClientEvents["meeting:agent_tool_progress"] = (ev) => {
+      if (ev.callSessionId !== session.meeting.id) return;
+      if (toolProgressClearTimerRef.current !== null) {
+        window.clearTimeout(toolProgressClearTimerRef.current);
+        toolProgressClearTimerRef.current = null;
+      }
+      setToolProgress(ev);
+      if (ev.status !== "running") {
+        toolProgressClearTimerRef.current = window.setTimeout(() => {
+          toolProgressClearTimerRef.current = null;
+          setToolProgress((prev) => (prev === ev ? null : prev));
+        }, 4_000);
+      }
+    };
+
+    const onAgentInsights: ServerToClientEvents["meeting:agent_insights"] = (ev) => {
+      if (ev.meetingId !== session.meeting.id) return;
+      setMeetingInsights(ev.insights);
+    };
+
     const onMeetingRecording: ServerToClientEvents["meeting:recording"] = (ev) => {
       if (ev.meetingId !== session.meeting.id) return;
       const isRec = ev.status === "active";
@@ -4275,11 +4368,21 @@ export function MeetingRoom({
     socket.on("meeting:agent_speech_cancel", onAgentSpeechCancel);
     socket.on("meeting:agent_heartbeat", onAgentHeartbeat);
     socket.on("meeting:agent_tool_log", onAgentToolLog);
+    socket.on("meeting:agent_tool_progress", onAgentToolProgress);
+    socket.on("meeting:agent_insights", onAgentInsights);
     socket.on("meeting:recording", onMeetingRecording);
     socket.on("meeting:room_updated", onRoomUpdated);
 
     return () => {
       active = false;
+      if (toolProgressClearTimerRef.current !== null) {
+        window.clearTimeout(toolProgressClearTimerRef.current);
+        toolProgressClearTimerRef.current = null;
+      }
+      if (insightsRefreshTimerRef.current !== null) {
+        window.clearTimeout(insightsRefreshTimerRef.current);
+        insightsRefreshTimerRef.current = null;
+      }
       detachRecovery();
       socket.off("connect", onConnect);
       socket.off("meeting:agent_status", onAgentStatus);
@@ -4288,6 +4391,8 @@ export function MeetingRoom({
       socket.off("meeting:agent_speech_cancel", onAgentSpeechCancel);
       socket.off("meeting:agent_heartbeat", onAgentHeartbeat);
       socket.off("meeting:agent_tool_log", onAgentToolLog);
+      socket.off("meeting:agent_tool_progress", onAgentToolProgress);
+      socket.off("meeting:agent_insights", onAgentInsights);
       socket.off("meeting:recording", onMeetingRecording);
       socket.off("meeting:room_updated", onRoomUpdated);
       player.stop();
@@ -4295,7 +4400,7 @@ export function MeetingRoom({
       releaseRoom();
       release();
     };
-  }, [pushToast, session.chatToken, session.meeting.conversationId, session.meeting.id]);
+  }, [isEmployee, pushToast, refreshInsights, session.chatToken, session.meeting.conversationId, session.meeting.id]);
 
   useEffect(() => {
     audioPlayerRef.current?.setMuted(agentVoiceMuted);
@@ -4748,6 +4853,11 @@ export function MeetingRoom({
           transcriptSegments={transcriptSegments}
           latestHeartbeat={latestHeartbeat}
           toolLogs={toolLogs}
+          toolProgress={toolProgress}
+          meetingInsights={meetingInsights}
+          speakerTalkTime={speakerTalkTime}
+          onInsightsChange={setMeetingInsights}
+          onRefreshInsights={refreshInsights}
           onSendManualUtterance={sendManualUtterance}
           plushkinTtsEngine={plushkinTtsEngine}
           plushkinTtsVoice={plushkinTtsVoice}

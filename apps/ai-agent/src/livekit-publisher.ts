@@ -21,6 +21,64 @@ function mimeToFfmpegInputFormat(mimeType: string): string | null {
   return null;
 }
 
+function tryDecodeWav48kMonoPcm16(inputBuf: Buffer): Int16Array | null {
+  if (inputBuf.length < 44) return null;
+  if (inputBuf.toString("ascii", 0, 4) !== "RIFF" || inputBuf.toString("ascii", 8, 12) !== "WAVE") {
+    return null;
+  }
+
+  let audioFormat = 0;
+  let channels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataOffset = -1;
+  let dataLength = 0;
+
+  let offset = 12;
+  while (offset + 8 <= inputBuf.length) {
+    const chunkId = inputBuf.toString("ascii", offset, offset + 4);
+    const chunkSize = inputBuf.readUInt32LE(offset + 4);
+    const bodyOffset = offset + 8;
+
+    if (chunkId === "fmt " && chunkSize >= 16 && bodyOffset + 16 <= inputBuf.length) {
+      audioFormat = inputBuf.readUInt16LE(bodyOffset);
+      channels = inputBuf.readUInt16LE(bodyOffset + 2);
+      sampleRate = inputBuf.readUInt32LE(bodyOffset + 4);
+      bitsPerSample = inputBuf.readUInt16LE(bodyOffset + 14);
+    } else if (chunkId === "data") {
+      dataOffset = bodyOffset;
+      dataLength = Math.min(chunkSize, Math.max(0, inputBuf.length - bodyOffset));
+      break;
+    }
+
+    const paddedSize = chunkSize + (chunkSize % 2);
+    if (bodyOffset + paddedSize <= offset) break;
+    offset = bodyOffset + paddedSize;
+  }
+
+  if (
+    audioFormat !== 1 ||
+    channels !== CHANNELS ||
+    sampleRate !== SAMPLE_RATE ||
+    bitsPerSample !== 16 ||
+    dataOffset < 0
+  ) {
+    return null;
+  }
+
+  const usableBytes = dataLength - (dataLength % 2);
+  if (usableBytes < SAMPLES_PER_FRAME * 2) return null;
+
+  const sampleCount = usableBytes / 2;
+  const out = new Int16Array(sampleCount);
+  const peakLimit = 31128; // ~0.95 of full-scale int16
+  for (let i = 0; i < sampleCount; i++) {
+    const boosted = inputBuf.readInt16LE(dataOffset + i * 2) * 1.45;
+    out[i] = boosted > peakLimit ? peakLimit : boosted < -peakLimit ? -peakLimit : Math.round(boosted);
+  }
+  return out;
+}
+
 /**
  * Decodes synthesized speech bytes (MP3/WAV/OGG) into 48 kHz mono PCM16 frames
  * normalized slightly louder with peak limiting for crisp WebRTC/Egress audio.
@@ -33,8 +91,13 @@ export async function decodeAudioToPcm48k(
   const inputBuf = Buffer.from(audioBase64, "base64");
   if (inputBuf.length < 64) return null;
 
-  const args = ["-hide_banner", "-loglevel", "error"];
   const fmt = mimeToFfmpegInputFormat(audioMimeType);
+  if (fmt === "wav" || inputBuf.toString("ascii", 0, 4) === "RIFF") {
+    const fastPcm = tryDecodeWav48kMonoPcm16(inputBuf);
+    if (fastPcm) return fastPcm;
+  }
+
+  const args = ["-hide_banner", "-loglevel", "error"];
   if (fmt) {
     args.push("-f", fmt);
   }
@@ -92,7 +155,7 @@ export async function decodeAudioToPcm48k(
       }
       const raw = Buffer.concat(chunks);
       const usableBytes = raw.length - (raw.length % 2);
-      if (usableBytes < SAMPLES_PER_FRAME) {
+      if (usableBytes < SAMPLES_PER_FRAME * 2) {
         finish(null);
         return;
       }
@@ -193,20 +256,42 @@ export class LivekitVoicePublisher {
         let track: LocalAudioTrack | null = null;
 
         try {
-          await Promise.race([
-            room.connect(url, this.token, { autoSubscribe: false, dynacast: false }),
-            new Promise<never>((_, reject) => {
-              const t = setTimeout(
-                () => reject(new Error(`LiveKit connect timeout (${timeoutMs}ms)`)),
-                timeoutMs,
-              );
-              t.unref?.();
-            }),
-          ]);
+          let connectTimer: ReturnType<typeof setTimeout> | null = null;
+          let timedOut = false;
+          const connectPromise = room.connect(url, this.token, {
+            autoSubscribe: false,
+            dynacast: false,
+          });
+          try {
+            await Promise.race([
+              connectPromise,
+              new Promise<never>((_, reject) => {
+                connectTimer = setTimeout(() => {
+                  timedOut = true;
+                  reject(new Error(`LiveKit connect timeout (${timeoutMs}ms)`));
+                }, timeoutMs);
+                connectTimer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (connectTimer) {
+              clearTimeout(connectTimer);
+              connectTimer = null;
+            }
+            if (timedOut || this.disposed) {
+              void connectPromise
+                .then(() => room.disconnect().catch(() => {}))
+                .catch(() => {});
+            }
+          }
 
           if (this.disposed) {
             await room.disconnect().catch(() => {});
             return false;
+          }
+
+          if (!room.localParticipant) {
+            throw new Error("Missing localParticipant");
           }
 
           source = new AudioSource(SAMPLE_RATE, CHANNELS);
@@ -215,10 +300,21 @@ export class LivekitVoicePublisher {
             source: TrackSource.SOURCE_MICROPHONE,
             dtx: true,
           });
-          await room.localParticipant?.publishTrack(track, pubOpts);
+          await room.localParticipant.publishTrack(track, pubOpts);
+
+          if (this.disposed) {
+            await track.close(true).catch(() => {});
+            await room.disconnect().catch(() => {});
+            return false;
+          }
 
           // Prime LiveKit SFU & Egress subscription immediately with 100 ms of silence
           for (let i = 0; i < 5; i++) {
+            if (this.disposed) {
+              await track.close(true).catch(() => {});
+              await room.disconnect().catch(() => {});
+              return false;
+            }
             await source.captureFrame(
               new AudioFrame(
                 new Int16Array(SAMPLES_PER_FRAME),
@@ -227,6 +323,11 @@ export class LivekitVoicePublisher {
                 SAMPLES_PER_FRAME,
               ),
             );
+            if (this.disposed) {
+              await track.close(true).catch(() => {});
+              await room.disconnect().catch(() => {});
+              return false;
+            }
           }
 
           room.on(RoomEvent.Disconnected, () => {
@@ -244,6 +345,12 @@ export class LivekitVoicePublisher {
               }
             }
           });
+
+          if (this.disposed) {
+            await track.close(true).catch(() => {});
+            await room.disconnect().catch(() => {});
+            return false;
+          }
 
           this.room = room;
           this.source = source;
@@ -392,6 +499,16 @@ export class LivekitVoicePublisher {
   public async disconnect(): Promise<void> {
     this.disposed = true;
     this.stopSpeaking();
+
+    if (this.connectInFlight) {
+      await Promise.race([
+        this.connectInFlight.catch(() => {}),
+        new Promise<void>((r) => {
+          const t = setTimeout(r, 1_500);
+          t.unref?.();
+        }),
+      ]);
+    }
 
     const room = this.room;
     const track = this.track;

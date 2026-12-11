@@ -58,6 +58,41 @@ export class MobileAgentAudioPlayer {
   private currentPlayer: AudioPlayer | null = null;
   private currentSub: { remove(): void } | null = null;
   private currentFile: File | null = null;
+  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private isPlaying = false;
+  private livekitPlaying = false;
+  private onSpeakingChange?: (speaking: boolean, speechId: string | null) => void;
+
+  constructor(onSpeakingChange?: (speaking: boolean, speechId: string | null) => void) {
+    this.onSpeakingChange = onSpeakingChange;
+  }
+
+  public getIsPlaying(): boolean {
+    return this.isPlaying;
+  }
+
+  private clearTimer(): void {
+    if (this.watchdogTimer !== null) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private setSpeaking(speaking: boolean, speechId: string | null): void {
+    if (this.isPlaying === speaking && (!speaking || speechId === null)) {
+      return;
+    }
+    this.isPlaying = speaking;
+    this.onSpeakingChange?.(speaking, speechId);
+  }
+
+  public stopSpeakingTimer(): void {
+    this.clearTimer();
+    if (this.livekitPlaying) {
+      this.livekitPlaying = false;
+      this.setSpeaking(false, null);
+    }
+  }
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
@@ -68,12 +103,15 @@ export class MobileAgentAudioPlayer {
 
   public stop(): void {
     this.playSeq++;
+    this.clearTimer();
+    this.livekitPlaying = false;
     this.cleanupNativePlayer();
     try {
       void Speech.stop().catch(() => {});
     } catch {
       // ignore
     }
+    this.setSpeaking(false, null);
   }
 
   private cleanupNativePlayer(): void {
@@ -108,22 +146,41 @@ export class MobileAgentAudioPlayer {
   }
 
   public play(event: AgentSpeechEventDTO): void {
+    const cleanText = sanitizeTextForSpeechMobile(event.text) || event.text.trim();
     if (event.deliveredViaLivekit) {
       this.stop();
+      if (!this.muted) {
+        const seq = this.playSeq;
+        const estMs = Math.min(25_000, Math.max(1_800, cleanText.length * 65));
+        this.livekitPlaying = true;
+        this.setSpeaking(true, event.speechId);
+        this.watchdogTimer = setTimeout(() => {
+          this.watchdogTimer = null;
+          if (seq === this.playSeq && this.livekitPlaying) {
+            this.livekitPlaying = false;
+            this.setSpeaking(false, null);
+          }
+        }, estMs);
+      }
       return;
     }
     if (this.muted) return;
     this.stop();
     const seq = ++this.playSeq;
-    const cleanText = sanitizeTextForSpeechMobile(event.text) || event.text.trim();
 
     if (event.audioBase64 && event.audioMimeType) {
-      const played = this.playBase64Audio(event.audioBase64, event.audioMimeType, seq, cleanText);
+      const played = this.playBase64Audio(
+        event.audioBase64,
+        event.audioMimeType,
+        seq,
+        cleanText,
+        event.speechId,
+      );
       if (played) return;
     }
 
     if (cleanText) {
-      this.speakViaNativeTts(cleanText, seq);
+      this.speakViaNativeTts(cleanText, seq, event.speechId);
     }
   }
 
@@ -132,6 +189,7 @@ export class MobileAgentAudioPlayer {
     mimeType: string,
     seq: number,
     fallbackText: string,
+    speechId: string,
   ): boolean {
     try {
       const ext = extensionForMime(mimeType);
@@ -151,33 +209,62 @@ export class MobileAgentAudioPlayer {
       const player = createAudioPlayer(file.uri);
       this.currentFile = file;
       this.currentPlayer = player;
+      this.setSpeaking(true, speechId);
+
+      this.watchdogTimer = setTimeout(() => {
+        this.watchdogTimer = null;
+        if (seq === this.playSeq) {
+          this.cleanupNativePlayer();
+          this.setSpeaking(false, null);
+        }
+      }, 30_000);
+
       this.currentSub = player.addListener("playbackStatusUpdate", (status) => {
         if (seq !== this.playSeq) return;
         if (status.didJustFinish) {
+          this.clearTimer();
           this.cleanupNativePlayer();
+          this.setSpeaking(false, null);
         }
       });
 
       player.play();
       return true;
     } catch {
+      this.clearTimer();
       this.cleanupNativePlayer();
+      this.setSpeaking(false, null);
       if (seq === this.playSeq && fallbackText) {
-        this.speakViaNativeTts(fallbackText, seq);
+        this.speakViaNativeTts(fallbackText, seq, speechId);
       }
       return false;
     }
   }
 
-  private speakViaNativeTts(text: string, seq: number): void {
+  private speakViaNativeTts(text: string, seq: number, speechId: string): void {
     if (seq !== this.playSeq) return;
+    const finish = () => {
+      if (seq !== this.playSeq) return;
+      this.clearTimer();
+      this.setSpeaking(false, null);
+    };
     try {
+      this.setSpeaking(true, speechId);
+      const maxExpectedMs = Math.min(25_000, Math.max(6_000, text.length * 140));
+      this.watchdogTimer = setTimeout(() => {
+        this.watchdogTimer = null;
+        finish();
+      }, maxExpectedMs);
+
       Speech.speak(text, {
         language: "ru-RU",
         rate: 1.0,
+        onDone: finish,
+        onStopped: finish,
+        onError: finish,
       });
     } catch {
-      // ignore if speech engine unavailable
+      finish();
     }
   }
 }

@@ -126,6 +126,7 @@ export interface ConnectorTokenPayload {
   agentName: string;
   conversationId: string;
   capabilities: AgentCapability[];
+  scope?: "meeting" | "chat_mention";
 }
 
 export type AnyAuthToken = UserTokenPayload | GuestTokenPayload | ConnectorTokenPayload;
@@ -172,6 +173,8 @@ export async function signConnectorToken(input: {
   agentName: string;
   conversationId: string;
   capabilities: AgentCapability[];
+  scope?: "meeting" | "chat_mention";
+  ttl?: string;
 }): Promise<string> {
   return new SignJWT({
     kind: "connector",
@@ -180,11 +183,12 @@ export async function signConnectorToken(input: {
     agentName: input.agentName,
     conversationId: input.conversationId,
     capabilities: input.capabilities,
+    scope: input.scope ?? "meeting",
   })
     .setProtectedHeader({ alg: "HS256" })
     .setSubject(`agent:${input.agentId}`)
     .setIssuedAt()
-    .setExpirationTime("4h")
+    .setExpirationTime(input.ttl ?? "4h")
     .sign(jwtKey);
 }
 
@@ -276,6 +280,7 @@ export async function verifyAuthToken(token: string): Promise<AnyAuthToken | nul
         agentName: String(payload.agentName ?? "AI Agent"),
         conversationId: String(payload.conversationId ?? ""),
         capabilities: (payload.capabilities as AgentCapability[]) ?? [],
+        scope: payload.scope === "chat_mention" ? "chat_mention" : "meeting",
       };
     }
 

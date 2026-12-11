@@ -19,6 +19,7 @@ export class AgentAudioPlayer {
   private currentBlobUrl: string | null = null;
   private watchdogTimer: number | null = null;
   private isPlaying = false;
+  private playingViaLivekit = false;
   private lastSpokenText = "";
   private lastEndedAt = 0;
   private onSpeakingChange?: (speaking: boolean, speechId: string | null) => void;
@@ -44,6 +45,16 @@ export class AgentAudioPlayer {
     return this.isPlaying;
   }
 
+  /**
+   * Immediately clears LiveKit playback state and its heuristic watchdog timer when the
+   * server confirms Plushkin returned to listening/idle, so user mic VAD resumes with zero delay.
+   * Local <audio>/SpeechSynthesis fallback playback is left untouched.
+   */
+  public finishLivekitPlayback(): void {
+    if (!this.playingViaLivekit) return;
+    this.stop();
+  }
+
   public isLikelyOwnEcho(transcript: string): boolean {
     if (!this.lastSpokenText) return false;
     if (!this.isPlaying && Date.now() - this.lastEndedAt > 2_500) {
@@ -62,6 +73,7 @@ export class AgentAudioPlayer {
   public stop(): void {
     this.playSeq++;
     this.clearWatchdog();
+    this.playingViaLivekit = false;
     if (this.currentAudio) {
       const audio = this.currentAudio;
       this.currentAudio = null;
@@ -100,12 +112,14 @@ export class AgentAudioPlayer {
       this.lastSpokenText = cleanText;
       if (!this.muted) {
         const seq = this.playSeq;
+        this.playingViaLivekit = true;
         this.isPlaying = true;
         this.onSpeakingChange?.(true, event.speechId);
         if (typeof window !== "undefined") {
           const estMs = Math.min(25_000, Math.max(1_800, cleanText.length * 65));
           this.watchdogTimer = window.setTimeout(() => {
             if (seq === this.playSeq && this.isPlaying) {
+              this.playingViaLivekit = false;
               this.isPlaying = false;
               this.lastEndedAt = Date.now();
               this.onSpeakingChange?.(false, null);

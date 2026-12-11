@@ -9,6 +9,7 @@ import type {
   AgentWebhookPayload,
   AgentWorkerMeetingDTO,
   AgentWorkerStatusDTO,
+  MeetingCatchUpResponseDTO,
   ScaleAgentPoolInput,
 } from "@lsm/shared";
 import { getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
@@ -46,12 +47,22 @@ export class PlushkinPoolSupervisor {
   private workers = new Map<string, ManagedWorker>();
   private sessionToWorker = new Map<string, string>();
   private meetingToWorker = new Map<string, string>();
+  private meetingToLastSession = new Map<string, string>();
+  private conversationToWorker = new Map<string, string>();
   private pendingAcks = new Map<
     string,
     {
       workerId: string;
       resolve: () => void;
       reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private pendingCatchUps = new Map<
+    string,
+    {
+      workerId: string;
+      resolve: (res: MeetingCatchUpResponseDTO | null) => void;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
@@ -112,6 +123,11 @@ export class PlushkinPoolSupervisor {
       pending.reject(new Error("Pool supervisor shutting down"));
       this.pendingAcks.delete(reqId);
     }
+    for (const [reqId, pending] of this.pendingCatchUps.entries()) {
+      clearTimeout(pending.timer);
+      pending.resolve(null);
+      this.pendingCatchUps.delete(reqId);
+    }
     for (const w of this.workers.values()) {
       try {
         w.child.send({ type: "shutdown" } satisfies SupervisorToWorkerMsg);
@@ -120,6 +136,38 @@ export class PlushkinPoolSupervisor {
       }
     }
     this.workers.clear();
+  }
+
+  public async stopAndDrain(timeoutMs = 2_500): Promise<void> {
+    const exitPromises = Array.from(this.workers.values()).map(
+      (w) =>
+        new Promise<void>((resolve) => {
+          if (w.child.exitCode !== null || w.child.killed) {
+            resolve();
+            return;
+          }
+          w.child.once("exit", () => resolve());
+        }),
+    );
+    this.stop();
+    if (exitPromises.length === 0) return;
+    await Promise.race([
+      Promise.allSettled(exitPromises),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, timeoutMs);
+        t.unref?.();
+      }),
+    ]);
+  }
+
+  private setBounded<K, V>(map: Map<K, V>, key: K, val: V, maxSize = 500): void {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
   }
 
   private clampWorkerCount(n: number): number {
@@ -229,6 +277,15 @@ export class PlushkinPoolSupervisor {
         }
         return;
       }
+      if (msg.type === "catch_up_res") {
+        const pending = this.pendingCatchUps.get(msg.reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingCatchUps.delete(msg.reqId);
+          pending.resolve(msg.ok && msg.data ? msg.data : null);
+        }
+        return;
+      }
       if (msg.type === "stats") {
         managed.pid = msg.pid;
         managed.activeSessions = msg.activeSessions;
@@ -254,12 +311,19 @@ export class PlushkinPoolSupervisor {
       const wasDraining = managed.status === "draining";
       this.workers.delete(workerId);
 
-      // Immediately reject any pending session ACKs waiting on this worker
+      // Immediately reject any pending session ACKs and catch-up requests waiting on this worker
       for (const [reqId, pending] of this.pendingAcks.entries()) {
         if (pending.workerId === workerId) {
           clearTimeout(pending.timer);
           this.pendingAcks.delete(reqId);
           pending.reject(new Error(`Worker ${workerId} exited (code=${code ?? "null"})`));
+        }
+      }
+      for (const [reqId, pending] of this.pendingCatchUps.entries()) {
+        if (pending.workerId === workerId) {
+          clearTimeout(pending.timer);
+          this.pendingCatchUps.delete(reqId);
+          pending.resolve(null);
         }
       }
 
@@ -269,6 +333,9 @@ export class PlushkinPoolSupervisor {
       }
       for (const [mid, wid] of this.meetingToWorker.entries()) {
         if (wid === workerId) this.meetingToWorker.delete(mid);
+      }
+      for (const [cid, wid] of this.conversationToWorker.entries()) {
+        if (wid === workerId) this.conversationToWorker.delete(cid);
       }
 
       if (!this.isShuttingDown && !wasDraining) {
@@ -334,8 +401,16 @@ export class PlushkinPoolSupervisor {
         this.postProcessQueue.unshift(next);
         break;
       }
+      const knownSessionId =
+        "meetingId" in next && next.meetingId
+          ? (this.meetingToLastSession.get(next.meetingId) ?? null)
+          : null;
       target.activePostProcessJobs++;
-      target.child.send({ type: "webhook_event", payload: next } satisfies SupervisorToWorkerMsg);
+      target.child.send({
+        type: "webhook_event",
+        payload: next,
+        knownSessionId,
+      } satisfies SupervisorToWorkerMsg);
     }
   }
 
@@ -387,6 +462,8 @@ export class PlushkinPoolSupervisor {
 
     this.sessionToWorker.set(payload.sessionId, target.workerId);
     this.meetingToWorker.set(payload.meetingId, target.workerId);
+    this.setBounded(this.meetingToLastSession, payload.meetingId, payload.sessionId);
+    this.setBounded(this.conversationToWorker, payload.conversationId, target.workerId);
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -429,6 +506,7 @@ export class PlushkinPoolSupervisor {
 
   public dispatchEvent(payload: AgentWebhookPayload): void {
     if (payload.event === "recording.ready") {
+      const knownSessionId = this.meetingToLastSession.get(payload.meetingId) ?? null;
       if (this.getTotalActivePostProcess() >= this.policy.maxConcurrentPostProcess) {
         if (this.postProcessQueue.length < 100) this.postProcessQueue.push(payload);
         return;
@@ -442,9 +520,26 @@ export class PlushkinPoolSupervisor {
       const target = validSticky ?? this.pickLeastLoadedWorker();
       if (target && target.child.connected) {
         target.activePostProcessJobs++;
-        target.child.send({ type: "webhook_event", payload } satisfies SupervisorToWorkerMsg);
+        target.child.send({
+          type: "webhook_event",
+          payload,
+          knownSessionId,
+        } satisfies SupervisorToWorkerMsg);
       } else if (this.postProcessQueue.length < 100) {
         this.postProcessQueue.push(payload);
+      }
+      return;
+    }
+
+    if (payload.event === "chat.mention") {
+      const stickyWid = this.conversationToWorker.get(payload.conversationId);
+      const stickyWorker = stickyWid ? this.workers.get(stickyWid) : null;
+      const target =
+        stickyWorker && stickyWorker.status !== "draining" && stickyWorker.child.connected
+          ? stickyWorker
+          : this.pickLeastLoadedWorker();
+      if (target && target.child.connected) {
+        target.child.send({ type: "webhook_event", payload } satisfies SupervisorToWorkerMsg);
       }
       return;
     }
@@ -478,6 +573,45 @@ export class PlushkinPoolSupervisor {
     if (fallback && fallback.child.connected) {
       fallback.child.send({ type: "webhook_event", payload } satisfies SupervisorToWorkerMsg);
     }
+  }
+
+  public async requestCatchUp(
+    sessionId: string,
+    params: { meetingId?: string; requesterName?: string; sinceMinutes?: number },
+  ): Promise<MeetingCatchUpResponseDTO | null> {
+    const workerId = this.sessionToWorker.get(sessionId);
+    const worker = workerId ? this.workers.get(workerId) : null;
+    if (!worker || !worker.child.connected) return null;
+
+    const reqId = randomBytes(6).toString("hex");
+    return await new Promise<MeetingCatchUpResponseDTO | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingCatchUps.delete(reqId);
+        resolve(null);
+      }, 16_000);
+      timer.unref?.();
+
+      this.pendingCatchUps.set(reqId, {
+        workerId: worker.workerId,
+        resolve,
+        timer,
+      });
+
+      try {
+        worker.child.send({
+          type: "catch_up",
+          reqId,
+          sessionId,
+          meetingId: params.meetingId,
+          requesterName: params.requesterName,
+          sinceMinutes: params.sinceMinutes,
+        } satisfies SupervisorToWorkerMsg);
+      } catch {
+        clearTimeout(timer);
+        this.pendingCatchUps.delete(reqId);
+        resolve(null);
+      }
+    });
   }
 
   public triggerHeartbeatNow(sessionId: string): boolean {

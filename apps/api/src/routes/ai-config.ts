@@ -2,7 +2,12 @@ import https from "node:https";
 import type { FastifyInstance } from "fastify";
 import { desc, eq } from "drizzle-orm";
 import {
+  atlassianAuthTypeSchema,
+  atlassianDeploymentSchema,
+  llmProviderTypeSchema,
+  oauthApiProtocolSchema,
   oauthExchangeSchema,
+  oauthProviderPresetSchema,
   scaleAgentPoolSchema,
   updateAiAgentConfigSchema,
   type AgentPoolStatusDTO,
@@ -32,6 +37,61 @@ function escapeHtml(value: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function isMaskedSecret(val: string | null | undefined): boolean {
+  if (!val) return true;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  return /^[•*]+$/.test(trimmed);
+}
+
+function pickSecretOverride(
+  incoming: string | null | undefined,
+  saved: string | null,
+): string | null {
+  if (incoming === undefined || incoming === null || isMaskedSecret(incoming)) {
+    return saved;
+  }
+  return incoming.trim();
+}
+
+function pickStringOverride(incoming: string | null | undefined, saved: string): string {
+  if (incoming === undefined || incoming === null) return saved;
+  const trimmed = incoming.trim();
+  return trimmed.length > 0 ? trimmed : saved;
+}
+
+function buildAtlassianAuthHeaders(
+  authType: string,
+  emailOrUsername: string,
+  token: string | null,
+): Record<string, string> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (authType === "pat" && token) {
+    headers.authorization = `Bearer ${token}`;
+  } else if (emailOrUsername && token) {
+    headers.authorization = `Basic ${Buffer.from(`${emailOrUsername}:${token}`).toString("base64")}`;
+  }
+  return headers;
+}
+
+function resolveAllowedOpenerOrigin(rawOrigin: string | undefined): string {
+  const webOrigin = new URL(env.WEB_URL).origin;
+  if (!rawOrigin) return webOrigin;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.origin === webOrigin) return parsed.origin;
+    if (
+      process.env.NODE_ENV !== "production" &&
+      /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i.test(parsed.origin)
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    // Fallback to configured WEB_URL
+  }
+  return webOrigin;
 }
 
 async function fetchWithOptionalInsecureTls(
@@ -265,12 +325,14 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
     }
 
     const redirectUri = `${env.API_PUBLIC_URL.replace(/\/+$/, "")}/api/v1/admin/ai-config/oauth/callback`;
+    const openerOrigin = resolveAllowedOpenerOrigin(request.headers.origin);
     const started = createOAuthPkceStart({
       authorizeUrl,
       clientId: runtime.oauthClientId,
       scopes: runtime.oauthScopes || preset?.defaultScopes || "",
       redirectUri,
       preset: runtime.oauthPreset,
+      openerOrigin,
     });
 
     return reply.send(started);
@@ -379,13 +441,23 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
           expiresAt,
         });
 
+        const targetOrigin = pkce.openerOrigin || new URL(env.WEB_URL).origin;
+        const safeTargetOriginJson = JSON.stringify(targetOrigin).replace(/</g, "\\u003c");
         return reply.type("text/html; charset=utf-8").send(
           `<!doctype html><html><body style="font-family:sans-serif;background:#0e1621;color:#e2e8f0;padding:32px;text-align:center">
             <h2 style="color:#34d399">OAuth подписка успешно подключена!</h2>
             <p>Токен зашифрован (AES-256-GCM) и сохранён в LSM.Comms. Это окно можно закрыть.</p>
             <script>
-              try { window.opener && window.opener.postMessage({ type: "lsm:ai-oauth-connected" }, "*"); } catch {}
-              setTimeout(() => window.close(), 1200);
+              (function () {
+                var targetOrigin = ${safeTargetOriginJson};
+                var payload = { type: "lsm:ai-oauth-connected", origin: window.location.origin };
+                try {
+                  if (window.opener) {
+                    window.opener.postMessage(payload, targetOrigin);
+                  }
+                } catch {}
+                setTimeout(function () { window.close(); }, 1200);
+              })();
             </script>
           </body></html>`,
         );
@@ -598,12 +670,53 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
 
     const body = (request.body ?? {}) as {
       llmProvider?: string;
+      llmBaseUrl?: string;
       llmModel?: string;
       apiKey?: string;
+      llmApiKey?: string;
+      llmCustomHeaders?: Record<string, string>;
+      openRouterSiteUrl?: string;
+      openRouterAppName?: string;
+      modelProxyUrl?: string;
+      modelProxyApiKey?: string;
+      oauthPreset?: string;
+      oauthApiProtocol?: string;
+      oauthApiBaseUrl?: string;
     };
     const cfg = await getRuntimeAiConfig();
-    const effectiveProvider = (body.llmProvider as typeof cfg.llmProvider) || cfg.llmProvider;
-    const effectiveModel = body.llmModel?.trim() || cfg.llmModel;
+    const parsedProvider = body.llmProvider
+      ? llmProviderTypeSchema.safeParse(body.llmProvider)
+      : null;
+    const effectiveProvider = parsedProvider?.success ? parsedProvider.data : cfg.llmProvider;
+    const effectiveModel = pickStringOverride(body.llmModel, cfg.llmModel);
+    const effectiveLlmBaseUrl = pickStringOverride(body.llmBaseUrl, cfg.llmBaseUrl);
+    const effectiveModelProxyUrl = pickStringOverride(body.modelProxyUrl, cfg.modelProxyUrl);
+    const effectiveOAuthBaseUrl = pickStringOverride(body.oauthApiBaseUrl, cfg.oauthApiBaseUrl);
+    const parsedOAuthPreset = body.oauthPreset
+      ? oauthProviderPresetSchema.safeParse(body.oauthPreset)
+      : null;
+    const effectiveOAuthPreset = parsedOAuthPreset?.success
+      ? parsedOAuthPreset.data
+      : cfg.oauthPreset;
+    const parsedOAuthProtocol = body.oauthApiProtocol
+      ? oauthApiProtocolSchema.safeParse(body.oauthApiProtocol)
+      : null;
+    const effectiveOAuthProtocol = parsedOAuthProtocol?.success
+      ? parsedOAuthProtocol.data
+      : cfg.oauthApiProtocol;
+    const effectiveHeaders =
+      body.llmCustomHeaders && typeof body.llmCustomHeaders === "object"
+        ? { ...cfg.llmCustomHeaders, ...body.llmCustomHeaders }
+        : cfg.llmCustomHeaders;
+    const effectiveOpenRouterSite = pickStringOverride(
+      body.openRouterSiteUrl,
+      cfg.openRouterSiteUrl,
+    );
+    const effectiveOpenRouterApp = pickStringOverride(
+      body.openRouterAppName,
+      cfg.openRouterAppName,
+    );
+    const incomingApiKey = body.apiKey !== undefined ? body.apiKey : body.llmApiKey;
 
     if (effectiveProvider === "local_heuristic") {
       return reply.send({
@@ -614,13 +727,26 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       });
     }
 
+    const validateUrlOrReply = async (rawUrl: string): Promise<boolean> => {
+      const check = await validateOutboundUrl(rawUrl, {
+        requireHttps: false,
+        allowPrivateNetwork: true,
+      });
+      if (!check.ok) {
+        await reply.code(400).send({ ok: false, error: `Недопустимый URL: ${check.error}` });
+        return false;
+      }
+      return true;
+    };
+
     try {
       if (effectiveProvider === "anthropic") {
-        const key = body.apiKey?.trim() || cfg.llmApiKey;
+        const key = pickSecretOverride(incomingApiKey, cfg.llmApiKey);
         if (!key) {
           return reply.code(400).send({ ok: false, error: "Не задан API-ключ Anthropic" });
         }
-        const base = (cfg.llmBaseUrl || "https://api.anthropic.com/v1").replace(/\/+$/, "");
+        const base = (effectiveLlmBaseUrl || "https://api.anthropic.com/v1").replace(/\/+$/, "");
+        if (!(await validateUrlOrReply(base))) return;
         const res = await fetch(`${base}/messages`, {
           method: "POST",
           headers: {
@@ -643,11 +769,14 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       }
 
       if (effectiveProvider === "gemini") {
-        const key = body.apiKey?.trim() || cfg.llmApiKey;
+        const key = pickSecretOverride(incomingApiKey, cfg.llmApiKey);
         if (!key) {
           return reply.code(400).send({ ok: false, error: "Не задан API-ключ Google Gemini" });
         }
-        const base = (cfg.llmBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
+        const base = (
+          effectiveLlmBaseUrl || "https://generativelanguage.googleapis.com/v1beta"
+        ).replace(/\/+$/, "");
+        if (!(await validateUrlOrReply(base))) return;
         const model = effectiveModel || "gemini-2.5-flash";
         const res = await fetch(
           `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
@@ -668,24 +797,25 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       }
 
       // OpenAI-compatible / OpenRouter / ModelProxy / OAuth Subscription
-      let baseUrl = cfg.llmBaseUrl;
-      let token = body.apiKey?.trim() || cfg.llmApiKey;
+      let baseUrl = effectiveLlmBaseUrl;
+      let token = pickSecretOverride(incomingApiKey, cfg.llmApiKey);
       const headers: Record<string, string> = {
         "content-type": "application/json",
-        ...cfg.llmCustomHeaders,
+        ...effectiveHeaders,
       };
 
       if (effectiveProvider === "openrouter") {
-        baseUrl = cfg.llmBaseUrl || "https://openrouter.ai/api/v1";
-        if (cfg.openRouterSiteUrl) headers["HTTP-Referer"] = cfg.openRouterSiteUrl;
-        if (cfg.openRouterAppName) headers["X-Title"] = cfg.openRouterAppName;
+        baseUrl = effectiveLlmBaseUrl || "https://openrouter.ai/api/v1";
+        if (effectiveOpenRouterSite) headers["HTTP-Referer"] = effectiveOpenRouterSite;
+        if (effectiveOpenRouterApp) headers["X-Title"] = effectiveOpenRouterApp;
       } else if (effectiveProvider === "modelproxy") {
-        const rawMpUrl = (cfg.modelProxyUrl || "").trim();
+        const rawMpUrl = effectiveModelProxyUrl.trim();
         baseUrl =
           !rawMpUrl || rawMpUrl === "http://localhost:8090/v1"
             ? "https://api.modelproxy.org/v1"
             : rawMpUrl;
-        token = body.apiKey?.trim() || cfg.modelProxyApiKey || cfg.llmApiKey;
+        const incomingMpKey = body.modelProxyApiKey !== undefined ? body.modelProxyApiKey : incomingApiKey;
+        token = pickSecretOverride(incomingMpKey, cfg.modelProxyApiKey) ?? cfg.llmApiKey;
         if (!token) {
           return reply.code(400).send({
             ok: false,
@@ -693,8 +823,8 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
           });
         }
       } else if (effectiveProvider === "oauth_subscription") {
-        const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === cfg.oauthPreset);
-        baseUrl = cfg.oauthApiBaseUrl || preset?.apiBaseUrl || cfg.llmBaseUrl;
+        const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === effectiveOAuthPreset);
+        baseUrl = effectiveOAuthBaseUrl || preset?.apiBaseUrl || effectiveLlmBaseUrl;
         token = cfg.oauthAccessToken;
         if (!token) {
           return reply.code(400).send({
@@ -709,10 +839,11 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       }
 
       const normalizedBase = baseUrl.replace(/\/+$/, "");
+      if (!(await validateUrlOrReply(normalizedBase))) return;
       const modelToSend =
         effectiveModel || (effectiveProvider === "modelproxy" ? "gpt-5.6-luna" : "gpt-4o-mini");
       const protocol =
-        effectiveProvider === "oauth_subscription" ? cfg.oauthApiProtocol : "openai";
+        effectiveProvider === "oauth_subscription" ? effectiveOAuthProtocol : "openai";
 
       let res: Response;
       if (protocol === "anthropic") {
@@ -930,25 +1061,56 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
     }
 
     const cfg = await getRuntimeAiConfig();
-    if (!cfg.jiraBaseUrl) {
+    const body = (request.body ?? {}) as {
+      jiraDeployment?: string;
+      jiraBaseUrl?: string;
+      jiraAuthType?: string;
+      jiraEmailOrUsername?: string;
+      jiraToken?: string | null;
+      jiraAllowSelfSignedTls?: boolean;
+    };
+
+    const parsedDeployment = body.jiraDeployment
+      ? atlassianDeploymentSchema.safeParse(body.jiraDeployment)
+      : null;
+    const parsedAuthType = body.jiraAuthType
+      ? atlassianAuthTypeSchema.safeParse(body.jiraAuthType)
+      : null;
+
+    const jiraBaseUrl = pickStringOverride(body.jiraBaseUrl, cfg.jiraBaseUrl);
+    const jiraDeployment = parsedDeployment?.success ? parsedDeployment.data : cfg.jiraDeployment;
+    const jiraAuthType = parsedAuthType?.success ? parsedAuthType.data : cfg.jiraAuthType;
+    const jiraEmailOrUsername = pickStringOverride(
+      body.jiraEmailOrUsername,
+      cfg.jiraEmailOrUsername,
+    );
+    const jiraToken = pickSecretOverride(body.jiraToken, cfg.jiraToken);
+    const jiraAllowSelfSignedTls =
+      typeof body.jiraAllowSelfSignedTls === "boolean"
+        ? body.jiraAllowSelfSignedTls
+        : cfg.jiraAllowSelfSignedTls;
+
+    if (!jiraBaseUrl) {
       return reply.code(400).send({ ok: false, error: "Не указан Jira Base URL" });
     }
 
-    const base = cfg.jiraBaseUrl.replace(/\/+$/, "");
-    const apiVersion = cfg.jiraDeployment === "cloud" ? "3" : "2";
-    const headers: Record<string, string> = { accept: "application/json" };
-
-    if (cfg.jiraAuthType === "pat" && cfg.jiraToken) {
-      headers.authorization = `Bearer ${cfg.jiraToken}`;
-    } else if (cfg.jiraEmailOrUsername && cfg.jiraToken) {
-      headers.authorization = `Basic ${Buffer.from(`${cfg.jiraEmailOrUsername}:${cfg.jiraToken}`).toString("base64")}`;
+    const urlCheck = await validateOutboundUrl(jiraBaseUrl, {
+      requireHttps: false,
+      allowPrivateNetwork: true,
+    });
+    if (!urlCheck.ok) {
+      return reply.code(400).send({ ok: false, error: `Недопустимый Jira URL: ${urlCheck.error}` });
     }
+
+    const base = jiraBaseUrl.replace(/\/+$/, "");
+    const apiVersion = jiraDeployment === "cloud" ? "3" : "2";
+    const headers = buildAtlassianAuthHeaders(jiraAuthType, jiraEmailOrUsername, jiraToken);
 
     try {
       const res = await fetchWithOptionalInsecureTls(
         `${base}/rest/api/${apiVersion}/myself`,
         { headers, signal: AbortSignal.timeout(12_000) },
-        cfg.jiraAllowSelfSignedTls,
+        jiraAllowSelfSignedTls,
       );
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -957,9 +1119,9 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       const data = (await res.json()) as { displayName?: string; name?: string; emailAddress?: string };
       return reply.send({
         ok: true,
-        deployment: cfg.jiraDeployment,
+        deployment: jiraDeployment,
         account: data.displayName || data.name || data.emailAddress || "Jira User",
-        detail: `Подключено к Jira (${cfg.jiraDeployment}) как ${data.displayName || data.name || "OK"}`,
+        detail: `Подключено к Jira (${jiraDeployment}) как ${data.displayName || data.name || "OK"}`,
       });
     } catch (err) {
       return reply.code(502).send({
@@ -978,26 +1140,67 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
     }
 
     const cfg = await getRuntimeAiConfig();
-    if (!cfg.confluenceBaseUrl) {
+    const body = (request.body ?? {}) as {
+      confluenceDeployment?: string;
+      confluenceBaseUrl?: string;
+      confluenceAuthType?: string;
+      confluenceEmailOrUsername?: string;
+      confluenceToken?: string | null;
+      confluenceAllowSelfSignedTls?: boolean;
+    };
+
+    const parsedDeployment = body.confluenceDeployment
+      ? atlassianDeploymentSchema.safeParse(body.confluenceDeployment)
+      : null;
+    const parsedAuthType = body.confluenceAuthType
+      ? atlassianAuthTypeSchema.safeParse(body.confluenceAuthType)
+      : null;
+
+    const confluenceBaseUrl = pickStringOverride(body.confluenceBaseUrl, cfg.confluenceBaseUrl);
+    const confluenceDeployment = parsedDeployment?.success
+      ? parsedDeployment.data
+      : cfg.confluenceDeployment;
+    const confluenceAuthType = parsedAuthType?.success
+      ? parsedAuthType.data
+      : cfg.confluenceAuthType;
+    const confluenceEmailOrUsername = pickStringOverride(
+      body.confluenceEmailOrUsername,
+      cfg.confluenceEmailOrUsername,
+    );
+    const confluenceToken = pickSecretOverride(body.confluenceToken, cfg.confluenceToken);
+    const confluenceAllowSelfSignedTls =
+      typeof body.confluenceAllowSelfSignedTls === "boolean"
+        ? body.confluenceAllowSelfSignedTls
+        : cfg.confluenceAllowSelfSignedTls;
+
+    if (!confluenceBaseUrl) {
       return reply.code(400).send({ ok: false, error: "Не указан Confluence Base URL" });
     }
 
-    const base = cfg.confluenceBaseUrl.replace(/\/+$/, "");
-    const apiPrefix =
-      cfg.confluenceDeployment === "cloud" && !base.endsWith("/wiki") ? "/wiki/rest/api" : "/rest/api";
-    const headers: Record<string, string> = { accept: "application/json" };
-
-    if (cfg.confluenceAuthType === "pat" && cfg.confluenceToken) {
-      headers.authorization = `Bearer ${cfg.confluenceToken}`;
-    } else if (cfg.confluenceEmailOrUsername && cfg.confluenceToken) {
-      headers.authorization = `Basic ${Buffer.from(`${cfg.confluenceEmailOrUsername}:${cfg.confluenceToken}`).toString("base64")}`;
+    const urlCheck = await validateOutboundUrl(confluenceBaseUrl, {
+      requireHttps: false,
+      allowPrivateNetwork: true,
+    });
+    if (!urlCheck.ok) {
+      return reply
+        .code(400)
+        .send({ ok: false, error: `Недопустимый Confluence URL: ${urlCheck.error}` });
     }
+
+    const base = confluenceBaseUrl.replace(/\/+$/, "");
+    const apiPrefix =
+      confluenceDeployment === "cloud" && !base.endsWith("/wiki") ? "/wiki/rest/api" : "/rest/api";
+    const headers = buildAtlassianAuthHeaders(
+      confluenceAuthType,
+      confluenceEmailOrUsername,
+      confluenceToken,
+    );
 
     try {
       const res = await fetchWithOptionalInsecureTls(
         `${base}${apiPrefix}/space?limit=1`,
         { headers, signal: AbortSignal.timeout(12_000) },
-        cfg.confluenceAllowSelfSignedTls,
+        confluenceAllowSelfSignedTls,
       );
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -1007,8 +1210,8 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
       }
       return reply.send({
         ok: true,
-        deployment: cfg.confluenceDeployment,
-        detail: `Подключено к Confluence (${cfg.confluenceDeployment})`,
+        deployment: confluenceDeployment,
+        detail: `Подключено к Confluence (${confluenceDeployment})`,
       });
     } catch (err) {
       return reply.code(502).send({

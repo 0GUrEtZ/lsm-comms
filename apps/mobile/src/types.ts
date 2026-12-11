@@ -137,6 +137,7 @@ export interface ActiveAgentSessionDTO {
 export interface TranscriptUtteranceDTO {
   id: string;
   meetingId: string;
+  speakerIdentity?: string;
   speakerName: string;
   speakerTier?: "organizer" | "internal" | "external";
   text: string;
@@ -144,6 +145,7 @@ export interface TranscriptUtteranceDTO {
   wakeWordDetected: boolean;
   wakeCommand: string | null;
   startedAt: string;
+  endedAt?: string;
 }
 
 export interface AgentHeartbeatEventDTO {
@@ -167,6 +169,61 @@ export interface AgentToolExecutionDTO {
   summary: string;
   url: string | null;
   createdAt: string;
+}
+
+export interface AgentToolProgressEventDTO {
+  callSessionId: string;
+  toolName: string;
+  provider: string;
+  label: string;
+  status: "running" | "done" | "error";
+}
+
+export type MeetingActionItemStatus = "open" | "done";
+
+export interface MeetingActionItemDTO {
+  id: string;
+  text: string;
+  assigneeName?: string | null;
+  dueDate?: string | null;
+  status: MeetingActionItemStatus;
+  jiraKey?: string | null;
+  jiraUrl?: string | null;
+}
+
+export interface MeetingAiInsightsDTO {
+  summary: string;
+  decisions: string[];
+  actionItems: MeetingActionItemDTO[];
+  openQuestions: string[];
+  updatedAt: string;
+}
+
+export interface MeetingAgentInsightsEventDTO {
+  meetingId: string;
+  insights: MeetingAiInsightsDTO;
+}
+
+export interface SpeakerTalkTimeDTO {
+  speakerIdentity: string;
+  speakerName: string;
+  speakerTier: string;
+  utteranceCount: number;
+  estimatedSeconds: number;
+  sharePct: number;
+}
+
+export interface MeetingInsightsResponseDTO {
+  insights: MeetingAiInsightsDTO | null;
+  talkTime: SpeakerTalkTimeDTO[];
+}
+
+export interface MeetingCatchUpResponseDTO {
+  summary: string;
+  keyPoints: string[];
+  decisions: string[];
+  actionItems: MeetingActionItemDTO[];
+  generatedAt: string;
 }
 
 export type TtsEngine =

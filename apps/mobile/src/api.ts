@@ -10,6 +10,11 @@ import type {
   ConversationSummaryDTO,
   DirectCallDTO,
   JoinMeetingResponse,
+  MeetingActionItemDTO,
+  MeetingActionItemStatus,
+  MeetingAiInsightsDTO,
+  MeetingCatchUpResponseDTO,
+  MeetingInsightsResponseDTO,
   MeetingSlugInfoDTO,
   MeetingSummary,
   PublicUser,
@@ -557,6 +562,79 @@ export const mobileApi = {
       toolLogs: AgentToolExecutionDTO[];
     }>(baseUrl, `/api/v1/meetings/${meetingId}/transcript`, {}, token),
 
+  getMeetingInsights: (baseUrl: string, token: string, meetingId: string) =>
+    request<MeetingInsightsResponseDTO>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/insights`,
+      {},
+      token,
+    ),
+
+  toggleMeetingActionItem: (
+    baseUrl: string,
+    token: string,
+    meetingId: string,
+    itemId: string,
+    status: MeetingActionItemStatus,
+  ) =>
+    request<{
+      ok: boolean;
+      actionItem: MeetingActionItemDTO;
+      insights: MeetingAiInsightsDTO;
+    }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/insights/action-items/${encodeURIComponent(itemId)}`,
+      { method: "PATCH", body: JSON.stringify({ status }) },
+      token,
+    ),
+
+  createJiraFromActionItem: (
+    baseUrl: string,
+    token: string,
+    meetingId: string,
+    itemId: string,
+    body?: {
+      projectKey?: string;
+      issueType?: string;
+      summary?: string;
+      description?: string;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      alreadyCreated?: boolean;
+      jiraKey: string | null;
+      jiraUrl: string | null;
+      actionItem: MeetingActionItemDTO;
+      insights: MeetingAiInsightsDTO;
+    }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/insights/action-items/${encodeURIComponent(itemId)}/jira`,
+      {
+        method: "POST",
+        timeoutMs: 25_000,
+        body: JSON.stringify(body ?? {}),
+      },
+      token,
+    ),
+
+  requestPlushkinCatchUp: (
+    baseUrl: string,
+    token: string,
+    meetingId: string,
+    sinceMinutes?: number,
+  ) =>
+    request<MeetingCatchUpResponseDTO>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/agent/catch-up`,
+      {
+        method: "POST",
+        timeoutMs: 25_000,
+        body: JSON.stringify(sinceMinutes ? { sinceMinutes } : {}),
+      },
+      token,
+    ),
+
   submitTranscriptUtterance: (
     baseUrl: string,
     token: string,
@@ -571,7 +649,7 @@ export const mobileApi = {
         body: JSON.stringify({
           text: body.text,
           isFinal: true,
-          source: body.source ?? "client_mobile",
+          source: body.source ?? "manual",
           language: "ru",
           forceDirect: body.forceDirect ?? true,
         }),

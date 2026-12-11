@@ -553,6 +553,38 @@ export interface AgentModeChangedWebhook {
   mode: AgentMode;
 }
 
+export interface AgentChatMentionRecentMessageDTO {
+  id: string;
+  senderName: string;
+  senderRole: UserRole;
+  type: MessageType;
+  content: string;
+  createdAt: string;
+}
+
+export interface AgentChatMentionWebhook {
+  event: "chat.mention";
+  timestamp: string;
+  conversationId: string;
+  messageId: string;
+  conversationType: ConversationType;
+  conversationTitle: string;
+  prompt: string;
+  rawContent: string;
+  requester: {
+    userId: string;
+    displayName: string;
+    role: UserRole;
+    tier: SpeakerPrivilegeTier;
+  };
+  canAccessMeetingTranscript?: boolean;
+  recentMessages: AgentChatMentionRecentMessageDTO[];
+  api: {
+    baseUrl: string;
+    bearerToken: string;
+  };
+}
+
 export type AgentWebhookPayload =
   | AgentSessionRequestedWebhook
   | AgentSessionTerminatedWebhook
@@ -560,7 +592,8 @@ export type AgentWebhookPayload =
   | AgentRecordingReadyWebhook
   | AgentTranscriptUtteranceWebhook
   | AgentFloorUpdateWebhook
-  | AgentModeChangedWebhook;
+  | AgentModeChangedWebhook
+  | AgentChatMentionWebhook;
 
 // --- Realtime Socket.IO Events ---
 
@@ -604,6 +637,8 @@ export interface ServerToClientEvents {
   }) => void;
   "meeting:agent_heartbeat": (payload: AgentHeartbeatEventDTO) => void;
   "meeting:agent_tool_log": (payload: AgentToolExecutionDTO) => void;
+  "meeting:agent_tool_progress": (payload: AgentToolProgressEventDTO) => void;
+  "meeting:agent_insights": (payload: MeetingAgentInsightsEventDTO) => void;
   "meeting:room_updated": (payload: {
     meetingId: string;
     title: string;
@@ -1721,6 +1756,106 @@ export interface AgentHeartbeatEventDTO {
   timestamp: string;
 }
 
+export const agentToolProgressSchema = z.object({
+  callSessionId: z.string().uuid().optional(),
+  toolName: z.string().trim().min(1).max(80),
+  provider: z.string().trim().min(1).max(40),
+  label: z.string().trim().min(1).max(240),
+  status: z.enum(["running", "done", "error"]),
+});
+export type AgentToolProgressInput = z.infer<typeof agentToolProgressSchema>;
+
+export interface AgentToolProgressEventDTO {
+  callSessionId: string;
+  toolName: string;
+  provider: string;
+  label: string;
+  status: "running" | "done" | "error";
+}
+
+export const meetingActionItemStatusSchema = z.enum(["open", "done"]);
+export type MeetingActionItemStatus = z.infer<typeof meetingActionItemStatusSchema>;
+
+export const meetingActionItemSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  text: z.string().trim().min(1).max(1000),
+  assigneeName: z.string().trim().max(160).nullable().optional(),
+  dueDate: z.string().trim().max(64).nullable().optional(),
+  status: meetingActionItemStatusSchema.default("open"),
+  jiraKey: z.string().trim().max(64).nullable().optional(),
+  jiraUrl: z.string().trim().max(500).nullable().optional(),
+});
+export type MeetingActionItemDTO = z.infer<typeof meetingActionItemSchema>;
+
+export interface MeetingAiInsightsDTO {
+  summary: string;
+  decisions: string[];
+  actionItems: MeetingActionItemDTO[];
+  openQuestions: string[];
+  updatedAt: string;
+}
+
+export interface MeetingAgentInsightsEventDTO {
+  meetingId: string;
+  insights: MeetingAiInsightsDTO;
+}
+
+export interface SpeakerTalkTimeDTO {
+  speakerIdentity: string;
+  speakerName: string;
+  speakerTier: string;
+  utteranceCount: number;
+  estimatedSeconds: number;
+  sharePct: number;
+}
+
+export interface MeetingInsightsResponseDTO {
+  insights: MeetingAiInsightsDTO | null;
+  talkTime: SpeakerTalkTimeDTO[];
+}
+
+export interface MeetingCatchUpResponseDTO {
+  summary: string;
+  keyPoints: string[];
+  decisions: string[];
+  actionItems: MeetingActionItemDTO[];
+  generatedAt: string;
+}
+
+export const upsertMeetingInsightsActionItemSchema = z.object({
+  id: z.string().trim().min(1).max(128).optional(),
+  text: z.string().trim().min(1).max(1000),
+  assigneeName: z.string().trim().max(160).nullable().optional(),
+  dueDate: z.string().trim().max(64).nullable().optional(),
+  status: meetingActionItemStatusSchema.default("open"),
+  jiraKey: z.string().trim().max(64).nullable().optional(),
+  jiraUrl: z.string().trim().max(500).nullable().optional(),
+});
+
+export const upsertMeetingInsightsSchema = z.object({
+  summary: z.string().max(16000).default(""),
+  decisions: z.array(z.string().trim().max(1000)).max(100).default([]),
+  actionItems: z.array(upsertMeetingInsightsActionItemSchema).max(100).default([]),
+  openQuestions: z.array(z.string().trim().max(1000)).max(100).default([]),
+});
+export type UpsertMeetingInsightsInput = z.infer<typeof upsertMeetingInsightsSchema>;
+
+export const updateMeetingActionItemSchema = z.object({
+  status: meetingActionItemStatusSchema,
+});
+export type UpdateMeetingActionItemInput = z.infer<typeof updateMeetingActionItemSchema>;
+
+export const createJiraFromActionItemSchema = z.object({
+  projectKey: z.string().trim().max(40).optional(),
+  issueType: z.string().trim().max(60).optional(),
+  summary: z.string().trim().max(240).optional(),
+  description: z.string().trim().max(4000).optional(),
+});
+export type CreateJiraFromActionItemInput = z.infer<typeof createJiraFromActionItemSchema>;
+
+export const transcriptExportFormatSchema = z.enum(["md", "txt", "srt"]);
+export type TranscriptExportFormat = z.infer<typeof transcriptExportFormatSchema>;
+
 // --- Plushkin LLM Router (Hermes / T3 Code style), STT/TTS & Atlassian Config ---
 
 export const llmProviderTypeSchema = z.enum([
@@ -1834,6 +1969,15 @@ export const scaleAgentPoolSchema = z.object({
 });
 export type ScaleAgentPoolInput = z.infer<typeof scaleAgentPoolSchema>;
 
+export const glossaryEntrySchema = z.object({
+  term: z.string().trim().min(1).max(100),
+  aliases: z.array(z.string().trim().min(1).max(100)).max(30).default([]),
+  spokenForm: z.string().trim().max(160).optional(),
+  description: z.string().trim().max(400).optional(),
+});
+export type GlossaryEntryDTO = z.infer<typeof glossaryEntrySchema>;
+export type GlossaryEntry = GlossaryEntryDTO;
+
 export const updateAiAgentConfigSchema = z.object({
   agentName: z.string().trim().min(2).max(60).optional(),
   wakeWords: z.array(z.string().trim().min(2).max(40)).min(1).max(20).optional(),
@@ -1843,6 +1987,7 @@ export const updateAiAgentConfigSchema = z.object({
   maxSilenceWaitMs: z.number().int().min(2000).max(30000).optional(),
   postProcessOnlyIfRecorded: z.boolean().optional(),
   systemPromptExtra: z.string().max(4000).optional(),
+  glossary: z.array(glossaryEntrySchema).max(100).optional(),
 
   // LLM routing
   llmProvider: llmProviderTypeSchema.optional(),
@@ -1936,6 +2081,7 @@ export interface AiAgentPublicConfigDTO {
   maxSilenceWaitMs: number;
   postProcessOnlyIfRecorded: boolean;
   systemPromptExtra: string;
+  glossary: GlossaryEntryDTO[];
 
   llmProvider: LlmProviderType;
   llmBaseUrl: string;
@@ -2104,3 +2250,71 @@ export const connectorRoomEndSchema = z.object({
   ...connectorRequesterMetaFields,
 });
 export type ConnectorRoomEndInput = z.infer<typeof connectorRoomEndSchema>;
+
+// --- Persistent Chat @Плюшкин Mention & Connector Calendar ---
+
+export const connectorChatMentionReplySchema = z.object({
+  conversationId: z.string().uuid(),
+  content: z.string().trim().min(1).max(8000),
+  replyToId: z.string().uuid().nullable().optional(),
+  type: z.enum(["text", "ai_summary"]).default("text"),
+  senderName: z.string().trim().min(1).max(80).optional(),
+});
+export type ConnectorChatMentionReplyInput = z.infer<typeof connectorChatMentionReplySchema>;
+
+export const connectorCalendarAvailabilitySchema = z.object({
+  ...connectorRequesterMetaFields,
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
+  userIds: z.array(z.string().uuid()).max(50).default([]),
+  emails: z.array(z.string().trim().email()).max(30).default([]),
+  queries: z.array(z.string().trim().min(1).max(160)).max(20).optional(),
+  includeOrganizer: z.boolean().default(true),
+  durationMinutes: z.number().int().min(5).max(1440).default(30),
+  slotStepMinutes: z.union([z.literal(15), z.literal(30), z.literal(60)]).default(30),
+  timezone: z.string().trim().min(1).max(64).optional(),
+  proposedStartAt: z.string().datetime().nullable().optional(),
+  excludeMeetingId: z.string().uuid().nullable().optional(),
+  excludeOccurrenceStartAt: z.string().datetime().nullable().optional(),
+  forceRefresh: z.boolean().default(false),
+});
+export type ConnectorCalendarAvailabilityInput = z.infer<
+  typeof connectorCalendarAvailabilitySchema
+>;
+
+export const connectorCalendarScheduleQuerySchema = z.object({
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
+  timezone: z.string().trim().min(1).max(64).optional(),
+  includeCancelled: z.coerce.boolean().default(false),
+});
+export type ConnectorCalendarScheduleQueryInput = z.infer<
+  typeof connectorCalendarScheduleQuerySchema
+>;
+
+export interface ConnectorScheduleItemDTO {
+  id: string;
+  source: "lsm" | "exchange";
+  title: string;
+  startAt: string;
+  endAt: string;
+  isAllDay: boolean;
+  isRecurring: boolean;
+  location: string | null;
+  organizerName: string | null;
+  status: string | null;
+  meetingId: string | null;
+  inviteSlug: string | null;
+  url: string | null;
+}
+
+export interface ConnectorCalendarScheduleResponseDTO {
+  from: string;
+  to: string;
+  timezone: string;
+  userId: string;
+  userName: string;
+  items: ConnectorScheduleItemDTO[];
+  lsmEventsCount: number;
+  exchangeEventsCount: number;
+}

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { getDesktopBridge } from "../lib/desktopBridge";
 import { isSafeHttpUrl } from "../lib/uiHelpers";
 import {
   Activity,
+  BookOpen,
   Bot,
   CheckCircle2,
   Cpu,
@@ -19,6 +21,7 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  Trash2,
   Unlink,
   Volume2,
   Wrench,
@@ -35,6 +38,7 @@ import {
   type AtlassianAuthType,
   type AtlassianDeployment,
   type ClientSttMode,
+  type GlossaryEntryDTO,
   type LlmProviderType,
   type OAuthApiProtocol,
   type OAuthProviderPreset,
@@ -190,6 +194,57 @@ function Field({
   );
 }
 
+interface GlossaryDraftRow {
+  id: string;
+  term: string;
+  aliasesText: string;
+  spokenForm: string;
+  description: string;
+}
+
+function glossaryEntriesToDrafts(entries?: GlossaryEntryDTO[]): GlossaryDraftRow[] {
+  if (!Array.isArray(entries)) return [];
+  return entries.map((entry, idx) => ({
+    id: `glossary-${idx}-${entry.term}`,
+    term: entry.term ?? "",
+    aliasesText: Array.isArray(entry.aliases) ? entry.aliases.join(", ") : "",
+    spokenForm: entry.spokenForm ?? "",
+    description: entry.description ?? "",
+  }));
+}
+
+function glossaryDraftsToEntries(drafts: GlossaryDraftRow[]): GlossaryEntryDTO[] {
+  return drafts
+    .map((row): GlossaryEntryDTO | null => {
+      const term = row.term.trim();
+      if (!term) return null;
+      const aliases = row.aliasesText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 30);
+      const spokenForm = row.spokenForm.trim();
+      const description = row.description.trim();
+      return {
+        term,
+        aliases,
+        ...(spokenForm ? { spokenForm } : {}),
+        ...(description ? { description } : {}),
+      };
+    })
+    .filter((item): item is GlossaryEntryDTO => item !== null)
+    .slice(0, 100);
+}
+
+function tryExtractOrigin(rawUrl?: string | null): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  try {
+    return new URL(rawUrl.trim(), window.location.origin).origin;
+  } catch {
+    return null;
+  }
+}
+
 export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -223,19 +278,39 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
   const [jiraToken, setJiraToken] = useState("");
   const [confluenceToken, setConfluenceToken] = useState("");
 
-  // Comma-separated inputs
+  // Comma-separated inputs & glossary drafts
   const [wakeWordsText, setWakeWordsText] = useState("");
   const [fallbackModelsText, setFallbackModelsText] = useState("");
+  const [glossaryDrafts, setGlossaryDrafts] = useState<GlossaryDraftRow[]>([]);
 
-  // OAuth manual paste / token exchange
+  // OAuth manual paste / token exchange & safe cross-origin popup tracking
   const [directOAuthToken, setDirectOAuthToken] = useState("");
   const [directOAuthRefresh, setDirectOAuthRefresh] = useState("");
   const [oauthLabel, setOauthLabel] = useState("");
   const [savedSnapshot, setSavedSnapshot] = useState<string>("");
+  const oauthExpectedOriginRef = useRef<string | null>(null);
+  const desktopServerOriginRef = useRef<string | null>(null);
 
   const serializeDraft = useCallback(
-    (cfg: AiAgentPublicConfigDTO | null, wakeText: string, fbText: string) =>
-      cfg ? JSON.stringify({ cfg, wakeText, fbText }) : "",
+    (
+      cfg: AiAgentPublicConfigDTO | null,
+      wakeText: string,
+      fbText: string,
+      glossaryRows: GlossaryDraftRow[],
+    ) =>
+      cfg
+        ? JSON.stringify({
+            cfg,
+            wakeText,
+            fbText,
+            glossaryRows: glossaryRows.map(({ term, aliasesText, spokenForm, description }) => ({
+              term,
+              aliasesText,
+              spokenForm,
+              description,
+            })),
+          })
+        : "",
     [],
   );
 
@@ -258,12 +333,14 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
       ]);
       const nextWake = cfgRes.config.wakeWords.join(", ");
       const nextFb = cfgRes.config.llmFallbackModels.join(", ");
+      const nextGlossaryDrafts = glossaryEntriesToDrafts(cfgRes.config.glossary);
       setConfig(cfgRes.config);
       setPresets(cfgRes.oauthPresets);
       setWakeWordsText(nextWake);
       setFallbackModelsText(nextFb);
+      setGlossaryDrafts(nextGlossaryDrafts);
       setOauthLabel(cfgRes.config.oauthAccountLabel || "");
-      setSavedSnapshot(serializeDraft(cfgRes.config, nextWake, nextFb));
+      setSavedSnapshot(serializeDraft(cfgRes.config, nextWake, nextFb, nextGlossaryDrafts));
       setToolLogs(logsRes.logs);
       setPool(poolRes.pool);
     } catch (err) {
@@ -285,8 +362,33 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
   }, [refreshPool]);
 
   useEffect(() => {
+    const bridge = getDesktopBridge();
+    if (!bridge?.getInfo) return;
+    void bridge
+      .getInfo()
+      .then((info) => {
+        desktopServerOriginRef.current = tryExtractOrigin(info?.serverUrl);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
-      if (ev.origin !== window.location.origin) return;
+      const allowedOrigins = new Set<string>([window.location.origin]);
+      if (oauthExpectedOriginRef.current) {
+        allowedOrigins.add(oauthExpectedOriginRef.current);
+      }
+      if (desktopServerOriginRef.current) {
+        allowedOrigins.add(desktopServerOriginRef.current);
+      }
+      const envApiOrigin = tryExtractOrigin(
+        (import.meta.env.VITE_API_PUBLIC_URL as string | undefined) ||
+          (import.meta.env.VITE_API_URL as string | undefined),
+      );
+      if (envApiOrigin) {
+        allowedOrigins.add(envApiOrigin);
+      }
+      if (!allowedOrigins.has(ev.origin)) return;
       if (ev.data && typeof ev.data === "object" && ev.data.type === "lsm:ai-oauth-connected") {
         onNotice("OAuth-подписка успешно подключена!");
         void loadAll();
@@ -322,11 +424,14 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
         confluenceToken.trim(),
     );
     if (hasSecretEdits) return true;
-    return serializeDraft(config, wakeWordsText, fallbackModelsText) !== savedSnapshot;
+    return (
+      serializeDraft(config, wakeWordsText, fallbackModelsText, glossaryDrafts) !== savedSnapshot
+    );
   }, [
     config,
     confluenceToken,
     fallbackModelsText,
+    glossaryDrafts,
     jiraToken,
     llmApiKey,
     modelProxyApiKey,
@@ -377,6 +482,16 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
   };
 
   const handleSave = async () => {
+    const incompleteGlossary = glossaryDrafts.some(
+      (row) =>
+        !row.term.trim() &&
+        Boolean(row.aliasesText.trim() || row.spokenForm.trim() || row.description.trim()),
+    );
+    if (incompleteGlossary) {
+      onError("Укажите основной термин для всех заполненных строк корпоративного глоссария");
+      return;
+    }
+
     setSaving(true);
     try {
       const wakeWords = wakeWordsText
@@ -387,6 +502,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+      const glossary = glossaryDraftsToEntries(glossaryDrafts);
 
       const payload: UpdateAiAgentConfigInput = {
         agentName: config.agentName,
@@ -397,6 +513,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
         maxSilenceWaitMs: Number(config.maxSilenceWaitMs),
         postProcessOnlyIfRecorded: config.postProcessOnlyIfRecorded,
         systemPromptExtra: config.systemPromptExtra,
+        glossary,
 
         llmProvider: config.llmProvider,
         llmBaseUrl: config.llmBaseUrl,
@@ -474,10 +591,12 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
       const res = await api.updateAdminAiConfig(token, payload);
       const nextWake = res.config.wakeWords.join(", ");
       const nextFb = res.config.llmFallbackModels.join(", ");
+      const nextGlossaryDrafts = glossaryEntriesToDrafts(res.config.glossary);
       setConfig(res.config);
       setWakeWordsText(nextWake);
       setFallbackModelsText(nextFb);
-      setSavedSnapshot(serializeDraft(res.config, nextWake, nextFb));
+      setGlossaryDrafts(nextGlossaryDrafts);
+      setSavedSnapshot(serializeDraft(res.config, nextWake, nextFb, nextGlossaryDrafts));
       setLlmApiKey("");
       setModelProxyApiKey("");
       setOauthClientSecret("");
@@ -501,15 +620,39 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
         kind === "llm"
           ? await api.testAdminAiLlm(token, {
               llmProvider: config.llmProvider,
+              llmBaseUrl: config.llmBaseUrl,
               llmModel: config.llmModel,
               apiKey:
                 config.llmProvider === "modelproxy"
                   ? modelProxyApiKey.trim() || undefined
                   : llmApiKey.trim() || undefined,
+              llmApiKey: llmApiKey.trim() || undefined,
+              llmCustomHeaders: config.llmCustomHeaders,
+              openRouterSiteUrl: config.openRouterSiteUrl,
+              openRouterAppName: config.openRouterAppName,
+              modelProxyUrl: config.modelProxyUrl,
+              modelProxyApiKey: modelProxyApiKey.trim() || undefined,
+              oauthPreset: config.oauthPreset,
+              oauthApiProtocol: config.oauthApiProtocol,
+              oauthApiBaseUrl: config.oauthApiBaseUrl,
             })
           : kind === "jira"
-            ? await api.testAdminAiJira(token)
-            : await api.testAdminAiConfluence(token);
+            ? await api.testAdminAiJira(token, {
+                jiraDeployment: config.jiraDeployment,
+                jiraBaseUrl: config.jiraBaseUrl,
+                jiraAuthType: config.jiraAuthType,
+                jiraEmailOrUsername: config.jiraEmailOrUsername,
+                jiraToken: jiraToken.trim() || undefined,
+                jiraAllowSelfSignedTls: config.jiraAllowSelfSignedTls,
+              })
+            : await api.testAdminAiConfluence(token, {
+                confluenceDeployment: config.confluenceDeployment,
+                confluenceBaseUrl: config.confluenceBaseUrl,
+                confluenceAuthType: config.confluenceAuthType,
+                confluenceEmailOrUsername: config.confluenceEmailOrUsername,
+                confluenceToken: confluenceToken.trim() || undefined,
+                confluenceAllowSelfSignedTls: config.confluenceAllowSelfSignedTls,
+              });
       if (res.ok) {
         onNotice(res.detail || "Проверка соединения успешна");
       } else {
@@ -629,6 +772,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
   const handleStartOAuth = async () => {
     try {
       const res = await api.startAdminAiOAuth(token);
+      oauthExpectedOriginRef.current = tryExtractOrigin(res.redirectUri);
       window.open(res.authorizeUrl, "lsm-ai-oauth", "width=640,height=740");
       onNotice("Открыто окно OAuth-авторизации. Завершите вход у провайдера.");
     } catch (err) {
@@ -692,8 +836,8 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
 
   return (
     <div data-testid="admin-ai-config-tab" className="space-y-5 min-w-0">
-      {/* Sticky header action bar */}
-      <div className="sm:sticky sm:top-0 z-20 rounded-2xl border border-violet-500/25 bg-[#121a27]/95 p-3.5 sm:p-4 backdrop-blur-md shadow-lg shadow-black/25 space-y-3">
+      {/* Header action bar */}
+      <div className="rounded-2xl border border-violet-500/25 bg-[#121a27]/95 p-3.5 sm:p-4 shadow-lg shadow-black/25 space-y-3 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-[220px] flex-1">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/25">
@@ -754,6 +898,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
             { id: "ai-sec-llm", label: "1. LLM" },
             { id: "ai-sec-behavior", label: "2. Поведение" },
             { id: "ai-sec-speech", label: "3. Речь" },
+            { id: "ai-sec-glossary", label: `Глоссарий (${glossaryDrafts.length})` },
             { id: "ai-sec-integrations", label: "4. Интеграции" },
             { id: "ai-sec-logs", label: `Журнал (${toolLogs.length})` },
           ].map((item) => (
@@ -1883,6 +2028,167 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
         </div>
       </section>
 
+      {/* Section 3C: Corporate Glossary (STT / TTS / LLM) */}
+      <section
+        id="ai-sec-glossary"
+        data-testid="admin-ai-glossary-section"
+        className="scroll-mt-32 rounded-2xl border border-white/10 bg-white/[0.02] p-4 sm:p-5 space-y-4 min-w-0"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <BookOpen className="h-4 w-4 shrink-0 text-amber-300" />
+              <h4 className="truncate text-sm font-semibold text-white">
+                Корпоративный глоссарий (STT / TTS / LLM)
+              </h4>
+              <span className="shrink-0 rounded-full bg-white/[0.07] px-2 py-0.5 text-[10px] font-mono text-slate-300">
+                {glossaryDrafts.length}
+              </span>
+            </div>
+            <p className="text-[11px] leading-snug text-slate-400">
+              Исправляет опечатки STT (синонимы → термин), подсказывает произношение TTS и добавляет
+              контекст для LLM.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="admin-ai-glossary-add-btn"
+            disabled={glossaryDrafts.length >= 100}
+            onClick={() =>
+              setGlossaryDrafts((prev) => [
+                ...prev,
+                {
+                  id: `glossary-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  term: "",
+                  aliasesText: "",
+                  spokenForm: "",
+                  description: "",
+                },
+              ])
+            }
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-3 text-xs font-medium text-amber-100 hover:bg-amber-500/25 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Добавить термин
+          </button>
+        </div>
+
+        {glossaryDrafts.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-white/10 p-4 text-center text-xs text-slate-400">
+            Глоссарий пока пуст. Добавьте корпоративные аббревиатуры, имена продуктов или жаргон
+            (например: <code className="text-slate-200">LSM.Comms</code> ←{" "}
+            <code className="text-slate-300">лсэм комс, элэсэм</code>).
+          </div>
+        ) : (
+          <div className="space-y-3 min-w-0">
+            {glossaryDrafts.map((row, idx) => (
+              <div
+                key={row.id}
+                data-testid={`admin-ai-glossary-row-${idx}`}
+                className="rounded-xl border border-white/10 bg-black/25 p-3.5 space-y-3 min-w-0"
+              >
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Термин #{idx + 1}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={`admin-ai-glossary-remove-${idx}`}
+                    onClick={() =>
+                      setGlossaryDrafts((prev) => prev.filter((item) => item.id !== row.id))
+                    }
+                    aria-label={`Удалить термин #${idx + 1}`}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-rose-400/25 bg-rose-500/10 px-2 text-[11px] text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Удалить
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 min-w-0">
+                  <Field label="Термин (канонический)">
+                    <input
+                      type="text"
+                      maxLength={100}
+                      data-testid={`admin-ai-glossary-term-${idx}`}
+                      value={row.term}
+                      onChange={(e) =>
+                        setGlossaryDrafts((prev) =>
+                          prev.map((item) =>
+                            item.id === row.id ? { ...item, term: e.target.value } : item,
+                          ),
+                        )
+                      }
+                      placeholder="LSM.Comms"
+                      className={CONTROL_BASE}
+                    />
+                  </Field>
+                  <Field
+                    label="Синонимы для STT (через запятую)"
+                    badge={<SavedBadge saved={false} optional />}
+                  >
+                    <input
+                      type="text"
+                      data-testid={`admin-ai-glossary-aliases-${idx}`}
+                      value={row.aliasesText}
+                      onChange={(e) =>
+                        setGlossaryDrafts((prev) =>
+                          prev.map((item) =>
+                            item.id === row.id ? { ...item, aliasesText: e.target.value } : item,
+                          ),
+                        )
+                      }
+                      placeholder="лсэм комс, элэсэм, lsm"
+                      className={CONTROL_BASE}
+                    />
+                  </Field>
+                  <Field
+                    label="Произношение для TTS"
+                    badge={<SavedBadge saved={false} optional />}
+                  >
+                    <input
+                      type="text"
+                      maxLength={160}
+                      data-testid={`admin-ai-glossary-spoken-${idx}`}
+                      value={row.spokenForm}
+                      onChange={(e) =>
+                        setGlossaryDrafts((prev) =>
+                          prev.map((item) =>
+                            item.id === row.id ? { ...item, spokenForm: e.target.value } : item,
+                          ),
+                        )
+                      }
+                      placeholder="ЛСМ Комс"
+                      className={CONTROL_BASE}
+                    />
+                  </Field>
+                  <Field
+                    label="Пояснение для LLM"
+                    badge={<SavedBadge saved={false} optional />}
+                  >
+                    <input
+                      type="text"
+                      maxLength={400}
+                      data-testid={`admin-ai-glossary-desc-${idx}`}
+                      value={row.description}
+                      onChange={(e) =>
+                        setGlossaryDrafts((prev) =>
+                          prev.map((item) =>
+                            item.id === row.id ? { ...item, description: e.target.value } : item,
+                          ),
+                        )
+                      }
+                      placeholder="Корпоративная система ВКС и мессенджер"
+                      className={CONTROL_BASE}
+                    />
+                  </Field>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Section 4: Jira & Confluence */}
       <div id="ai-sec-integrations" className="scroll-mt-32 grid grid-cols-1 xl:grid-cols-2 gap-4 min-w-0">
         {/* Jira */}
@@ -1911,7 +2217,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
             <button
               type="button"
               aria-label="Проверить Jira"
-              disabled={testing !== null || !config.jiraBaseUrl}
+              disabled={testing !== null || !config.jiraBaseUrl.trim()}
               onClick={() => void handleTest("jira")}
               className="h-8 rounded-lg border border-blue-400/30 bg-blue-500/15 px-3 text-xs text-blue-200 hover:bg-blue-500/25 disabled:opacity-40 cursor-pointer shrink-0 whitespace-nowrap"
             >
@@ -2029,7 +2335,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
             <button
               type="button"
               aria-label="Проверить Confluence"
-              disabled={testing !== null || !config.confluenceBaseUrl}
+              disabled={testing !== null || !config.confluenceBaseUrl.trim()}
               onClick={() => void handleTest("confluence")}
               className="h-8 rounded-lg border border-cyan-400/30 bg-cyan-500/15 px-3 text-xs text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40 cursor-pointer shrink-0 whitespace-nowrap"
             >

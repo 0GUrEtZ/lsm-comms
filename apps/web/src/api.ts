@@ -24,6 +24,7 @@ import type {
   ClientReleaseChannel,
   ClientReleaseDTO,
   ClientSttMode,
+  CreateJiraFromActionItemInput,
   LatestClientReleasesDTO,
   OAuthExchangeInput,
   OAuthProviderPreset,
@@ -49,6 +50,11 @@ import type {
   LobbyWaitingResponse,
   MediaLibraryItemDTO,
   MediaLibraryKind,
+  MeetingActionItemDTO,
+  MeetingActionItemStatus,
+  MeetingAiInsightsDTO,
+  MeetingCatchUpResponseDTO,
+  MeetingInsightsResponseDTO,
   MeetingOccurrenceOverrideDTO,
   MeetingRsvpStatus,
   MeetingSummary,
@@ -70,6 +76,7 @@ import type {
   SubmitTranscriptAudioChunkInput,
   SubmitTranscriptUtteranceInput,
   SystemSettingsDTO,
+  TranscriptExportFormat,
   TranscriptUtteranceDTO,
   TtsEngine,
   UpdateAiAgentConfigInput,
@@ -1246,6 +1253,94 @@ export const api = {
       toolLogs: AgentToolExecutionDTO[];
     }>(`/api/v1/meetings/${meetingId}/transcript`, {}, token),
 
+  getMeetingInsights: (token: string, meetingId: string) =>
+    request<MeetingInsightsResponseDTO>(`/api/v1/meetings/${meetingId}/insights`, {}, token),
+
+  toggleMeetingActionItem: (
+    token: string,
+    meetingId: string,
+    itemId: string,
+    status: MeetingActionItemStatus,
+  ) =>
+    request<{ ok: boolean; actionItem: MeetingActionItemDTO; insights: MeetingAiInsightsDTO }>(
+      `/api/v1/meetings/${meetingId}/insights/action-items/${encodeURIComponent(itemId)}`,
+      { method: "PATCH", body: JSON.stringify({ status }) },
+      token,
+    ),
+
+  createJiraFromActionItem: (
+    token: string,
+    meetingId: string,
+    itemId: string,
+    body?: CreateJiraFromActionItemInput,
+  ) =>
+    request<{
+      ok: boolean;
+      alreadyCreated?: boolean;
+      jiraKey: string | null;
+      jiraUrl: string | null;
+      actionItem: MeetingActionItemDTO;
+      insights: MeetingAiInsightsDTO;
+    }>(
+      `/api/v1/meetings/${meetingId}/insights/action-items/${encodeURIComponent(itemId)}/jira`,
+      { method: "POST", body: JSON.stringify(body ?? {}) },
+      token,
+    ),
+
+  getMeetingTranscriptExportUrl: (
+    meetingId: string,
+    format: TranscriptExportFormat = "md",
+    query?: string,
+  ) => {
+    const params = new URLSearchParams({ format });
+    if (query?.trim()) params.set("q", query.trim());
+    return `/api/v1/meetings/${meetingId}/transcript/export?${params.toString()}`;
+  },
+
+  downloadMeetingTranscriptExport: async (
+    token: string,
+    meetingId: string,
+    format: TranscriptExportFormat = "md",
+    query?: string,
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const url = api.getMeetingTranscriptExportUrl(meetingId, format, query);
+    const res = await fetch(url, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError(
+        (data as { error?: string }).error || `HTTP ${res.status}`,
+        res.status,
+      );
+    }
+    const disposition = res.headers.get("content-disposition") ?? "";
+    let filename = `transcript-${meetingId.slice(0, 8)}.${format}`;
+    const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="([^"]+)"/i);
+    if (utfMatch?.[1]) {
+      try {
+        filename = decodeURIComponent(utfMatch[1]);
+      } catch {
+        filename = utfMatch[1];
+      }
+    } else if (plainMatch?.[1]) {
+      filename = plainMatch[1];
+    }
+    const blob = await res.blob();
+    return { blob, filename };
+  },
+
+  requestPlushkinCatchUp: (token: string, meetingId: string, sinceMinutes?: number) =>
+    request<MeetingCatchUpResponseDTO>(
+      `/api/v1/meetings/${meetingId}/agent/catch-up`,
+      {
+        method: "POST",
+        body: JSON.stringify(sinceMinutes !== undefined ? { sinceMinutes } : {}),
+      },
+      token,
+    ),
+
   updateAgentFloor: (token: string, meetingId: string, body: RoomFloorUpdateInput) =>
     request<{ ok: boolean }>(
       `/api/v1/meetings/${meetingId}/agent/floor`,
@@ -1283,7 +1378,21 @@ export const api = {
 
   testAdminAiLlm: (
     token: string,
-    body?: { llmProvider?: string; llmModel?: string; apiKey?: string },
+    body?: {
+      llmProvider?: string;
+      llmBaseUrl?: string;
+      llmModel?: string;
+      apiKey?: string;
+      llmApiKey?: string;
+      llmCustomHeaders?: Record<string, string>;
+      openRouterSiteUrl?: string;
+      openRouterAppName?: string;
+      modelProxyUrl?: string;
+      modelProxyApiKey?: string;
+      oauthPreset?: string;
+      oauthApiProtocol?: string;
+      oauthApiBaseUrl?: string;
+    },
   ) =>
     request<{ ok: boolean; provider?: string; model?: string; detail?: string; error?: string }>(
       "/api/v1/admin/ai-config/test-llm",
@@ -1354,17 +1463,37 @@ export const api = {
       token,
     ),
 
-  testAdminAiJira: (token: string) =>
+  testAdminAiJira: (
+    token: string,
+    body?: {
+      jiraDeployment?: string;
+      jiraBaseUrl?: string;
+      jiraAuthType?: string;
+      jiraEmailOrUsername?: string;
+      jiraToken?: string | null;
+      jiraAllowSelfSignedTls?: boolean;
+    },
+  ) =>
     request<{ ok: boolean; deployment?: string; account?: string; detail?: string; error?: string }>(
       "/api/v1/admin/ai-config/test-jira",
-      { method: "POST" },
+      { method: "POST", body: JSON.stringify(body ?? {}) },
       token,
     ),
 
-  testAdminAiConfluence: (token: string) =>
+  testAdminAiConfluence: (
+    token: string,
+    body?: {
+      confluenceDeployment?: string;
+      confluenceBaseUrl?: string;
+      confluenceAuthType?: string;
+      confluenceEmailOrUsername?: string;
+      confluenceToken?: string | null;
+      confluenceAllowSelfSignedTls?: boolean;
+    },
+  ) =>
     request<{ ok: boolean; deployment?: string; detail?: string; error?: string }>(
       "/api/v1/admin/ai-config/test-confluence",
-      { method: "POST" },
+      { method: "POST", body: JSON.stringify(body ?? {}) },
       token,
     ),
 

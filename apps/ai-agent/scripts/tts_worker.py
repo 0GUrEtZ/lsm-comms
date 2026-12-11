@@ -100,7 +100,13 @@ def _is_writable_dir(path: Path) -> bool:
         return False
 
 
-def _pcm_float_to_audio_bytes(waveform, sample_rate: int, speed: float = 1.0, apply_atempo: bool = False) -> tuple[str, str]:
+def _pcm_float_to_audio_bytes(
+    waveform,
+    sample_rate: int,
+    speed: float = 1.0,
+    apply_atempo: bool = False,
+    preferred_format: str = "mp3",
+) -> tuple[str, str]:
     import numpy as np
 
     arr = np.asarray(waveform, dtype=np.float32).reshape(-1)
@@ -110,7 +116,45 @@ def _pcm_float_to_audio_bytes(waveform, sample_rate: int, speed: float = 1.0, ap
     pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
     raw_pcm = pcm16.tobytes()
 
+    want_wav = preferred_format == "wav"
+    needs_atempo = apply_atempo and abs(speed - 1.0) > 0.03
     ffmpeg_bin = shutil.which("ffmpeg")
+
+    if want_wav:
+        if needs_atempo and ffmpeg_bin:
+            sp = round(max(0.5, min(2.0, float(speed))), 3)
+            cmd = [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                str(sample_rate),
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+                "-filter:a",
+                f"atempo={sp}",
+                "-f",
+                "wav",
+                "pipe:1",
+            ]
+            proc = subprocess.run(cmd, input=raw_pcm, capture_output=True, timeout=15)
+            if proc.returncode == 0 and len(proc.stdout) >= 128:
+                return base64.b64encode(proc.stdout).decode("ascii"), "audio/wav"
+
+        wav_io = io.BytesIO()
+        with wave.open(wav_io, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(raw_pcm)
+        raw_wav = wav_io.getvalue()
+        return base64.b64encode(raw_wav).decode("ascii"), "audio/wav"
+
     if ffmpeg_bin:
         cmd = [
             ffmpeg_bin,
@@ -126,7 +170,7 @@ def _pcm_float_to_audio_bytes(waveform, sample_rate: int, speed: float = 1.0, ap
             "-i",
             "pipe:0",
         ]
-        if apply_atempo and abs(speed - 1.0) > 0.03:
+        if needs_atempo:
             sp = round(max(0.5, min(2.0, float(speed))), 3)
             cmd.extend(["-filter:a", f"atempo={sp}"])
         cmd.extend(["-codec:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1"])
@@ -198,7 +242,9 @@ def _prepare_teratts_text(text: str) -> str:
     return f"<ru>{cleaned}</ru>"
 
 
-def _synth_teratts(text: str, voice: str | None, speed: float) -> tuple[str, str, str]:
+def _synth_teratts(
+    text: str, voice: str | None, speed: float, preferred_format: str = "mp3"
+) -> tuple[str, str, str]:
     global _TERATTS_MODULE, _TERATTS_LOADED
     _unload_silero()
 
@@ -239,7 +285,7 @@ def _synth_teratts(text: str, voice: str | None, speed: float) -> tuple[str, str
         duration_scale=duration_scale,
     )
     _touch_heavy_timestamp()
-    audio_b64, mime = _pcm_float_to_audio_bytes(wf, 44100)
+    audio_b64, mime = _pcm_float_to_audio_bytes(wf, 44100, preferred_format=preferred_format)
     return audio_b64, mime, used_voice
 
 
@@ -274,7 +320,9 @@ def _normalize_silero_voice(voice: str | None) -> str:
     return "eugene"
 
 
-def _synth_silero(text: str, voice: str | None, speed: float) -> tuple[str, str, str]:
+def _synth_silero(
+    text: str, voice: str | None, speed: float, preferred_format: str = "mp3"
+) -> tuple[str, str, str]:
     global _SILERO_MODEL
     _unload_teratts()
 
@@ -322,6 +370,7 @@ def _synth_silero(text: str, voice: str | None, speed: float) -> tuple[str, str,
         48000,
         speed=sp,
         apply_atempo=True,
+        preferred_format=preferred_format,
     )
     return audio_b64, mime, used_voice
 
@@ -438,6 +487,7 @@ async def _handle_request(req: dict) -> dict:
     engine = req.get("engine", "")
     text = (req.get("text") or "").strip()
     speed = req.get("speed", 1.0)
+    preferred_format = "wav" if req.get("preferredFormat") == "wav" else "mp3"
 
     if not text:
         return {"id": req_id, "ok": False, "error": "empty text"}
@@ -446,7 +496,7 @@ async def _handle_request(req: dict) -> dict:
         if engine == "teratts_v2":
             async with _get_lock():
                 audio_b64, mime, used_voice = await asyncio.to_thread(
-                    _synth_teratts, text, req.get("voice"), speed
+                    _synth_teratts, text, req.get("voice"), speed, preferred_format
                 )
             return {
                 "id": req_id,
@@ -460,7 +510,7 @@ async def _handle_request(req: dict) -> dict:
         if engine == "silero_v5":
             async with _get_lock():
                 audio_b64, mime, used_voice = await asyncio.to_thread(
-                    _synth_silero, text, req.get("voice"), speed
+                    _synth_silero, text, req.get("voice"), speed, preferred_format
                 )
             return {
                 "id": req_id,

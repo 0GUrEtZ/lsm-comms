@@ -29,7 +29,6 @@ import {
 } from "../routes/meetings.js";
 import {
   dispatchCallEndedWebhooks,
-  dispatchRecordingReadyWebhooks,
 } from "./ai-connector.js";
 import { recordAuditLog } from "./audit.js";
 import {
@@ -40,7 +39,6 @@ import {
   muteLivekitParticipantVideo,
   removeLivekitParticipant,
   startMeetingRecording,
-  stopMeetingRecording,
   updateLivekitParticipantPermissions,
   type LivekitRoomParticipantDTO,
 } from "./livekit.js";
@@ -50,7 +48,7 @@ import {
   type VerifiedMeetingActor,
 } from "./meeting-security.js";
 import { checkRecordingQuota } from "./quotas.js";
-import { headObjectSizeFromS3 } from "./s3.js";
+import { stopAndFinalizeRecording } from "./recording-control.js";
 
 export type MeetingRow = typeof callSessions.$inferSelect;
 
@@ -366,41 +364,12 @@ export async function controlRoomRecording(
     };
   }
 
-  try {
-    await stopMeetingRecording(activeRec.egressId);
-  } catch {
-    // Egress мог уже остановиться
-  }
-
-  const completedAt = new Date();
-  const durationSec = Math.max(
-    0,
-    Math.round((completedAt.getTime() - activeRec.createdAt.getTime()) / 1000),
-  );
-  const sizeBytes = await headObjectSizeFromS3(activeRec.s3Key);
-
-  const [updatedRec] = await db
-    .update(recordings)
-    .set({
-      status: "completed",
-      completedAt,
-      durationSec,
-      ...(sizeBytes !== null ? { sizeBytes } : {}),
-    })
-    .where(eq(recordings.id, activeRec.id))
-    .returning();
-
-  getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:recording", {
-    meetingId: meeting.id,
-    recordingId: null,
-    mode: null,
-    status: "completed",
+  const finalized = await stopAndFinalizeRecording({
+    meeting,
+    recording: activeRec,
+    immediateSystemMessage: `Запись остановлена по запросу ${actor.displayName} через Плюшкина. Файл сохранён в S3.`,
+    stoppingSystemMessage: `Остановка записи по запросу ${actor.displayName} через Плюшкина. Запись сохраняется в S3…`,
   });
-
-  await postSystemMessage(
-    meeting.conversationId,
-    `Запись остановлена по запросу ${actor.displayName} через Плюшкина. Файл сохранён в S3.`,
-  );
 
   void recordAuditLog({
     actorId: actor.userId,
@@ -413,20 +382,21 @@ export async function controlRoomRecording(
     metadata: {
       meetingId: meeting.id,
       tier: actor.tier,
-      durationSec,
+      durationSec: finalized.durationSec,
+      recordingStatus: finalized.status,
       reason: input.reason ?? null,
     },
   });
 
-  if (updatedRec) {
-    void dispatchRecordingReadyWebhooks(meeting, updatedRec).catch(() => {});
-  }
-
   return {
     ok: true,
     recordingId: activeRec.id,
-    durationSec,
-    summary: `Запись встречи остановлена (${durationSec} сек)`,
+    status: finalized.status,
+    durationSec: finalized.durationSec,
+    summary:
+      finalized.status === "stopping"
+        ? `Останавливаю запись встречи (${finalized.durationSec} сек), файл сохраняется в S3`
+        : `Запись встречи остановлена (${finalized.durationSec} сек)`,
   };
 }
 
@@ -1138,37 +1108,11 @@ export async function controlRoomEndMeeting(
     .limit(1);
 
   if (activeRec) {
-    try {
-      await stopMeetingRecording(activeRec.egressId);
-    } catch {
-      // Ignore
-    }
-    const durationSec = Math.max(
-      0,
-      Math.round((endedAt.getTime() - activeRec.createdAt.getTime()) / 1000),
-    );
-    const sizeBytes = await headObjectSizeFromS3(activeRec.s3Key);
-    const [completedRec] = await db
-      .update(recordings)
-      .set({
-        status: "completed",
-        completedAt: endedAt,
-        durationSec,
-        ...(sizeBytes !== null ? { sizeBytes } : {}),
-      })
-      .where(eq(recordings.id, activeRec.id))
-      .returning();
-
-    getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:recording", {
-      meetingId: meeting.id,
-      recordingId: null,
-      mode: null,
-      status: "completed",
+    await stopAndFinalizeRecording({
+      meeting: updatedMeeting ?? meeting,
+      recording: activeRec,
+      stoppedAt: endedAt,
     });
-
-    if (completedRec) {
-      void dispatchRecordingReadyWebhooks(updatedMeeting ?? meeting, completedRec).catch(() => {});
-    }
   }
 
   await deleteLivekitRoom(meeting.livekitRoomName);

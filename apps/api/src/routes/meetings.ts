@@ -1,10 +1,12 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { and, asc, desc, eq, gt, inArray, lt, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import {
+  applyGlossaryToTranscript,
   calendarAvailabilityQuerySchema,
   cancelMeetingOccurrenceSchema,
+  createJiraFromActionItemSchema,
   createMeetingSchema,
   detectWakeWord,
   exchangeNotifyModeSchema,
@@ -19,6 +21,8 @@ import {
   submitTranscriptAudioChunkSchema,
   submitTranscriptUtteranceSchema,
   switchAgentModeSchema,
+  transcriptExportFormatSchema,
+  updateMeetingActionItemSchema,
   updateMeetingOccurrenceSchema,
   updateMeetingRsvpSchema,
   updateMeetingSchema,
@@ -32,12 +36,18 @@ import {
   type LobbyWaitingResponse,
   type MeetingAccessPolicy,
   type MeetingAccessUserDTO,
+  type MeetingActionItemDTO,
+  type MeetingAiInsightsDTO,
+  type MeetingCatchUpResponseDTO,
+  type MeetingInsightsResponseDTO,
   type MeetingOccurrenceOverrideDTO,
   type MeetingParticipantDTO,
   type MeetingRecurrenceRule,
   type MeetingSummary,
   type RecordingDTO,
   type RecordingMode,
+  type ServerToClientEvents,
+  type SpeakerTalkTimeDTO,
   type TranscriptSource,
   type TranscriptUtteranceDTO,
 } from "@lsm/shared";
@@ -53,6 +63,7 @@ import {
   exchangeExternalEvents,
   exchangeMeetingLinks,
   lobbyRequests,
+  meetingAiInsights,
   meetingOccurrenceOverrides,
   meetingParticipants,
   meetingTranscriptSegments,
@@ -70,7 +81,6 @@ import {
 } from "../services/ai-config.js";
 import {
   dispatchCallEndedWebhooks,
-  dispatchRecordingReadyWebhooks,
   enqueueAndDispatchAgentWebhook,
   sendAgentWebhook,
 } from "../services/ai-connector.js";
@@ -101,7 +111,8 @@ import {
   stopMeetingRecording,
 } from "../services/livekit.js";
 import { resolveSpeakerTierForMeeting } from "../services/meeting-security.js";
-import { headObjectSizeFromS3, streamS3ToFastifyReply } from "../services/s3.js";
+import { stopAndFinalizeRecording } from "../services/recording-control.js";
+import { streamS3ToFastifyReply } from "../services/s3.js";
 import { requireUser } from "./auth.js";
 
 function generateInviteSlug(): string {
@@ -752,6 +763,397 @@ export async function canUserViewMeeting(
 function isMeetingOrganizedByUser(summary: MeetingSummary, userId: string): boolean {
   if (summary.createdById === userId) return true;
   return summary.participants.some((p) => p.userId === userId && p.role === "organizer");
+}
+
+export async function emitToEligibleMeetingTranscriptUsers<
+  E extends keyof ServerToClientEvents,
+>(
+  meeting: typeof callSessions.$inferSelect,
+  event: E,
+  ...args: Parameters<ServerToClientEvents[E]>
+): Promise<void> {
+  const io = getSocketServer();
+  if (!io) return;
+
+  const allowedUserIds = new Set<string>();
+  if (meeting.createdById) allowedUserIds.add(meeting.createdById);
+
+  const adminRows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.role, "admin"));
+  for (const a of adminRows) allowedUserIds.add(a.id);
+
+  if (meeting.transcriptAccess === "all_employees") {
+    const empRows = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(ne(users.role, "guest"));
+    for (const e of empRows) allowedUserIds.add(e.id);
+  } else if (meeting.transcriptAccess === "participants") {
+    const [partRows, memberRows] = await Promise.all([
+      db
+        .select({ userId: meetingParticipants.userId })
+        .from(meetingParticipants)
+        .where(eq(meetingParticipants.callSessionId, meeting.id)),
+      db
+        .select({ userId: conversationMembers.userId })
+        .from(conversationMembers)
+        .where(eq(conversationMembers.conversationId, meeting.conversationId)),
+    ]);
+    for (const p of partRows) allowedUserIds.add(p.userId);
+    for (const m of memberRows) allowedUserIds.add(m.userId);
+  } else if (meeting.transcriptAccess === "selected_users") {
+    for (const uid of meeting.transcriptAccessUserIds ?? []) {
+      allowedUserIds.add(uid);
+    }
+  }
+
+  const rooms = Array.from(allowedUserIds).map((uid) => `user:${uid}`);
+  if (rooms.length > 0) {
+    io.to(rooms).emit(event, ...args);
+  }
+}
+
+async function authorizeMeetingTranscriptAccess(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  meetingId: string,
+  options?: { enforceTranscriptPolicy?: boolean },
+): Promise<{
+  auth: Extract<AnyAuthToken, { kind: "user" | "guest" }>;
+  meeting: typeof callSessions.$inferSelect;
+} | null> {
+  const token = extractBearerToken(request.headers.authorization);
+  const auth = token ? await verifyAuthToken(token) : null;
+  if (!auth || (auth.kind !== "user" && auth.kind !== "guest")) {
+    await reply.code(401).send({ error: "Unauthorized" });
+    return null;
+  }
+  if (!isValidUuid(meetingId)) {
+    await reply.code(404).send({ error: "Встреча не найдена" });
+    return null;
+  }
+
+  const [meeting] = await db
+    .select()
+    .from(callSessions)
+    .where(eq(callSessions.id, meetingId))
+    .limit(1);
+  if (!meeting) {
+    await reply.code(404).send({ error: "Встреча не найдена" });
+    return null;
+  }
+
+  if (options?.enforceTranscriptPolicy) {
+    if (auth.kind === "guest" || auth.role === "guest") {
+      await reply.code(403).send({ error: "Внешним участникам недоступны итоги и экспорт встречи" });
+      return null;
+    }
+    const canAccess = await canUserAccessMeetingArtifact(auth, meeting, "transcript");
+    if (!canAccess) {
+      await reply.code(403).send({ error: "Доступ ограничен политикой transcriptAccess" });
+      return null;
+    }
+    return { auth, meeting };
+  }
+
+  if (auth.kind === "guest") {
+    const guestPolicyOk =
+      meeting.transcriptAccess === "participants" || meeting.transcriptAccess === "all_employees";
+    if (auth.meetingId !== meeting.id || meeting.status === "ended" || !guestPolicyOk) {
+      await reply.code(403).send({ error: "Доступ к транскрипту ограничен" });
+      return null;
+    }
+  } else {
+    const canAccess = await canUserAccessMeetingArtifact(auth, meeting, "transcript");
+    if (!canAccess) {
+      await reply.code(403).send({ error: "Нет прав на просмотр транскрипта встречи" });
+      return null;
+    }
+  }
+
+  return { auth, meeting };
+}
+
+const AUDIO_CHUNK_RATE_WINDOW_MS = 60_000;
+const AUDIO_CHUNK_RATE_MAX_PER_WINDOW = 45;
+const AUDIO_CHUNK_RATE_MAX_KEYS = 5_000;
+const audioChunkRateMap = new Map<string, number[]>();
+
+function checkAudioChunkRateLimit(key: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - AUDIO_CHUNK_RATE_WINDOW_MS;
+  const existing = audioChunkRateMap.get(key) ?? [];
+  const recent = existing.filter((ts) => ts > cutoff);
+
+  if (recent.length >= AUDIO_CHUNK_RATE_MAX_PER_WINDOW) {
+    audioChunkRateMap.set(key, recent);
+    const oldest = recent[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + AUDIO_CHUNK_RATE_WINDOW_MS - now) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+
+  recent.push(now);
+  audioChunkRateMap.delete(key);
+  audioChunkRateMap.set(key, recent);
+
+  if (audioChunkRateMap.size > AUDIO_CHUNK_RATE_MAX_KEYS) {
+    for (const [k, timestamps] of audioChunkRateMap) {
+      if (timestamps.every((ts) => ts <= cutoff)) {
+        audioChunkRateMap.delete(k);
+      }
+      if (audioChunkRateMap.size <= AUDIO_CHUNK_RATE_MAX_KEYS) break;
+    }
+  }
+
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function estimateSegmentSeconds(seg: typeof meetingTranscriptSegments.$inferSelect): number {
+  const rawSec = Math.max(0, (seg.endedAt.getTime() - seg.startedAt.getTime()) / 1000);
+  if (rawSec >= 0.8 && rawSec <= 180) {
+    return rawSec;
+  }
+  const words = seg.text.trim().split(/\s+/).filter(Boolean).length;
+  return Math.max(1, words * 0.45);
+}
+
+async function computeSpeakerTalkTime(
+  meeting: typeof callSessions.$inferSelect,
+  segments: Array<typeof meetingTranscriptSegments.$inferSelect>,
+): Promise<SpeakerTalkTimeDTO[]> {
+  const eligible = segments.filter(
+    (seg) => seg.isFinal && seg.speakerIdentity !== "server:whisper",
+  );
+  if (eligible.length === 0) return [];
+
+  const speakerUserIds = Array.from(
+    new Set(eligible.map((s) => s.speakerUserId).filter((id): id is string => Boolean(id))),
+  );
+
+  const [userRows, participantRows] =
+    speakerUserIds.length > 0
+      ? await Promise.all([
+          db
+            .select({ id: users.id, role: users.role })
+            .from(users)
+            .where(inArray(users.id, speakerUserIds)),
+          db
+            .select({
+              userId: meetingParticipants.userId,
+              role: meetingParticipants.role,
+            })
+            .from(meetingParticipants)
+            .where(
+              and(
+                eq(meetingParticipants.callSessionId, meeting.id),
+                inArray(meetingParticipants.userId, speakerUserIds),
+              ),
+            ),
+        ])
+      : [[], []];
+
+  const userRoleMap = new Map(userRows.map((u) => [u.id, u.role]));
+  const partRoleMap = new Map(participantRows.map((p) => [p.userId, p.role]));
+
+  const resolveTier = (seg: typeof meetingTranscriptSegments.$inferSelect): string => {
+    if (seg.speakerIdentity.startsWith("guest:") || !seg.speakerUserId) return "external";
+    const uRole = userRoleMap.get(seg.speakerUserId);
+    if (uRole === "guest") return "external";
+    if (
+      uRole === "admin" ||
+      meeting.createdById === seg.speakerUserId ||
+      partRoleMap.get(seg.speakerUserId) === "organizer"
+    ) {
+      return "organizer";
+    }
+    return "internal";
+  };
+
+  const agg = new Map<
+    string,
+    {
+      speakerIdentity: string;
+      speakerName: string;
+      speakerTier: string;
+      utteranceCount: number;
+      rawSeconds: number;
+    }
+  >();
+
+  for (const seg of eligible) {
+    const key = seg.speakerIdentity;
+    const estSec = estimateSegmentSeconds(seg);
+    const existing = agg.get(key);
+    if (existing) {
+      existing.utteranceCount += 1;
+      existing.rawSeconds += estSec;
+      if (seg.speakerName && existing.speakerName === "Участник") {
+        existing.speakerName = seg.speakerName;
+      }
+    } else {
+      agg.set(key, {
+        speakerIdentity: key,
+        speakerName: seg.speakerName,
+        speakerTier: resolveTier(seg),
+        utteranceCount: 1,
+        rawSeconds: estSec,
+      });
+    }
+  }
+
+  const list = Array.from(agg.values()).map((item) => ({
+    speakerIdentity: item.speakerIdentity,
+    speakerName: item.speakerName,
+    speakerTier: item.speakerTier,
+    utteranceCount: item.utteranceCount,
+    estimatedSeconds: Math.max(1, Math.round(item.rawSeconds)),
+  }));
+
+  const totalSeconds = list.reduce((sum, item) => sum + item.estimatedSeconds, 0);
+  const result: SpeakerTalkTimeDTO[] = list.map((item) => ({
+    ...item,
+    sharePct:
+      totalSeconds > 0 ? Math.round((item.estimatedSeconds / totalSeconds) * 1000) / 10 : 0,
+  }));
+
+  result.sort(
+    (a, b) => b.estimatedSeconds - a.estimatedSeconds || b.utteranceCount - a.utteranceCount,
+  );
+  return result;
+}
+
+function formatSrtTimestamp(msInput: number): string {
+  const safeMs = Math.max(0, Math.round(msInput));
+  const hours = Math.floor(safeMs / 3_600_000);
+  const minutes = Math.floor((safeMs % 3_600_000) / 60_000);
+  const seconds = Math.floor((safeMs % 60_000) / 1000);
+  const millis = safeMs % 1000;
+  return (
+    `${String(hours).padStart(2, "0")}:` +
+    `${String(minutes).padStart(2, "0")}:` +
+    `${String(seconds).padStart(2, "0")},` +
+    `${String(millis).padStart(3, "0")}`
+  );
+}
+
+function formatShortTime(date: Date): string {
+  return date.toISOString().slice(11, 19);
+}
+
+function formatTranscriptExport(params: {
+  meeting: typeof callSessions.$inferSelect;
+  segments: Array<typeof meetingTranscriptSegments.$inferSelect>;
+  insights: typeof meetingAiInsights.$inferSelect | null;
+  format: "md" | "txt" | "srt";
+  query: string;
+}): string {
+  const { meeting, segments, insights, format, query } = params;
+
+  if (format === "srt") {
+    if (segments.length === 0) return "";
+    const anchorMs = segments[0]!.startedAt.getTime();
+    const blocks: string[] = [];
+
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      const startRelMs = Math.max(0, seg.startedAt.getTime() - anchorMs);
+      const rawEndRelMs = seg.endedAt.getTime() - anchorMs;
+      const estimatedMs = Math.round(estimateSegmentSeconds(seg) * 1000);
+      let endRelMs =
+        rawEndRelMs >= startRelMs + 500 ? rawEndRelMs : startRelMs + Math.max(1500, estimatedMs);
+
+      const nextSeg = segments[i + 1];
+      if (nextSeg) {
+        const nextStartRelMs = Math.max(0, nextSeg.startedAt.getTime() - anchorMs);
+        if (nextStartRelMs > startRelMs + 500 && endRelMs > nextStartRelMs) {
+          endRelMs = nextStartRelMs;
+        }
+      }
+      if (endRelMs <= startRelMs) {
+        endRelMs = startRelMs + 1000;
+      }
+
+      blocks.push(
+        `${i + 1}\n${formatSrtTimestamp(startRelMs)} --> ${formatSrtTimestamp(endRelMs)}\n${seg.speakerName}: ${seg.text.trim()}`,
+      );
+    }
+
+    return `${blocks.join("\n\n")}\n`;
+  }
+
+  const dateLabel = (meeting.scheduledAt ?? meeting.createdAt).toISOString();
+
+  if (format === "txt") {
+    const lines: string[] = [
+      `Встреча: ${meeting.title}`,
+      `Дата (UTC): ${dateLabel}`,
+      ...(query ? [`Фильтр: ${query}`] : []),
+      "",
+    ];
+    for (const seg of segments) {
+      lines.push(`[${formatShortTime(seg.startedAt)}] ${seg.speakerName}: ${seg.text.trim()}`);
+    }
+    if (segments.length === 0) {
+      lines.push("(Нет подходящих реплик)");
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  // Markdown
+  const lines: string[] = [
+    `# Транскрипт встречи: ${meeting.title}`,
+    "",
+    `- **Дата (UTC):** ${dateLabel}`,
+    `- **Сегментов:** ${segments.length}`,
+    ...(query ? [`- **Фильтр:** \`${query.replace(/`/g, "'")}\``] : []),
+    "",
+  ];
+
+  if (!query && insights) {
+    if (insights.summary.trim()) {
+      lines.push("## ИИ-резюме", "", insights.summary.trim(), "");
+    }
+    if (insights.decisions.length > 0) {
+      lines.push("## Решения", "");
+      for (const d of insights.decisions) lines.push(`- ${d}`);
+      lines.push("");
+    }
+    if (insights.actionItems.length > 0) {
+      lines.push("## Задачи (Action Items)", "");
+      for (const item of insights.actionItems) {
+        const mark = item.status === "done" ? "x" : " ";
+        const safeJiraUrl =
+          item.jiraUrl && /^https?:\/\//i.test(item.jiraUrl) ? item.jiraUrl : null;
+        const meta = [
+          item.assigneeName ? `@${item.assigneeName}` : null,
+          item.dueDate ? `срок: ${item.dueDate}` : null,
+          item.jiraKey ? (safeJiraUrl ? `[${item.jiraKey}](${safeJiraUrl})` : item.jiraKey) : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        lines.push(`- [${mark}] ${item.text}${meta ? ` (${meta})` : ""}`);
+      }
+      lines.push("");
+    }
+  }
+
+  lines.push("## Стенограмма", "");
+  if (segments.length === 0) {
+    lines.push("_Нет подходящих реплик._");
+  } else {
+    for (const seg of segments) {
+      lines.push(`- **[${formatShortTime(seg.startedAt)}] ${seg.speakerName}:** ${seg.text.trim()}`);
+    }
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+function buildExportContentDisposition(fileName: string, asciiFallback: string): string {
+  const cleanAscii = asciiFallback.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "transcript.txt";
+  return `attachment; filename="${cleanAscii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
 }
 
 export async function registerMeetingRoutes(app: FastifyInstance): Promise<void> {
@@ -2730,41 +3132,12 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         return reply.code(404).send({ error: "Активная запись не найдена" });
       }
 
-      try {
-        await stopMeetingRecording(activeRec.egressId);
-      } catch {
-        // Egress мог уже остановиться
-      }
-
-      const completedAt = new Date();
-      const durationSec = Math.max(
-        0,
-        Math.round((completedAt.getTime() - activeRec.createdAt.getTime()) / 1000),
-      );
-      const sizeBytes = await headObjectSizeFromS3(activeRec.s3Key);
-
-      const [updatedRec] = await db
-        .update(recordings)
-        .set({
-          status: "completed",
-          completedAt,
-          durationSec,
-          ...(sizeBytes !== null ? { sizeBytes } : {}),
-        })
-        .where(eq(recordings.id, activeRec.id))
-        .returning();
-
-      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:recording", {
-        meetingId: meeting.id,
-        recordingId: null,
-        mode: null,
-        status: "completed",
+      const finalized = await stopAndFinalizeRecording({
+        meeting,
+        recording: activeRec,
+        immediateSystemMessage: `Запись остановлена (${auth.displayName}). Файл сохранен в S3: ${activeRec.s3Key}`,
+        stoppingSystemMessage: `Остановка записи (${auth.displayName}). Файл сохраняется в S3…`,
       });
-
-      await postSystemMessage(
-        meeting.conversationId,
-        `Запись остановлена (${auth.displayName}). Файл сохранен в S3: ${activeRec.s3Key}`,
-      );
 
       void recordAuditLog({
         actorId: auth.sub,
@@ -2774,17 +3147,17 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         targetType: "recording",
         targetId: activeRec.id,
         summary: `Остановлена запись встречи «${meeting.title}»`,
-        metadata: { meetingId: meeting.id, durationSec, sizeBytes, s3Key: activeRec.s3Key },
+        metadata: {
+          meetingId: meeting.id,
+          durationSec: finalized.durationSec,
+          sizeBytes: finalized.sizeBytes,
+          recordingStatus: finalized.status,
+          s3Key: activeRec.s3Key,
+        },
         ipAddress: request.ip,
       });
 
-      if (updatedRec) {
-        void dispatchRecordingReadyWebhooks(meeting, updatedRec).catch((err) =>
-          app.log.error({ err }, "Failed to dispatch recording.ready webhooks on stop"),
-        );
-      }
-
-      return reply.send({ ok: true });
+      return reply.send({ ok: true, recordingId: activeRec.id, status: finalized.status });
     },
   );
 
@@ -3096,39 +3469,11 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
       .limit(1);
 
     if (activeRec) {
-      try {
-        await stopMeetingRecording(activeRec.egressId);
-      } catch {
-        // Ignore
-      }
-      const durationSec = Math.max(
-        0,
-        Math.round((endedAt.getTime() - activeRec.createdAt.getTime()) / 1000),
-      );
-      const sizeBytes = await headObjectSizeFromS3(activeRec.s3Key);
-      const [completedRec] = await db
-        .update(recordings)
-        .set({
-          status: "completed",
-          completedAt: endedAt,
-          durationSec,
-          ...(sizeBytes !== null ? { sizeBytes } : {}),
-        })
-        .where(eq(recordings.id, activeRec.id))
-        .returning();
-
-      getSocketServer()?.to(`conversation:${meeting.conversationId}`).emit("meeting:recording", {
-        meetingId: meeting.id,
-        recordingId: null,
-        mode: null,
-        status: "completed",
+      await stopAndFinalizeRecording({
+        meeting: updatedMeeting ?? meeting,
+        recording: activeRec,
+        stoppedAt: endedAt,
       });
-
-      if (completedRec) {
-        void dispatchRecordingReadyWebhooks(updatedMeeting ?? meeting, completedRec).catch((err) =>
-          app.log.error({ err }, "Failed to dispatch recording.ready on meeting end"),
-        );
-      }
     }
 
     const webhooksDispatched = await dispatchCallEndedWebhooks(
@@ -3177,12 +3522,13 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
   }): Promise<TranscriptUtteranceDTO> {
     const { auth, meeting } = params;
     const aiCfg = await getPublicAiConfig();
-    const wakeMatch = detectWakeWord(params.text, aiCfg.wakeWords);
+    const correctedText = applyGlossaryToTranscript(params.text, aiCfg.glossary);
+    const wakeMatch = detectWakeWord(correctedText, aiCfg.wakeWords);
     const wakeWordDetected = Boolean(params.forceDirect || wakeMatch.matched);
     const wakeCommand = wakeMatch.matched
       ? wakeMatch.command
       : params.forceDirect
-        ? params.text.trim()
+        ? correctedText.trim()
         : null;
 
     const speakerIdentity = auth.kind === "user" ? `user:${auth.sub}` : auth.sub;
@@ -3195,7 +3541,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         speakerUserId: auth.kind === "user" ? auth.sub : null,
         speakerIdentity,
         speakerName: auth.displayName,
-        text: params.text,
+        text: correctedText,
         source: params.source,
         language: params.language,
         isFinal: params.isFinal,
@@ -3364,6 +3710,16 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         }
       }
 
+      const rateLimitKey = auth.kind === "user" ? `user:${auth.sub}` : `guest:${auth.sub}`;
+      const rateCheck = checkAudioChunkRateLimit(rateLimitKey);
+      if (!rateCheck.allowed) {
+        reply.header("Retry-After", String(rateCheck.retryAfterSec));
+        return reply.code(429).send({
+          error: "Слишком много аудиофрагментов. Повторите через несколько секунд.",
+          retryAfterSec: rateCheck.retryAfterSec,
+        });
+      }
+
       const ctrl = await resolvePlushkinControl();
       if (!ctrl) {
         return reply.code(502).send({
@@ -3448,39 +3804,9 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
   app.get<{ Params: { id: string } }>(
     "/api/v1/meetings/:id/transcript",
     async (request, reply) => {
-      const token = extractBearerToken(request.headers.authorization);
-      const auth = token ? await verifyAuthToken(token) : null;
-      if (!auth || (auth.kind !== "user" && auth.kind !== "guest")) {
-        return reply.code(401).send({ error: "Unauthorized" });
-      }
-      if (!isValidUuid(request.params.id)) {
-        return reply.code(404).send({ error: "Встреча не найдена" });
-      }
-
-      const [meeting] = await db
-        .select()
-        .from(callSessions)
-        .where(eq(callSessions.id, request.params.id))
-        .limit(1);
-      if (!meeting) {
-        return reply.code(404).send({ error: "Встреча не найдена" });
-      }
-
-      if (auth.kind === "guest") {
-        if (auth.meetingId !== meeting.id || meeting.status === "ended") {
-          return reply.code(403).send({ error: "Доступ к транскрипту ограничен" });
-        }
-      } else if (meeting.status === "ended") {
-        const canAccess = await canUserAccessMeetingArtifact(auth, meeting, "transcript");
-        if (!canAccess) {
-          return reply.code(403).send({ error: "Нет прав на просмотр транскрипта встречи" });
-        }
-      } else {
-        const canView = await canUserViewMeeting(auth, meeting, { allowAdminOverride: true });
-        if (!canView) {
-          return reply.code(403).send({ error: "Нет прав на просмотр транскрипта встречи" });
-        }
-      }
+      const access = await authorizeMeetingTranscriptAccess(request, reply, request.params.id);
+      if (!access) return;
+      const { meeting } = access;
 
       const [segRows, toolRows] = await Promise.all([
         db
@@ -3533,6 +3859,525 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         latestHeartbeat: getLatestMeetingHeartbeat(meeting.id),
         toolLogs,
       });
+    },
+  );
+
+  // Экспорт транскрипта в Markdown / TXT / SRT с фильтрацией по запросу q
+  app.get<{ Params: { id: string }; Querystring: { format?: string; q?: string } }>(
+    "/api/v1/meetings/:id/transcript/export",
+    async (request, reply) => {
+      const access = await authorizeMeetingTranscriptAccess(request, reply, request.params.id, {
+        enforceTranscriptPolicy: true,
+      });
+      if (!access) return;
+      const { meeting } = access;
+
+      const parsedFormat = transcriptExportFormatSchema.safeParse(request.query.format ?? "md");
+      if (!parsedFormat.success) {
+        return reply.code(400).send({ error: "Поддерживаются форматы: md, txt, srt" });
+      }
+      const format = parsedFormat.data;
+      const q = (request.query.q ?? "").trim();
+      const qLower = q.toLowerCase();
+
+      const [segRows, [insightsRow]] = await Promise.all([
+        db
+          .select()
+          .from(meetingTranscriptSegments)
+          .where(eq(meetingTranscriptSegments.callSessionId, meeting.id))
+          .orderBy(asc(meetingTranscriptSegments.startedAt), asc(meetingTranscriptSegments.createdAt))
+          .limit(5000),
+        db
+          .select()
+          .from(meetingAiInsights)
+          .where(eq(meetingAiInsights.callSessionId, meeting.id))
+          .limit(1),
+      ]);
+
+      const filtered = qLower
+        ? segRows.filter(
+            (s) =>
+              s.text.toLowerCase().includes(qLower) ||
+              s.speakerName.toLowerCase().includes(qLower),
+          )
+        : segRows;
+
+      const content = formatTranscriptExport({
+        meeting,
+        segments: filtered,
+        insights: insightsRow ?? null,
+        format,
+        query: q,
+      });
+
+      const contentType =
+        format === "md"
+          ? "text/markdown; charset=utf-8"
+          : format === "srt"
+            ? "application/x-subrip; charset=utf-8"
+            : "text/plain; charset=utf-8";
+
+      const safeAsciiSlug =
+        (meeting.inviteSlug || meeting.id).replace(/[^a-zA-Z0-9_-]/g, "_") || "meeting";
+      const safeTitle = meeting.title
+        .replace(/[\\/:*?"<>|\r\n]+/g, " ")
+        .trim()
+        .slice(0, 64);
+      const displayFileName = `${safeTitle || `transcript-${safeAsciiSlug}`}.${format}`;
+      const asciiFallback = `transcript-${safeAsciiSlug}.${format}`;
+
+      reply.header("Content-Type", contentType);
+      reply.header("Content-Disposition", buildExportContentDisposition(displayFileName, asciiFallback));
+      reply.header("X-Content-Type-Options", "nosniff");
+      reply.header("Cache-Control", "private, no-store");
+      return reply.send(content);
+    },
+  );
+
+  // Живые ИИ-инсайты (резюме, решения, задачи, вопросы) + аналитика времени речи спикеров
+  app.get<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/insights",
+    async (request, reply) => {
+      const access = await authorizeMeetingTranscriptAccess(request, reply, request.params.id, {
+        enforceTranscriptPolicy: true,
+      });
+      if (!access) return;
+      const { meeting } = access;
+
+      const [[insightsRow], segRows] = await Promise.all([
+        db
+          .select()
+          .from(meetingAiInsights)
+          .where(eq(meetingAiInsights.callSessionId, meeting.id))
+          .limit(1),
+        db
+          .select()
+          .from(meetingTranscriptSegments)
+          .where(eq(meetingTranscriptSegments.callSessionId, meeting.id))
+          .orderBy(asc(meetingTranscriptSegments.createdAt))
+          .limit(5000),
+      ]);
+
+      const insights: MeetingAiInsightsDTO | null = insightsRow
+        ? {
+            summary: insightsRow.summary,
+            decisions: Array.isArray(insightsRow.decisions) ? insightsRow.decisions : [],
+            actionItems: Array.isArray(insightsRow.actionItems) ? insightsRow.actionItems : [],
+            openQuestions: Array.isArray(insightsRow.openQuestions)
+              ? insightsRow.openQuestions
+              : [],
+            updatedAt: insightsRow.updatedAt.toISOString(),
+          }
+        : null;
+
+      const talkTime = await computeSpeakerTalkTime(meeting, segRows);
+      const payload: MeetingInsightsResponseDTO = { insights, talkTime };
+      return reply.send(payload);
+    },
+  );
+
+  async function authorizeMeetingInsightsMutation(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    meetingId: string,
+  ): Promise<{
+    auth: UserTokenPayload;
+    meeting: typeof callSessions.$inferSelect;
+  } | null> {
+    const token = extractBearerToken(request.headers.authorization);
+    const auth = token ? await verifyAuthToken(token) : null;
+    if (!auth) {
+      await reply.code(401).send({ error: "Unauthorized" });
+      return null;
+    }
+    if (auth.kind !== "user" || auth.role === "guest") {
+      await reply
+        .code(403)
+        .send({ error: "Внешним участникам недоступно управление задачами встречи" });
+      return null;
+    }
+    if (!isValidUuid(meetingId)) {
+      await reply.code(404).send({ error: "Встреча не найдена" });
+      return null;
+    }
+
+    const [meeting] = await db
+      .select()
+      .from(callSessions)
+      .where(eq(callSessions.id, meetingId))
+      .limit(1);
+    if (!meeting) {
+      await reply.code(404).send({ error: "Встреча не найдена" });
+      return null;
+    }
+
+    const canAccess = await canUserAccessMeetingArtifact(auth, meeting, "transcript");
+    if (!canAccess) {
+      await reply.code(403).send({ error: "Нет прав доступа к итогам встречи" });
+      return null;
+    }
+
+    const tier = await resolveSpeakerTierForMeeting(auth, meeting);
+    if (tier !== "internal" && tier !== "organizer") {
+      await reply
+        .code(403)
+        .send({ error: "Внешним участникам недоступно управление задачами встречи" });
+      return null;
+    }
+
+    return { auth, meeting };
+  }
+
+  // Переключение статуса задачи (open / done) в инсайтах встречи
+  app.patch<{ Params: { id: string; itemId: string } }>(
+    "/api/v1/meetings/:id/insights/action-items/:itemId",
+    async (request, reply) => {
+      const ctx = await authorizeMeetingInsightsMutation(request, reply, request.params.id);
+      if (!ctx) return;
+      const { meeting } = ctx;
+
+      const parsed = updateMeetingActionItemSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [existing] = await db
+        .select()
+        .from(meetingAiInsights)
+        .where(eq(meetingAiInsights.callSessionId, meeting.id))
+        .limit(1);
+      if (!existing) {
+        return reply.code(404).send({ error: "Инсайты встречи ещё не сформированы" });
+      }
+
+      const items = Array.isArray(existing.actionItems) ? [...existing.actionItems] : [];
+      const idx = items.findIndex((item) => item.id === request.params.itemId);
+      if (idx === -1) {
+        return reply.code(404).send({ error: "Пункт действий не найден" });
+      }
+
+      const updatedItem: MeetingActionItemDTO = {
+        ...items[idx]!,
+        status: parsed.data.status,
+      };
+      items[idx] = updatedItem;
+
+      const now = new Date();
+      const [saved] = await db
+        .update(meetingAiInsights)
+        .set({ actionItems: items, updatedAt: now })
+        .where(eq(meetingAiInsights.callSessionId, meeting.id))
+        .returning();
+
+      const insights: MeetingAiInsightsDTO = {
+        summary: saved!.summary,
+        decisions: saved!.decisions,
+        actionItems: saved!.actionItems,
+        openQuestions: saved!.openQuestions,
+        updatedAt: saved!.updatedAt.toISOString(),
+      };
+
+      await emitToEligibleMeetingTranscriptUsers(meeting, "meeting:agent_insights", {
+        meetingId: meeting.id,
+        insights,
+      });
+
+      return reply.send({ ok: true, actionItem: updatedItem, insights });
+    },
+  );
+
+  // Создание задачи Jira из пункта действий встречи через Плюшкина
+  app.post<{ Params: { id: string; itemId: string } }>(
+    "/api/v1/meetings/:id/insights/action-items/:itemId/jira",
+    async (request, reply) => {
+      const ctx = await authorizeMeetingInsightsMutation(request, reply, request.params.id);
+      if (!ctx) return;
+      const { auth, meeting } = ctx;
+
+      const parsed = createJiraFromActionItemSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "Validation error", details: parsed.error.flatten() });
+      }
+
+      const [existing] = await db
+        .select()
+        .from(meetingAiInsights)
+        .where(eq(meetingAiInsights.callSessionId, meeting.id))
+        .limit(1);
+      if (!existing) {
+        return reply.code(404).send({ error: "Инсайты встречи ещё не сформированы" });
+      }
+
+      const items = Array.isArray(existing.actionItems) ? [...existing.actionItems] : [];
+      const idx = items.findIndex((item) => item.id === request.params.itemId);
+      if (idx === -1) {
+        return reply.code(404).send({ error: "Пункт действий не найден" });
+      }
+
+      const targetItem = items[idx]!;
+      if (targetItem.jiraKey) {
+        const currentInsights: MeetingAiInsightsDTO = {
+          summary: existing.summary,
+          decisions: existing.decisions,
+          actionItems: existing.actionItems,
+          openQuestions: existing.openQuestions,
+          updatedAt: existing.updatedAt.toISOString(),
+        };
+        return reply.send({
+          ok: true,
+          alreadyCreated: true,
+          jiraKey: targetItem.jiraKey,
+          jiraUrl: targetItem.jiraUrl ?? null,
+          actionItem: targetItem,
+          insights: currentInsights,
+        });
+      }
+
+      const ctrl = await resolvePlushkinControl();
+      if (!ctrl) {
+        return reply.code(502).send({ error: "Сервис агента «Плюшкин» недоступен" });
+      }
+
+      const description =
+        parsed.data.description?.trim() ||
+        [
+          `Задача из итогов встречи «${meeting.title}» (LSM.Comms).`,
+          targetItem.assigneeName ? `Ответственный: ${targetItem.assigneeName}` : null,
+          targetItem.dueDate ? `Срок: ${targetItem.dueDate}` : null,
+          `Инициатор: ${auth.displayName}`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+      let jiraRes: {
+        ok?: boolean;
+        key?: string;
+        jiraKey?: string;
+        url?: string;
+        jiraUrl?: string;
+        summary?: string;
+        error?: string;
+      };
+      try {
+        const resp = await fetch(`${ctrl.baseUrl}/tools/create-jira`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-lsm-agent-secret": ctrl.secret,
+          },
+          body: JSON.stringify({
+            meetingId: meeting.id,
+            actionItemId: targetItem.id,
+            summary: parsed.data.summary?.trim() || targetItem.text.slice(0, 200),
+            description,
+            ...(parsed.data.projectKey?.trim()
+              ? { projectKey: parsed.data.projectKey.trim() }
+              : {}),
+            ...(parsed.data.issueType?.trim()
+              ? { issueType: parsed.data.issueType.trim() }
+              : {}),
+          }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        jiraRes = (await resp.json().catch(() => ({}))) as typeof jiraRes;
+        if (!resp.ok || jiraRes.ok === false) {
+          return reply.code(502).send({
+            ok: false,
+            error: jiraRes.error || jiraRes.summary || `Jira tool HTTP ${resp.status}`,
+          });
+        }
+      } catch (err) {
+        return reply.code(502).send({
+          ok: false,
+          error: err instanceof Error ? err.message : "Ошибка соединения с сервисом Плюшкина",
+        });
+      }
+
+      const jiraKey = (jiraRes.jiraKey ?? jiraRes.key ?? "").trim() || null;
+      const jiraUrl = (jiraRes.jiraUrl ?? jiraRes.url ?? "").trim() || null;
+
+      // Re-read latest insights so concurrent action-item status toggles aren't clobbered
+      const [latest] = await db
+        .select()
+        .from(meetingAiInsights)
+        .where(eq(meetingAiInsights.callSessionId, meeting.id))
+        .limit(1);
+      const latestItems = Array.isArray(latest?.actionItems) ? [...latest.actionItems] : [...items];
+      const latestIdx = latestItems.findIndex((item) => item.id === targetItem.id);
+      const updatedItem: MeetingActionItemDTO = {
+        ...(latestIdx >= 0 ? latestItems[latestIdx]! : targetItem),
+        jiraKey,
+        jiraUrl,
+      };
+      if (latestIdx >= 0) {
+        latestItems[latestIdx] = updatedItem;
+      } else {
+        latestItems.push(updatedItem);
+      }
+
+      const [saved] = await db
+        .update(meetingAiInsights)
+        .set({ actionItems: latestItems, updatedAt: new Date() })
+        .where(eq(meetingAiInsights.callSessionId, meeting.id))
+        .returning();
+
+      const insights: MeetingAiInsightsDTO = {
+        summary: saved!.summary,
+        decisions: saved!.decisions,
+        actionItems: saved!.actionItems,
+        openQuestions: saved!.openQuestions,
+        updatedAt: saved!.updatedAt.toISOString(),
+      };
+
+      await emitToEligibleMeetingTranscriptUsers(meeting, "meeting:agent_insights", {
+        meetingId: meeting.id,
+        insights,
+      });
+
+      void recordAuditLog({
+        actorId: auth.sub,
+        actorName: auth.displayName,
+        actorRole: auth.role,
+        action: "meeting.action_item_jira_created",
+        targetType: "meeting",
+        targetId: meeting.id,
+        summary: `Создана задача Jira ${jiraKey ?? ""} из пункта встречи «${meeting.title}»`,
+        metadata: { itemId: targetItem.id, jiraKey, jiraUrl },
+        ipAddress: request.ip,
+      });
+
+      return reply.code(201).send({
+        ok: true,
+        jiraKey,
+        jiraUrl,
+        actionItem: updatedItem,
+        insights,
+      });
+    },
+  );
+
+  // Приватный «Что я пропустил?» (catch-up) только в HTTP-ответе для текущего пользователя
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/meetings/:id/agent/catch-up",
+    async (request, reply) => {
+      const access = await authorizeMeetingTranscriptAccess(request, reply, request.params.id, {
+        enforceTranscriptPolicy: true,
+      });
+      if (!access) return;
+      const { auth, meeting } = access;
+
+      const bodySchema = z.object({
+        sinceMinutes: z.number().int().min(1).max(480).optional(),
+      });
+      const parsedBody = bodySchema.safeParse(request.body ?? {});
+      const sinceMinutes = parsedBody.success ? parsedBody.data.sinceMinutes : undefined;
+
+      const [activeSessionRow, ctrl] = await Promise.all([
+        db
+          .select({
+            session: aiAgentSessions,
+            agent: aiAgents,
+          })
+          .from(aiAgentSessions)
+          .innerJoin(aiAgents, eq(aiAgentSessions.agentId, aiAgents.id))
+          .where(
+            and(
+              eq(aiAgentSessions.callSessionId, meeting.id),
+              ne(aiAgentSessions.status, "disconnected"),
+              ne(aiAgentSessions.status, "error"),
+            ),
+          )
+          .orderBy(desc(aiAgentSessions.createdAt))
+          .limit(1)
+          .then((rows) => rows[0] ?? null),
+        resolvePlushkinControl(),
+      ]);
+
+      if (activeSessionRow && ctrl) {
+        try {
+          const resp = await fetch(
+            `${ctrl.baseUrl}/sessions/${encodeURIComponent(activeSessionRow.session.id)}/catch-up`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-lsm-agent-secret": ctrl.secret,
+              },
+              body: JSON.stringify({
+                meetingId: meeting.id,
+                requesterName: auth.displayName,
+                ...(sinceMinutes ? { sinceMinutes } : {}),
+              }),
+              signal: AbortSignal.timeout(20_000),
+            },
+          );
+          if (resp.ok) {
+            const data = (await resp.json().catch(() => null)) as Partial<MeetingCatchUpResponseDTO> | null;
+            if (data && typeof data.summary === "string") {
+              const catchUp: MeetingCatchUpResponseDTO = {
+                summary: data.summary,
+                keyPoints: Array.isArray(data.keyPoints) ? data.keyPoints : [],
+                decisions: Array.isArray(data.decisions) ? data.decisions : [],
+                actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
+                generatedAt: data.generatedAt || new Date().toISOString(),
+              };
+              return reply.send(catchUp);
+            }
+          }
+        } catch {
+          // Fallback cleanly to persisted insights/transcript below
+        }
+      }
+
+      const [[insightsRow], recentSegsDesc] = await Promise.all([
+        db
+          .select()
+          .from(meetingAiInsights)
+          .where(eq(meetingAiInsights.callSessionId, meeting.id))
+          .limit(1),
+        db
+          .select()
+          .from(meetingTranscriptSegments)
+          .where(eq(meetingTranscriptSegments.callSessionId, meeting.id))
+          .orderBy(desc(meetingTranscriptSegments.createdAt))
+          .limit(40),
+      ]);
+
+      const recentSegs = recentSegsDesc.reverse();
+      const filteredSegs = sinceMinutes
+        ? recentSegs.filter(
+            (s) => s.createdAt.getTime() >= Date.now() - sinceMinutes * 60_000,
+          )
+        : recentSegs;
+      const sourceSegs = filteredSegs.length > 0 ? filteredSegs : recentSegs;
+
+      const latestHeartbeat = getLatestMeetingHeartbeat(meeting.id);
+      const fallbackSummary =
+        insightsRow?.summary?.trim() ||
+        latestHeartbeat?.summary?.trim() ||
+        (sourceSegs.length > 0
+          ? sourceSegs
+              .slice(-8)
+              .map((s) => `${s.speakerName}: ${s.text.trim()}`)
+              .join("\n")
+          : "Пока нет распознанных реплик или инсайтов для сводки.");
+
+      const keyPoints =
+        sourceSegs.length > 0
+          ? sourceSegs
+              .slice(-5)
+              .map((s) => `${s.speakerName}: ${s.text.trim().slice(0, 180)}`)
+          : [];
+
+      const fallbackResponse: MeetingCatchUpResponseDTO = {
+        summary: fallbackSummary,
+        keyPoints,
+        decisions: Array.isArray(insightsRow?.decisions) ? insightsRow.decisions : [],
+        actionItems: Array.isArray(insightsRow?.actionItems) ? insightsRow.actionItems : [],
+        generatedAt: new Date().toISOString(),
+      };
+
+      return reply.send(fallbackResponse);
     },
   );
 

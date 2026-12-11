@@ -1,4 +1,4 @@
-import { buildRequesterHeaders, type CommsSessionContext } from "./comms.js";
+import { buildRequesterHeaders, commsSendChatMessage, type CommsSessionContext } from "./comms.js";
 
 export interface RoomToolResponse {
   ok: boolean;
@@ -150,4 +150,100 @@ export async function roomEndMeeting(
   return callRoomEndpoint(ctx, "/room/end", "POST", {
     ...buildRequesterPayload(ctx, args.reason),
   });
+}
+
+export async function roomCreatePoll(
+  ctx: CommsSessionContext,
+  args: {
+    question: string;
+    options: string[];
+    allowMultiple?: boolean;
+    isAnonymous?: boolean;
+  },
+): Promise<RoomToolResponse> {
+  if (ctx.requesterTier === "external") {
+    return {
+      ok: false,
+      summary: "Внешним гостям запрещено создавать опросы в комнате",
+      error: "Forbidden for external guest",
+    };
+  }
+
+  const question = args.question.trim().slice(0, 300);
+  const options = args.options
+    .map((o) => String(o).trim().slice(0, 140))
+    .filter(Boolean)
+    .slice(0, 10);
+
+  if (!question || options.length < 2) {
+    return {
+      ok: false,
+      summary: "Для опроса нужны вопрос и минимум два варианта ответа",
+      error: "Invalid poll question or options",
+    };
+  }
+
+  const apiRoot = ctx.apiBaseUrl.replace(/\/api\/v1\/connector\/?$/, "");
+  try {
+    const res = await fetch(`${apiRoot}/api/v1/conversations/${ctx.conversationId}/polls`, {
+      method: "POST",
+      headers: {
+        ...buildRequesterHeaders(ctx),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        question,
+        options,
+        allowMultiple: Boolean(args.allowMultiple),
+        isAnonymous: Boolean(args.isAnonymous),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (res.ok) {
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return {
+        ok: true,
+        poll: data,
+        question,
+        options,
+        summary: `Запущен опрос в чате встречи: «${question}» (${options.join(" / ")})`,
+      };
+    }
+
+    if (res.status !== 404 && res.status !== 405 && res.status !== 401 && res.status !== 403) {
+      const errText = await res.text().catch(() => "");
+      return {
+        ok: false,
+        summary: `Не удалось создать опрос (HTTP ${res.status})`,
+        error: errText.slice(0, 200),
+      };
+    }
+  } catch {
+    // Fall through to structured chat message poll fallback
+  }
+
+  const formattedLines = [
+    `📊 **Опрос: ${question}**`,
+    ...options.map((opt, idx) => `${idx + 1}. ${opt}`),
+    "",
+    "_(Ответьте номером варианта в чате встречи)_",
+  ];
+  const fallbackRes = await commsSendChatMessage(ctx, {
+    content: formattedLines.join("\n"),
+  });
+  if (!fallbackRes.ok) {
+    return {
+      ok: false,
+      summary: fallbackRes.summary,
+      error: fallbackRes.error,
+    };
+  }
+  return {
+    ok: true,
+    fallbackToChat: true,
+    question,
+    options,
+    summary: `Опубликовал опрос в чат встречи: «${question}» (${options.join(" / ")})`,
+  };
 }

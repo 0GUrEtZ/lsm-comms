@@ -7,24 +7,37 @@ import {
   sendMessageSchema,
   toggleReactionSchema,
   updateScheduledMessageSchema,
+  type AgentChatMentionRecentMessageDTO,
   type AttachmentDTO,
   type ChatMessageDTO,
   type PinScope,
   type ReactionSummaryDTO,
   type ReplyPreviewDTO,
   type ScheduledMessageDTO,
+  type SpeakerPrivilegeTier,
 } from "@lsm/shared";
 import { db } from "../db/index.js";
 import {
+  aiAgents,
   attachments,
+  callSessions,
+  conversations,
   messages,
   personalMessagePins,
   reactions,
   scheduledMessages,
   users,
 } from "../db/schema.js";
+import { env } from "../env.js";
 import { getSocketServer } from "../realtime/socket.js";
-import { extractBearerToken, verifyAuthToken } from "../services/auth.js";
+import { enqueueAndDispatchAgentWebhook } from "../services/ai-connector.js";
+import {
+  extractBearerToken,
+  signConnectorToken,
+  verifyAuthToken,
+  type UserTokenPayload,
+} from "../services/auth.js";
+import { resolveSpeakerTierForMeeting } from "../services/meeting-security.js";
 import { dispatchScheduledMessageById } from "../services/scheduler.js";
 import { canAuthAccessMeetingTranscriptByConversation } from "./meetings.js";
 import {
@@ -33,6 +46,124 @@ import {
 } from "./messenger.js";
 
 const uuidSchema = z.string().uuid();
+const PLUSHKIN_MENTION_RE = /(^|[^\p{L}\p{N}_])@(плюшкин|plushkin)(?=$|[^\p{L}\p{N}_])/iu;
+
+function extractMentionPrompt(content: string): string {
+  const stripped = content
+    .replace(/(^|[^\p{L}\p{N}_])@(плюшкин|plushkin)(?=$|[^\p{L}\p{N}_])/giu, "$1")
+    .replace(/^[\s,:;—–-]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return stripped || content.trim();
+}
+
+async function dispatchChatMentionWebhook(params: {
+  auth: UserTokenPayload;
+  conversation: typeof conversations.$inferSelect;
+  message: typeof messages.$inferSelect;
+}): Promise<void> {
+  const { auth, conversation, message } = params;
+  const [agent] = await db
+    .select()
+    .from(aiAgents)
+    .where(and(eq(aiAgents.slug, "plushkin"), eq(aiAgents.enabled, true)))
+    .limit(1);
+
+  if (!agent) return;
+
+  let tier: SpeakerPrivilegeTier = auth.role === "admin" ? "organizer" : "internal";
+  let hideAiSummary = false;
+
+  if (conversation.type === "meeting") {
+    const [meeting] = await db
+      .select({ id: callSessions.id, createdById: callSessions.createdById })
+      .from(callSessions)
+      .where(
+        and(eq(callSessions.conversationId, conversation.id), eq(callSessions.kind, "meeting")),
+      )
+      .limit(1);
+    if (meeting) {
+      tier = await resolveSpeakerTierForMeeting(auth, meeting);
+    }
+    hideAiSummary = !(await canAuthAccessMeetingTranscriptByConversation(auth, conversation.id));
+  }
+
+  const recentDesc = await db
+    .select({
+      id: messages.id,
+      senderName: messages.senderName,
+      senderRole: messages.senderRole,
+      type: messages.type,
+      content: messages.content,
+      createdAt: messages.createdAt,
+    })
+    .from(messages)
+    .where(eq(messages.conversationId, conversation.id))
+    .orderBy(desc(messages.createdAt))
+    .limit(20);
+
+  const recentMessages: AgentChatMentionRecentMessageDTO[] = recentDesc
+    .reverse()
+    .filter((m) => !(hideAiSummary && m.type === "ai_summary"))
+    .map((m) => ({
+      id: m.id,
+      senderName: m.senderName,
+      senderRole: m.senderRole,
+      type: m.type,
+      content: m.content,
+      createdAt: m.createdAt.toISOString(),
+    }));
+
+  const conversationTitle =
+    conversation.title ||
+    (conversation.type === "dm"
+      ? "Личный чат"
+      : conversation.type === "group"
+        ? "Группа"
+        : conversation.type === "channel"
+          ? "Канал"
+          : "Встреча");
+
+  const bearerToken = await signConnectorToken({
+    sessionId: `chat-mention:${message.id}`,
+    agentId: agent.id,
+    agentName: agent.displayName,
+    conversationId: conversation.id,
+    capabilities: agent.capabilities,
+    scope: "chat_mention",
+    ttl: "15m",
+  });
+
+  await enqueueAndDispatchAgentWebhook({
+    agentId: agent.id,
+    callSessionId: null,
+    pathSuffix: "/events",
+    dedupeKey: `chat.mention:${message.id}:${agent.id}`,
+    maxAttempts: 2,
+    payload: {
+      event: "chat.mention",
+      timestamp: new Date().toISOString(),
+      conversationId: conversation.id,
+      messageId: message.id,
+      conversationType: conversation.type,
+      conversationTitle,
+      prompt: extractMentionPrompt(message.content),
+      rawContent: message.content,
+      requester: {
+        userId: auth.sub,
+        displayName: auth.displayName,
+        role: auth.role,
+        tier,
+      },
+      canAccessMeetingTranscript: !hideAiSummary,
+      recentMessages,
+      api: {
+        baseUrl: `${env.API_PUBLIC_URL.replace(/\/+$/, "")}/api/v1/connector`,
+        bearerToken,
+      },
+    },
+  });
+}
 
 function escapeLikePattern(input: string): string {
   return input.replace(/[\\%_]/g, "\\$&");
@@ -361,6 +492,23 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
 
       getSocketServer()?.to(`conversation:${request.params.id}`).emit("message:new", dto!);
       void markSenderReadAndNotifyNewMessage(request.params.id, dto!);
+
+      if (
+        auth.kind === "user" &&
+        auth.role !== "guest" &&
+        auth.role !== "ai_agent" &&
+        parsed.data.type === "text" &&
+        PLUSHKIN_MENTION_RE.test(parsed.data.content)
+      ) {
+        void dispatchChatMentionWebhook({
+          auth,
+          conversation: access.conversation,
+          message: inserted!,
+        }).catch((err) => {
+          app.log.warn({ err, conversationId: request.params.id }, "Failed to dispatch chat.mention webhook");
+        });
+      }
+
       return reply.code(201).send({ message: dto });
     },
   );

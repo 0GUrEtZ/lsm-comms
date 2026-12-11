@@ -4,16 +4,20 @@ import type {
   AgentSessionRequestedWebhook,
   AgentWebhookPayload,
   AgentWorkerMeetingDTO,
+  MeetingCatchUpResponseDTO,
 } from "@lsm/shared";
 import { getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
 import {
+  generateSessionCatchUp,
   getActiveSessionsSnapshot,
   handleCallEnded,
+  handleChatMention,
   handleFloorUpdated,
   handleModeChanged,
   handleSessionRequested,
   handleSessionTerminated,
   handleTranscriptUtterance,
+  shutdownAllSessions,
   triggerManualHeartbeatForSession,
 } from "./session-manager.js";
 import { processRecordingReadyWebhook } from "./stt/postprocess.js";
@@ -25,11 +29,37 @@ let totalHandledSessions = 0;
 let startingSessions = 0;
 let activePostProcessJobs = 0;
 let isDraining = false;
+let shuttingDown = false;
+
+const sessionQueues = new Map<string, Promise<void>>();
+const meetingToSession = new Map<string, string>();
+
+function enqueueForSession(sessionId: string, fn: () => Promise<void>): Promise<void> {
+  const prev = sessionQueues.get(sessionId) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(fn)
+    .finally(() => {
+      if (sessionQueues.get(sessionId) === next) {
+        sessionQueues.delete(sessionId);
+      }
+    });
+  sessionQueues.set(sessionId, next);
+  return next;
+}
 
 export type SupervisorToWorkerMsg =
   | { type: "session_requested"; reqId: string; payload: AgentSessionRequestedWebhook }
-  | { type: "webhook_event"; payload: AgentWebhookPayload }
+  | { type: "webhook_event"; payload: AgentWebhookPayload; knownSessionId?: string | null }
   | { type: "heartbeat_now"; sessionId: string }
+  | {
+      type: "catch_up";
+      reqId: string;
+      sessionId: string;
+      meetingId?: string;
+      requesterName?: string;
+      sinceMinutes?: number;
+    }
   | { type: "reload_config" }
   | { type: "drain" }
   | { type: "shutdown" };
@@ -37,6 +67,13 @@ export type SupervisorToWorkerMsg =
 export type WorkerToSupervisorMsg =
   | { type: "ready"; workerId: string; pid: number }
   | { type: "session_ack"; reqId: string; ok: boolean; error?: string }
+  | {
+      type: "catch_up_res";
+      reqId: string;
+      ok: boolean;
+      data?: MeetingCatchUpResponseDTO;
+      error?: string;
+    }
   | {
       type: "stats";
       workerId: string;
@@ -54,6 +91,18 @@ function sendToSupervisor(msg: WorkerToSupervisorMsg): void {
   if (typeof process.send === "function") {
     process.send(msg);
   }
+}
+
+async function gracefulShutdown(): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearInterval(statsTimer);
+  const forceTimer = setTimeout(() => {
+    process.exit(0);
+  }, 4_000);
+  forceTimer.unref?.();
+  await shutdownAllSessions().catch(() => {});
+  process.exit(0);
 }
 
 function reportStats(): void {
@@ -82,59 +131,82 @@ function reportStats(): void {
   });
 
   if (isDraining && meetings.length === 0 && startingSessions === 0 && activePostProcessJobs === 0) {
-    process.exit(0);
+    void gracefulShutdown();
   }
 }
 
 const statsTimer = setInterval(reportStats, 2_000);
 statsTimer.unref?.();
 
-process.on("message", async (msg: SupervisorToWorkerMsg) => {
+process.on("message", (msg: SupervisorToWorkerMsg) => {
   if (!msg || typeof msg !== "object") return;
 
-  try {
+  const dispatch = async () => {
     switch (msg.type) {
       case "session_requested": {
         totalHandledSessions++;
         startingSessions++;
+        meetingToSession.set(msg.payload.meetingId, msg.payload.sessionId);
         try {
-          await handleSessionRequested(msg.payload);
+          await enqueueForSession(msg.payload.sessionId, async () => {
+            await handleSessionRequested(msg.payload);
+          });
+          sendToSupervisor({ type: "session_ack", reqId: msg.reqId, ok: true });
+          reportStats();
+        } catch (err) {
+          sendToSupervisor({
+            type: "session_ack",
+            reqId: msg.reqId,
+            ok: false,
+            error: err instanceof Error ? err.message : "Worker dispatch error",
+          });
         } finally {
           startingSessions = Math.max(0, startingSessions - 1);
         }
-        sendToSupervisor({ type: "session_ack", reqId: msg.reqId, ok: true });
-        reportStats();
         break;
       }
       case "webhook_event": {
         const payload = msg.payload;
         switch (payload.event) {
           case "transcript.utterance":
-            await handleTranscriptUtterance(payload);
+            await enqueueForSession(payload.sessionId, () => handleTranscriptUtterance(payload));
             break;
           case "room.floor_updated":
-            await handleFloorUpdated(payload);
+            await enqueueForSession(payload.sessionId, () => handleFloorUpdated(payload));
             break;
           case "agent.mode.changed":
-            await handleModeChanged(payload);
+            await enqueueForSession(payload.sessionId, () => handleModeChanged(payload));
             break;
           case "agent.session.terminated":
-            await handleSessionTerminated(payload);
+            await enqueueForSession(payload.sessionId, () => handleSessionTerminated(payload));
             reportStats();
             break;
-          case "call.ended":
-            await handleCallEnded(payload);
+          case "call.ended": {
+            const targetSessionId = meetingToSession.get(payload.meetingId);
+            meetingToSession.delete(payload.meetingId);
+            if (targetSessionId) {
+              await enqueueForSession(targetSessionId, () => handleCallEnded(payload));
+            } else {
+              await Promise.allSettled(Array.from(sessionQueues.values()));
+              await handleCallEnded(payload);
+            }
             reportStats();
             break;
+          }
           case "recording.ready":
             activePostProcessJobs++;
             reportStats();
-            void processRecordingReadyWebhook(payload)
+            void processRecordingReadyWebhook(payload, msg.knownSessionId)
               .catch((err) => console.error(`[${WORKER_ID}] recording.ready failed:`, err))
               .finally(() => {
                 activePostProcessJobs = Math.max(0, activePostProcessJobs - 1);
                 reportStats();
               });
+            break;
+          case "chat.mention":
+            void handleChatMention(payload).catch((err) =>
+              console.error(`[${WORKER_ID}] chat.mention failed:`, err),
+            );
             break;
           default:
             break;
@@ -142,8 +214,43 @@ process.on("message", async (msg: SupervisorToWorkerMsg) => {
         break;
       }
       case "heartbeat_now":
-        triggerManualHeartbeatForSession(msg.sessionId);
+        await enqueueForSession(msg.sessionId, async () => {
+          triggerManualHeartbeatForSession(msg.sessionId);
+        });
         break;
+      case "catch_up": {
+        await enqueueForSession(msg.sessionId, async () => {
+          try {
+            const data = await generateSessionCatchUp(msg.sessionId, {
+              requesterName: msg.requesterName,
+              sinceMinutes: msg.sinceMinutes,
+            });
+            if (!data) {
+              sendToSupervisor({
+                type: "catch_up_res",
+                reqId: msg.reqId,
+                ok: false,
+                error: "Session not found",
+              });
+              return;
+            }
+            sendToSupervisor({
+              type: "catch_up_res",
+              reqId: msg.reqId,
+              ok: true,
+              data,
+            });
+          } catch (err) {
+            sendToSupervisor({
+              type: "catch_up_res",
+              reqId: msg.reqId,
+              ok: false,
+              error: err instanceof Error ? err.message : "Catch-up generation failed",
+            });
+          }
+        });
+        break;
+      }
       case "reload_config":
         invalidatePlushkinConfigCache();
         void getPlushkinConfig(true);
@@ -153,30 +260,24 @@ process.on("message", async (msg: SupervisorToWorkerMsg) => {
         reportStats();
         break;
       case "shutdown":
-        process.exit(0);
+        await gracefulShutdown();
         break;
     }
-  } catch (err) {
+  };
+
+  void dispatch().catch((err) => {
     console.error(`[${WORKER_ID}] IPC message error:`, err);
-    if (msg.type === "session_requested") {
-      sendToSupervisor({
-        type: "session_ack",
-        reqId: msg.reqId,
-        ok: false,
-        error: err instanceof Error ? err.message : "Worker dispatch error",
-      });
-    }
-  }
+  });
 });
 
 process.on("disconnect", () => {
-  process.exit(0);
+  void gracefulShutdown();
 });
 process.on("SIGTERM", () => {
-  process.exit(0);
+  void gracefulShutdown();
 });
 process.on("SIGINT", () => {
-  process.exit(0);
+  void gracefulShutdown();
 });
 
 sendToSupervisor({ type: "ready", workerId: WORKER_ID, pid: process.pid });

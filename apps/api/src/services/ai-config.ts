@@ -5,6 +5,7 @@ import {
   type AgentHeartbeatEventDTO,
   type AiAgentPublicConfigDTO,
   type AiAgentRuntimeConfigDTO,
+  type GlossaryEntryDTO,
   type OAuthApiProtocol,
   type OAuthProviderPreset,
   type UpdateAiAgentConfigInput,
@@ -114,6 +115,7 @@ interface PendingOAuthSession {
   state: string;
   codeVerifier: string;
   redirectUri: string;
+  openerOrigin: string;
   createdAt: number;
 }
 
@@ -160,6 +162,7 @@ function defaultNonSecretConfig(): Omit<
     maxSilenceWaitMs: Number(process.env.PLUSHKIN_MAX_SILENCE_WAIT_MS || 9000),
     postProcessOnlyIfRecorded: process.env.PLUSHKIN_POSTPROCESS_ONLY_IF_RECORDED !== "false",
     systemPromptExtra: "",
+    glossary: [],
 
     llmProvider: (process.env.PLUSHKIN_LLM_PROVIDER as AiAgentPublicConfigDTO["llmProvider"]) || "local_heuristic",
     llmBaseUrl: process.env.PLUSHKIN_LLM_BASE_URL || "http://localhost:11434/v1",
@@ -277,9 +280,16 @@ export async function getRuntimeAiConfig(): Promise<AiAgentRuntimeConfigDTO> {
   const storedConfig = (row?.configJson ?? {}) as Partial<typeof defaults>;
   const storedSecrets = decryptSecretsOrEmpty(row?.encryptedSecrets);
 
+  const glossary: GlossaryEntryDTO[] = Array.isArray(row?.glossary)
+    ? row.glossary
+    : Array.isArray(storedConfig.glossary)
+      ? (storedConfig.glossary as GlossaryEntryDTO[])
+      : defaults.glossary;
+
   const merged = {
     ...defaults,
     ...storedConfig,
+    glossary,
   };
 
   const secrets: AiAgentSecrets = {
@@ -341,6 +351,7 @@ export async function updateAiConfig(
   const existingSecrets = decryptSecretsOrEmpty(existingRow?.encryptedSecrets);
 
   const {
+    glossary,
     llmApiKey,
     modelProxyApiKey,
     oauthClientSecret,
@@ -357,6 +368,16 @@ export async function updateAiConfig(
       Object.entries(nonSecretPatch).filter(([, value]) => value !== undefined),
     ),
   };
+  delete nextConfig.glossary;
+
+  const nextGlossary: GlossaryEntryDTO[] =
+    glossary !== undefined
+      ? glossary
+      : Array.isArray(existingRow?.glossary)
+        ? existingRow.glossary
+        : Array.isArray(existingConfig.glossary)
+          ? (existingConfig.glossary as GlossaryEntryDTO[])
+          : [];
 
   const applySecret = (
     current: string | null,
@@ -386,6 +407,7 @@ export async function updateAiConfig(
       .update(aiAgentConfigs)
       .set({
         configJson: nextConfig,
+        glossary: nextGlossary,
         encryptedSecrets,
         updatedById: updatedById ?? existingRow.updatedById,
         updatedAt: now,
@@ -395,6 +417,7 @@ export async function updateAiConfig(
     await db.insert(aiAgentConfigs).values({
       id: CONFIG_ROW_ID,
       configJson: nextConfig,
+      glossary: nextGlossary,
       encryptedSecrets,
       updatedById: updatedById ?? null,
       updatedAt: now,
@@ -502,6 +525,7 @@ export function createOAuthPkceStart(input: {
   scopes: string;
   redirectUri: string;
   preset: OAuthProviderPreset;
+  openerOrigin?: string;
 }): { authorizeUrl: string; state: string; redirectUri: string } {
   // Prune expired (> 15 min)
   const cutoff = Date.now() - 15 * 60 * 1000;
@@ -512,11 +536,13 @@ export function createOAuthPkceStart(input: {
   const state = base64Url(randomBytes(24));
   const codeVerifier = base64Url(randomBytes(48));
   const codeChallenge = base64Url(createHash("sha256").update(codeVerifier).digest());
+  const defaultOpenerOrigin = new URL(env.WEB_URL).origin;
 
   pendingOAuthSessions.set(state, {
     state,
     codeVerifier,
     redirectUri: input.redirectUri,
+    openerOrigin: input.openerOrigin || defaultOpenerOrigin,
     createdAt: Date.now(),
   });
 

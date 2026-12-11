@@ -4,16 +4,20 @@ import type {
   SpeakerPrivilegeTier,
 } from "@lsm/shared";
 import type { LlmToolDefinition } from "../llm/router.js";
+import { calendarCheckAvailability, calendarListSchedule } from "./calendar.js";
 import {
   commsCreateMeeting,
   commsListMeetings,
   commsListUsers,
+  commsReadChatHistory,
   commsSendChatMessage,
+  meetingSearchTranscript,
   type CommsSessionContext,
 } from "./comms.js";
 import { confluenceCreatePage, confluenceSearch } from "./confluence.js";
 import { jiraAddComment, jiraCreateIssue, jiraSearchIssues } from "./jira.js";
 import {
+  roomCreatePoll,
   roomEndMeeting,
   roomGetState,
   roomInviteColleague,
@@ -26,6 +30,9 @@ import {
 export interface ToolFilterOptions {
   speakerTier?: SpeakerPrivilegeTier;
   isHeartbeat?: boolean;
+  isChatMention?: boolean;
+  hasMeetingSession?: boolean;
+  canSearchTranscript?: boolean;
 }
 
 export function getEnabledToolDefinitions(
@@ -34,6 +41,9 @@ export function getEnabledToolDefinitions(
 ): LlmToolDefinition[] {
   const tier = options.speakerTier ?? "internal";
   const isHeartbeat = Boolean(options.isHeartbeat);
+  const isChatMention = Boolean(options.isChatMention);
+  const hasMeetingSession = options.hasMeetingSession ?? !isChatMention;
+  const canSearchTranscript = options.canSearchTranscript ?? true;
 
   const chatTool: LlmToolDefinition = {
     name: "comms_send_chat_message",
@@ -49,7 +59,7 @@ export function getEnabledToolDefinitions(
 
   // External guests only get basic conversational replies + sending a message to the current meeting chat.
   if (tier === "external") {
-    return [chatTool];
+    return isChatMention ? [] : [chatTool];
   }
 
   const tools: LlmToolDefinition[] = [
@@ -94,16 +104,112 @@ export function getEnabledToolDefinitions(
         required: ["title"],
       },
     },
-    chatTool,
     {
+      name: "comms_read_chat_history",
+      description:
+        "Прочитать последние сообщения из истории чата текущей беседы или встречи (опционально с фильтром по ключевому слову).",
+      parameters: {
+        type: "object",
+        properties: {
+          limit: { type: "number", description: "Сколько последних сообщений вернуть (1-50)" },
+          query: { type: "string", description: "Поиск по тексту или имени автора (опционально)" },
+        },
+      },
+    },
+  ];
+
+  if (!isChatMention) {
+    tools.push(chatTool);
+  }
+
+  if (hasMeetingSession) {
+    if (canSearchTranscript) {
+      tools.push({
+        name: "meeting_search_transcript",
+        description:
+          "Поиск по всему транскрипту текущей встречи (не только последние реплики) по ключевому слову или имени спикера.",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Ключевое слово или фраза для поиска" },
+            speaker: { type: "string", description: "Имя участника (опционально)" },
+            limit: { type: "number", description: "Максимум реплик (1-30)" },
+          },
+        },
+      });
+    }
+    tools.push(
+      {
+        name: "calendar_check_availability",
+        description:
+          "Проверить занятость сотрудников в календаре (LSM.Comms + Exchange) и подобрать свободные слоты для встречи.",
+        parameters: {
+          type: "object",
+          properties: {
+            queries: {
+              type: "array",
+              items: { type: "string" },
+              description: "Имена или email коллег, чью занятость нужно проверить",
+            },
+            from: { type: "string", description: "Начало окна поиска в ISO-8601 (опционально)" },
+            to: { type: "string", description: "Конец окна поиска в ISO-8601 (опционально)" },
+            durationMinutes: { type: "number", description: "Длительность слота в минутах (30)" },
+            proposedStartAt: {
+              type: "string",
+              description: "Конкретное время для проверки конфликтов (ISO-8601)",
+            },
+            timezone: { type: "string", description: "Часовой пояс, например Europe/Moscow" },
+          },
+        },
+      },
+      {
+        name: "calendar_list_schedule",
+        description:
+          "Получить объединённое расписание инициатора (LSM.Comms + Exchange) за указанный период.",
+        parameters: {
+          type: "object",
+          properties: {
+            from: { type: "string", description: "Начало периода в ISO-8601 (опционально)" },
+            to: { type: "string", description: "Конец периода в ISO-8601 (опционально)" },
+            timezone: { type: "string", description: "Часовой пояс, например Europe/Moscow" },
+            includeCancelled: { type: "boolean", description: "Включать отменённые события" },
+          },
+        },
+      },
+    );
+  }
+
+  if (!isChatMention) {
+    tools.push({
       name: "room_get_state",
       description:
         "Получить актуальное состояние текущей комнаты: список участников, статусы микрофонов/камер, идёт ли запись, очередь в комнате ожидания.",
       parameters: { type: "object", properties: {} },
-    },
-  ];
+    });
+  }
 
-  if (!isHeartbeat) {
+  if (!isHeartbeat && (!isChatMention || hasMeetingSession)) {
+    tools.push({
+      name: "room_create_poll",
+      description: "Создать опрос / голосование в чате текущей встречи или беседы.",
+      parameters: {
+        type: "object",
+        properties: {
+          question: { type: "string", description: "Вопрос для голосования" },
+          options: {
+            type: "array",
+            items: { type: "string" },
+            description: "Варианты ответа (минимум 2)",
+          },
+          allowMultiple: { type: "boolean", description: "Разрешить несколько вариантов" },
+          isAnonymous: { type: "boolean", description: "Анонимное голосование" },
+        },
+        required: ["question", "options"],
+      },
+    });
+  }
+
+  if (!isHeartbeat && !isChatMention) {
     tools.push(
       {
         name: "room_recording",
@@ -446,6 +552,55 @@ export async function executeAgentTool(
             content: String(args.content ?? ""),
           });
           break;
+        case "comms_read_chat_history":
+          result = await commsReadChatHistory(ctx, {
+            limit: typeof args.limit === "number" ? args.limit : undefined,
+            query: typeof args.query === "string" ? args.query : undefined,
+          });
+          break;
+        case "meeting_search_transcript":
+          result = await meetingSearchTranscript(ctx, {
+            query: typeof args.query === "string" ? args.query : undefined,
+            speaker: typeof args.speaker === "string" ? args.speaker : undefined,
+            limit: typeof args.limit === "number" ? args.limit : undefined,
+          });
+          break;
+        case "calendar_check_availability":
+          result = await calendarCheckAvailability(ctx, {
+            from: typeof args.from === "string" ? args.from : undefined,
+            to: typeof args.to === "string" ? args.to : undefined,
+            queries: Array.isArray(args.queries) ? args.queries.map(String) : undefined,
+            userIds: Array.isArray(args.userIds) ? args.userIds.map(String) : undefined,
+            emails: Array.isArray(args.emails) ? args.emails.map(String) : undefined,
+            durationMinutes:
+              typeof args.durationMinutes === "number" ? args.durationMinutes : undefined,
+            slotStepMinutes:
+              typeof args.slotStepMinutes === "number" ? args.slotStepMinutes : undefined,
+            proposedStartAt:
+              typeof args.proposedStartAt === "string" ? args.proposedStartAt : undefined,
+            timezone: typeof args.timezone === "string" ? args.timezone : undefined,
+            includeOrganizer:
+              typeof args.includeOrganizer === "boolean" ? args.includeOrganizer : undefined,
+          });
+          break;
+        case "calendar_list_schedule":
+          result = await calendarListSchedule(ctx, {
+            from: typeof args.from === "string" ? args.from : undefined,
+            to: typeof args.to === "string" ? args.to : undefined,
+            timezone: typeof args.timezone === "string" ? args.timezone : undefined,
+            includeCancelled:
+              typeof args.includeCancelled === "boolean" ? args.includeCancelled : undefined,
+          });
+          break;
+        case "room_create_poll":
+          result = await roomCreatePoll(ctx, {
+            question: String(args.question ?? ""),
+            options: Array.isArray(args.options) ? args.options.map(String) : [],
+            allowMultiple:
+              typeof args.allowMultiple === "boolean" ? args.allowMultiple : undefined,
+            isAnonymous: typeof args.isAnonymous === "boolean" ? args.isAnonymous : undefined,
+          });
+          break;
         case "room_get_state":
           result = await roomGetState(ctx);
           break;
@@ -541,15 +696,17 @@ export async function executeAgentTool(
     result = { ok: false, summary: `Ошибка инструмента ${toolName}: ${msg}`, error: msg };
   }
 
-  await reportToolLog(ctx, {
-    toolName,
-    provider: inferProvider(toolName),
-    status: result.ok ? "ok" : "error",
-    summary: result.summary,
-    url: result.url,
-    input: args,
-    output: { ok: result.ok, url: result.url ?? null, error: result.error ?? null },
-  });
+  if (ctx.sessionId && !ctx.sessionId.startsWith("chat-mention:")) {
+    await reportToolLog(ctx, {
+      toolName,
+      provider: inferProvider(toolName),
+      status: result.ok ? "ok" : "error",
+      summary: result.summary,
+      url: result.url,
+      input: args,
+      output: { ok: result.ok, url: result.url ?? null, error: result.error ?? null },
+    });
+  }
 
   return result;
 }

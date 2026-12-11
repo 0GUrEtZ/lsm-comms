@@ -31,6 +31,9 @@ import {
   RoomEvent,
   Track,
   type Participant,
+  type RemoteParticipant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
   type RoomConnectOptions,
   type RoomOptions,
 } from "livekit-client";
@@ -58,9 +61,16 @@ import type {
   AgentMode,
   AgentSpeechEventDTO,
   AgentToolExecutionDTO,
+  AgentToolProgressEventDTO,
   CallInviteDTO,
+  MeetingActionItemDTO,
+  MeetingActionItemStatus,
+  MeetingAgentInsightsEventDTO,
+  MeetingAiInsightsDTO,
+  MeetingCatchUpResponseDTO,
   PublicUser,
   RegisteredAgentDTO,
+  SpeakerTalkTimeDTO,
   TranscriptUtteranceDTO,
   UserRole,
 } from "../types";
@@ -114,6 +124,17 @@ const INVITE_STATUS_LABELS: Record<CallInviteDTO["status"], string> = {
   missed: "Нет ответа",
   cancelled: "Отменено",
 };
+
+function isAgentParticipant(participant: { identity: string; metadata?: string | null }): boolean {
+  if (participant.identity.startsWith("agent:")) return true;
+  if (!participant.metadata) return false;
+  try {
+    const meta = JSON.parse(participant.metadata) as { isAiAgent?: boolean };
+    return Boolean(meta?.isAiAgent);
+  } catch {
+    return false;
+  }
+}
 
 interface ParticipantTrackBundle {
   camPub?: TrackReference;
@@ -235,7 +256,7 @@ function RoomContent({
   hasActiveAgent: boolean;
   hasActiveVoiceAgent: boolean;
   agentVoiceMuted: boolean;
-  onFloorUpdate: (speakingIdentities: string[]) => void;
+  onFloorUpdate: (speakingIdentities: string[], allowBargeIn?: boolean) => void;
   onMinimize: () => void;
   onExpand: () => void;
   onLeave: () => void;
@@ -356,32 +377,33 @@ function RoomContent({
   useEffect(() => {
     if (!hasActiveVoiceAgent) return;
     let lastSentSpeakers: string[] = [];
-    const readHumanSpeakers = (speakers?: Array<{ identity: string }>) => {
+    const readHumanSpeakers = (speakers?: Participant[]) => {
       const list = speakers ?? room.activeSpeakers ?? [];
       const localId = room.localParticipant.identity;
       const localMicOn = room.localParticipant.isMicrophoneEnabled;
       return list
-        .map((s) => s.identity)
-        .filter((id) => !id.startsWith("agent:") && (localMicOn || id !== localId));
+        .filter((s) => !isAgentParticipant(s) && (localMicOn || s.identity !== localId))
+        .map((s) => s.identity);
     };
-    const handleActiveSpeakers = (speakers: Array<{ identity: string }>) => {
+    const handleActiveSpeakers = (speakers: Participant[]) => {
+      const prevCount = lastSentSpeakers.length;
       const humans = readHumanSpeakers(speakers);
       lastSentSpeakers = humans;
-      onFloorUpdate(humans);
+      onFloorUpdate(humans, prevCount === 0 && humans.length > 0);
     };
     const handleLocalTrackMuted = () => {
       const localId = room.localParticipant.identity;
       if (lastSentSpeakers.includes(localId)) {
         const humans = readHumanSpeakers();
         lastSentSpeakers = humans;
-        onFloorUpdate(humans);
+        onFloorUpdate(humans, false);
       }
     };
     const floorHeartbeat = setInterval(() => {
       const current = readHumanSpeakers();
       if (current.length > 0 || lastSentSpeakers.length > 0) {
         lastSentSpeakers = current;
-        onFloorUpdate(current);
+        onFloorUpdate(current, false);
       }
     }, 1800);
     room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
@@ -393,26 +415,15 @@ function RoomContent({
       room.off(RoomEvent.TrackMuted, handleLocalTrackMuted);
       room.off(RoomEvent.LocalTrackUnpublished, handleLocalTrackMuted);
       if (lastSentSpeakers.length > 0) {
-        onFloorUpdate([]);
+        onFloorUpdate([], false);
       }
     };
   }, [room, hasActiveVoiceAgent, onFloorUpdate]);
 
   useEffect(() => {
-    const isAgentRemote = (identity: string, metadata?: string) => {
-      if (identity.startsWith("agent:")) return true;
-      if (!metadata) return false;
-      try {
-        const meta = JSON.parse(metadata) as { isAiAgent?: boolean };
-        return Boolean(meta?.isAiAgent);
-      } catch {
-        return false;
-      }
-    };
-
     const syncAgentSubscriptions = () => {
       for (const participant of room.remoteParticipants.values()) {
-        if (!isAgentRemote(participant.identity, participant.metadata)) continue;
+        if (!isAgentParticipant(participant)) continue;
         for (const pub of participant.audioTrackPublications.values()) {
           if (pub.kind === Track.Kind.Audio && typeof pub.setSubscribed === "function") {
             pub.setSubscribed(!agentVoiceMuted);
@@ -421,14 +432,30 @@ function RoomContent({
       }
     };
 
+    const handleTrackSubscribed = (
+      _track: RemoteTrack,
+      pub: RemoteTrackPublication,
+      participant: RemoteParticipant,
+    ) => {
+      if (!agentVoiceMuted) return;
+      if (!isAgentParticipant(participant)) return;
+      if (pub.kind === Track.Kind.Audio && typeof pub.setSubscribed === "function") {
+        pub.setSubscribed(false);
+      }
+    };
+
     syncAgentSubscriptions();
     room.on(RoomEvent.TrackPublished, syncAgentSubscriptions);
+    room.on(RoomEvent.TrackSubscribed, handleTrackSubscribed);
     room.on(RoomEvent.ParticipantConnected, syncAgentSubscriptions);
+    room.on(RoomEvent.ParticipantMetadataChanged, syncAgentSubscriptions);
     room.on(RoomEvent.Connected, syncAgentSubscriptions);
     room.on(RoomEvent.Reconnected, syncAgentSubscriptions);
     return () => {
       room.off(RoomEvent.TrackPublished, syncAgentSubscriptions);
+      room.off(RoomEvent.TrackSubscribed, handleTrackSubscribed);
       room.off(RoomEvent.ParticipantConnected, syncAgentSubscriptions);
+      room.off(RoomEvent.ParticipantMetadataChanged, syncAgentSubscriptions);
       room.off(RoomEvent.Connected, syncAgentSubscriptions);
       room.off(RoomEvent.Reconnected, syncAgentSubscriptions);
     };
@@ -674,15 +701,7 @@ function RoomContent({
       const useContainFit = isScreenShare || (isPortraitTrack && isLandscape);
 
       const displayName = participant.name || participant.identity;
-      let isAiAgent = participant.identity.startsWith("agent:");
-      if (!isAiAgent && participant.metadata) {
-        try {
-          const meta = JSON.parse(participant.metadata) as { isAiAgent?: boolean };
-          isAiAgent = Boolean(meta?.isAiAgent);
-        } catch {
-          // Ignore invalid metadata JSON
-        }
-      }
+      const isAiAgent = isAgentParticipant(participant);
       const isMicEnabled = bundle?.micPub
         ? !bundle.micPub.publication.isMuted
         : participant.isMicrophoneEnabled;
@@ -789,6 +808,7 @@ function RoomContent({
 
       <FlatList
         data={participants}
+        extraData={participants}
         keyExtractor={(p) => p.identity}
         numColumns={numColumns}
         key={`cols-${numColumns}`}
@@ -1053,6 +1073,16 @@ export function MeetingRoomScreen({
   const [transcriptSegments, setTranscriptSegments] = useState<TranscriptUtteranceDTO[]>([]);
   const [latestHeartbeat, setLatestHeartbeat] = useState<AgentHeartbeatEventDTO | null>(null);
   const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
+  const [insights, setInsights] = useState<MeetingAiInsightsDTO | null>(null);
+  const [talkTime, setTalkTime] = useState<SpeakerTalkTimeDTO[]>([]);
+  const [insightsLoading, setInsightsLoading] = useState(false);
+  const [toolProgress, setToolProgress] = useState<AgentToolProgressEventDTO | null>(null);
+  const [catchUp, setCatchUp] = useState<MeetingCatchUpResponseDTO | null>(null);
+  const [catchUpLoading, setCatchUpLoading] = useState(false);
+  const [catchUpError, setCatchUpError] = useState<string | null>(null);
+  const [togglingActionItemId, setTogglingActionItemId] = useState<string | null>(null);
+  const [creatingJiraItemId, setCreatingJiraItemId] = useState<string | null>(null);
+  const [insightsActionError, setInsightsActionError] = useState<string | null>(null);
   const [lastSpeechBanner, setLastSpeechBanner] = useState<AgentSpeechEventDTO | null>(null);
   const [meetingTitle, setMeetingTitle] = useState(callState.session.meeting.title);
   const [recordingActive, setRecordingActive] = useState(
@@ -1066,6 +1096,7 @@ export function MeetingRoomScreen({
   const agentVoiceMutedRef = useRef(agentVoiceMuted);
   agentVoiceMutedRef.current = agentVoiceMuted;
   const mobileAudioPlayerRef = useRef<MobileAgentAudioPlayer | null>(null);
+  const bargeInSentDuringSpeechRef = useRef(false);
   const onLeaveRef = useRef(onLeave);
   onLeaveRef.current = onLeave;
   const onCallEndedRemotelyRef = useRef(onCallEndedRemotely);
@@ -1101,6 +1132,21 @@ export function MeetingRoomScreen({
       .catch(() => {});
   }, [callSessionId, serverUrl, token]);
 
+  const refreshInsights = useCallback(() => {
+    if (currentUserRole === "guest") return;
+    setInsightsLoading(true);
+    void mobileApi
+      .getMeetingInsights(serverUrl, token, callSessionId)
+      .then((res) => {
+        setInsights(res.insights);
+        setTalkTime(res.talkTime);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setInsightsLoading(false);
+      });
+  }, [callSessionId, currentUserRole, serverUrl, token]);
+
   useEffect(() => {
     void mobileApi
       .getAiClientSettings(serverUrl)
@@ -1115,11 +1161,19 @@ export function MeetingRoomScreen({
       .then((res) => setAgents(res.agents))
       .catch(() => {});
     refreshTranscript();
-  }, [refreshTranscript, serverUrl, token]);
+    refreshInsights();
+  }, [refreshInsights, refreshTranscript, serverUrl, token]);
+
+  useEffect(() => {
+    if (plushkinOpen) {
+      refreshInsights();
+    }
+  }, [plushkinOpen, refreshInsights]);
 
   useEffect(() => {
     if (!socket) return;
     let speechBannerTimer: ReturnType<typeof setTimeout> | null = null;
+    let toolProgressClearTimer: ReturnType<typeof setTimeout> | null = null;
     let needsTranscriptResync = false;
     const player = new MobileAgentAudioPlayer();
     player.setMuted(agentVoiceMutedRef.current);
@@ -1133,6 +1187,7 @@ export function MeetingRoomScreen({
       if (needsTranscriptResync) {
         needsTranscriptResync = false;
         refreshTranscript();
+        refreshInsights();
       }
     };
 
@@ -1147,8 +1202,17 @@ export function MeetingRoomScreen({
     }) => {
       if (ev.meetingId !== callSessionId) return;
       if (ev.status === "disconnected" || ev.status === "error") {
+        bargeInSentDuringSpeechRef.current = false;
         setActiveAgent(null);
+        setToolProgress(null);
+        player.stop();
       } else {
+        if (ev.status === "listening") {
+          bargeInSentDuringSpeechRef.current = false;
+          player.stopSpeakingTimer();
+        } else if (ev.status !== "speaking") {
+          bargeInSentDuringSpeechRef.current = false;
+        }
         setActiveAgent({
           sessionId: ev.sessionId,
           agentId: ev.agentId,
@@ -1173,8 +1237,29 @@ export function MeetingRoomScreen({
       if (log.meetingId !== callSessionId) return;
       setToolLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)].slice(0, 30));
     };
+    const onAgentInsights = (ev: MeetingAgentInsightsEventDTO) => {
+      if (ev.meetingId !== callSessionId) return;
+      setInsights(ev.insights);
+    };
+    const onAgentToolProgress = (ev: AgentToolProgressEventDTO) => {
+      if (ev.callSessionId !== callSessionId) return;
+      setToolProgress(ev);
+      if (toolProgressClearTimer) {
+        clearTimeout(toolProgressClearTimer);
+        toolProgressClearTimer = null;
+      }
+      if (ev.status !== "running") {
+        toolProgressClearTimer = setTimeout(() => {
+          toolProgressClearTimer = null;
+          setToolProgress((cur) =>
+            cur && cur.toolName === ev.toolName && cur.status === ev.status ? null : cur,
+          );
+        }, 4500);
+      }
+    };
     const onSpeech = (sp: AgentSpeechEventDTO) => {
       if (sp.meetingId !== callSessionId) return;
+      bargeInSentDuringSpeechRef.current = false;
       player.play(sp);
       setLastSpeechBanner(sp);
       if (speechBannerTimer) clearTimeout(speechBannerTimer);
@@ -1185,6 +1270,7 @@ export function MeetingRoomScreen({
     };
     const onSpeechCancel = (ev: { meetingId: string }) => {
       if (ev.meetingId !== callSessionId) return;
+      bargeInSentDuringSpeechRef.current = false;
       player.stop();
       if (speechBannerTimer) {
         clearTimeout(speechBannerTimer);
@@ -1227,6 +1313,8 @@ export function MeetingRoomScreen({
     socket.on("meeting:transcript_segment", onSegment);
     socket.on("meeting:agent_heartbeat", onHeartbeat);
     socket.on("meeting:agent_tool_log", onToolLog);
+    socket.on("meeting:agent_insights", onAgentInsights);
+    socket.on("meeting:agent_tool_progress", onAgentToolProgress);
     socket.on("meeting:agent_speech", onSpeech);
     socket.on("meeting:agent_speech_cancel", onSpeechCancel);
     socket.on("meeting:recording", onRecording);
@@ -1234,6 +1322,7 @@ export function MeetingRoomScreen({
 
     return () => {
       if (speechBannerTimer) clearTimeout(speechBannerTimer);
+      if (toolProgressClearTimer) clearTimeout(toolProgressClearTimer);
       player.stop();
       mobileAudioPlayerRef.current = null;
       leaveRoom();
@@ -1243,18 +1332,30 @@ export function MeetingRoomScreen({
       socket.off("meeting:transcript_segment", onSegment);
       socket.off("meeting:agent_heartbeat", onHeartbeat);
       socket.off("meeting:agent_tool_log", onToolLog);
+      socket.off("meeting:agent_insights", onAgentInsights);
+      socket.off("meeting:agent_tool_progress", onAgentToolProgress);
       socket.off("meeting:agent_speech", onSpeech);
       socket.off("meeting:agent_speech_cancel", onSpeechCancel);
       socket.off("meeting:recording", onRecording);
       socket.off("meeting:room_updated", onRoomUpdated);
     };
-  }, [callSessionId, conversationId, refreshTranscript, socket]);
+  }, [callSessionId, conversationId, refreshInsights, refreshTranscript, socket]);
 
   const handleFloorUpdate = useCallback(
-    (speakingIdentities: string[]) => {
+    (speakingIdentities: string[], allowBargeIn = false) => {
       if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") return;
+      const isAgentSpeaking =
+        activeAgentRef.current.status === "speaking" ||
+        (mobileAudioPlayerRef.current?.getIsPlaying() ?? false);
       const bargeIn =
-        activeAgentRef.current.status === "speaking" && speakingIdentities.length > 0;
+        allowBargeIn &&
+        isAgentSpeaking &&
+        speakingIdentities.length > 0 &&
+        !bargeInSentDuringSpeechRef.current;
+      if (bargeIn) {
+        bargeInSentDuringSpeechRef.current = true;
+        mobileAudioPlayerRef.current?.stop();
+      }
       void mobileApi
         .updateAgentFloor(serverUrl, token, callSessionId, {
           speakingIdentities,
@@ -1266,9 +1367,12 @@ export function MeetingRoomScreen({
   );
 
   const handleInviteAgent = useCallback(
-    async (mode: AgentMode) => {
+    async (mode: AgentMode, agentId?: string) => {
       if (agentBusy) return;
-      const target = agents.find((a) => a.slug === "plushkin") ?? agents[0];
+      const target =
+        (agentId ? agents.find((a) => a.id === agentId) : undefined) ??
+        agents.find((a) => a.slug === "plushkin") ??
+        agents[0];
       if (!target) return;
       setAgentBusy(true);
       try {
@@ -1310,7 +1414,9 @@ export function MeetingRoomScreen({
     setAgentBusy(true);
     try {
       await mobileApi.disconnectAgent(serverUrl, token, callSessionId, activeAgent.sessionId);
+      bargeInSentDuringSpeechRef.current = false;
       setActiveAgent(null);
+      setToolProgress(null);
       mobileAudioPlayerRef.current?.stop();
     } catch {
       // Ignore transient disconnect error
@@ -1320,6 +1426,7 @@ export function MeetingRoomScreen({
   }, [activeAgent, agentBusy, callSessionId, serverUrl, token]);
 
   const handleStopAgentSpeech = useCallback(() => {
+    bargeInSentDuringSpeechRef.current = false;
     mobileAudioPlayerRef.current?.stop();
     setLastSpeechBanner(null);
     void mobileApi.stopAgentSpeech(serverUrl, token, callSessionId).catch(() => {});
@@ -1327,13 +1434,93 @@ export function MeetingRoomScreen({
 
   const handleSendMobileUtterance = useCallback(
     async (text: string) => {
-      await mobileApi.submitTranscriptUtterance(serverUrl, token, callSessionId, {
+      const res = await mobileApi.submitTranscriptUtterance(serverUrl, token, callSessionId, {
         text,
-        source: "client_mobile",
+        source: "manual",
         forceDirect: true,
       });
+      if (res.utterance) {
+        const seg = res.utterance;
+        setTranscriptSegments((prev) =>
+          prev.some((s) => s.id === seg.id) ? prev : [...prev.slice(-149), seg],
+        );
+      }
     },
     [callSessionId, serverUrl, token],
+  );
+
+  const handleRequestCatchUp = useCallback(
+    async (sinceMinutes?: number) => {
+      if (catchUpLoading) return;
+      setCatchUpError(null);
+      setCatchUpLoading(true);
+      try {
+        const res = await mobileApi.requestPlushkinCatchUp(
+          serverUrl,
+          token,
+          callSessionId,
+          sinceMinutes,
+        );
+        setCatchUp(res);
+      } catch (err) {
+        setCatchUpError(
+          err instanceof Error ? err.message : "Не удалось получить сводку «Что я пропустил?»",
+        );
+      } finally {
+        setCatchUpLoading(false);
+      }
+    },
+    [callSessionId, catchUpLoading, serverUrl, token],
+  );
+
+  const handleToggleActionItem = useCallback(
+    async (item: MeetingActionItemDTO) => {
+      if (togglingActionItemId) return;
+      const nextStatus: MeetingActionItemStatus = item.status === "done" ? "open" : "done";
+      setInsightsActionError(null);
+      setTogglingActionItemId(item.id);
+      try {
+        const res = await mobileApi.toggleMeetingActionItem(
+          serverUrl,
+          token,
+          callSessionId,
+          item.id,
+          nextStatus,
+        );
+        setInsights(res.insights);
+      } catch (err) {
+        setInsightsActionError(
+          err instanceof Error ? err.message : "Не удалось обновить статус задачи",
+        );
+      } finally {
+        setTogglingActionItemId(null);
+      }
+    },
+    [callSessionId, serverUrl, togglingActionItemId, token],
+  );
+
+  const handleCreateJiraFromActionItem = useCallback(
+    async (item: MeetingActionItemDTO) => {
+      if (creatingJiraItemId || item.jiraKey) return;
+      setInsightsActionError(null);
+      setCreatingJiraItemId(item.id);
+      try {
+        const res = await mobileApi.createJiraFromActionItem(
+          serverUrl,
+          token,
+          callSessionId,
+          item.id,
+        );
+        setInsights(res.insights);
+      } catch (err) {
+        setInsightsActionError(
+          err instanceof Error ? err.message : "Не удалось создать задачу в Jira",
+        );
+      } finally {
+        setCreatingJiraItemId(null);
+      }
+    },
+    [callSessionId, creatingJiraItemId, serverUrl, token],
   );
 
   const handleSendMobileAudioChunk = useCallback(
@@ -1858,11 +2045,13 @@ export function MeetingRoomScreen({
       <PlushkinModal
         visible={!minimized && plushkinOpen}
         onClose={() => setPlushkinOpen(false)}
+        meetingTitle={meetingTitle}
         isHost={isHost}
+        canManageInsights={currentUserRole !== "guest"}
         agents={agents}
         activeAgent={activeAgent}
         busy={agentBusy}
-        onInvite={(mode) => void handleInviteAgent(mode)}
+        onInvite={(mode, agentId) => void handleInviteAgent(mode, agentId)}
         onSwitchMode={(mode) => void handleSwitchAgentMode(mode)}
         onDisconnect={() => void handleDisconnectAgent()}
         onStopSpeech={handleStopAgentSpeech}
@@ -1872,6 +2061,20 @@ export function MeetingRoomScreen({
         segments={transcriptSegments}
         latestHeartbeat={latestHeartbeat}
         toolLogs={toolLogs}
+        toolProgress={toolProgress}
+        insights={insights}
+        talkTime={talkTime}
+        insightsLoading={insightsLoading}
+        onRefreshInsights={refreshInsights}
+        catchUp={catchUp}
+        catchUpLoading={catchUpLoading}
+        catchUpError={catchUpError}
+        onRequestCatchUp={(sinceMinutes) => void handleRequestCatchUp(sinceMinutes)}
+        onToggleActionItem={(item) => void handleToggleActionItem(item)}
+        onCreateJiraFromActionItem={(item) => void handleCreateJiraFromActionItem(item)}
+        togglingActionItemId={togglingActionItemId}
+        creatingJiraItemId={creatingJiraItemId}
+        insightsActionError={insightsActionError}
         onSendUtterance={handleSendMobileUtterance}
         onSendAudioChunk={handleSendMobileAudioChunk}
         ttsEngine={plushkinTtsEngine}

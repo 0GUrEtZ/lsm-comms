@@ -346,32 +346,63 @@ def _handle_request(req: dict) -> dict:
         }
 
 
+def _process_line(raw_line: bytes) -> None:
+    line = raw_line.decode("utf-8", errors="replace").strip()
+    if not line:
+        return
+    try:
+        req = json.loads(line)
+    except json.JSONDecodeError as exc:
+        _write_response({"id": "", "ok": False, "error": f"Invalid JSON: {exc}"})
+        return
+    res = _handle_request(req)
+    _write_response(res)
+
+
 def main() -> None:
+    stdin_fd = sys.stdin.fileno()
+    buf = bytearray()
+    eof = False
+
     while True:
+        # Drain all complete lines already in userspace buffer before polling the raw fd
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                break
+            raw_line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            _process_line(raw_line)
+
+        if eof:
+            if buf:
+                _process_line(bytes(buf))
+                buf.clear()
+            break
+
         try:
-            ready, _, _ = select.select([sys.stdin], [], [], 30.0)
-        except Exception:
-            ready = [sys.stdin]
+            ready, _, _ = select.select([stdin_fd], [], [], 30.0)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            break
 
         if not ready:
             _unload_idle_models()
             continue
 
-        raw_line = sys.stdin.readline()
-        if not raw_line:
-            break
-        line = raw_line.strip()
-        if not line:
-            continue
-
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
-            _write_response({"id": "", "ok": False, "error": f"Invalid JSON: {exc}"})
+            chunk = os.read(stdin_fd, 65536)
+        except InterruptedError:
+            continue
+        except OSError:
+            break
+
+        if not chunk:
+            eof = True
             continue
 
-        res = _handle_request(req)
-        _write_response(res)
+        buf.extend(chunk)
 
 
 if __name__ == "__main__":

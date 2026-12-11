@@ -25,6 +25,8 @@ import type {
   ExchangeMailImportance,
   ExchangeMailSettingsDTO,
   ExchangeSystemMailFolder,
+  GlossaryEntryDTO,
+  MeetingActionItemDTO,
   MeetingRecurrenceRule,
   TranscriptSource,
   WebhookDeliveryStatus,
@@ -879,9 +881,21 @@ export const meetingTranscriptSegments = pgTable(
 export const aiAgentConfigs = pgTable("ai_agent_configs", {
   id: text("id").primaryKey(),
   configJson: jsonb("config_json").$type<Record<string, unknown>>().notNull().default({}),
+  glossary: jsonb("glossary").$type<GlossaryEntryDTO[]>().notNull().default([]),
   encryptedSecrets: text("encrypted_secrets"),
   oauthExpiresAt: timestamp("oauth_expires_at", { withTimezone: true }),
   updatedById: uuid("updated_by_id").references(() => users.id, { onDelete: "set null" }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const meetingAiInsights = pgTable("meeting_ai_insights", {
+  callSessionId: uuid("call_session_id")
+    .primaryKey()
+    .references(() => callSessions.id, { onDelete: "cascade" }),
+  summary: text("summary").notNull().default(""),
+  decisions: jsonb("decisions").$type<string[]>().notNull().default([]),
+  actionItems: jsonb("action_items").$type<MeetingActionItemDTO[]>().notNull().default([]),
+  openQuestions: jsonb("open_questions").$type<string[]>().notNull().default([]),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 

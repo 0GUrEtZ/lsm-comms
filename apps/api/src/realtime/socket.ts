@@ -194,6 +194,7 @@ export function attachSocketServer(httpServer: HttpServer): AppSocketServer {
           }
           if (!allowed) return;
           void socket.join(`call:${callSessionId}`);
+          void socket.join(`meeting:${callSessionId}`);
         } catch {
           // ignore invalid/transient db errors
         }
@@ -202,9 +203,24 @@ export function attachSocketServer(httpServer: HttpServer): AppSocketServer {
       socket.on("call:leave", (callSessionId) => {
         if (typeof callSessionId !== "string") return;
         void socket.leave(`call:${callSessionId}`);
+        void socket.leave(`meeting:${callSessionId}`);
       });
     } else if (auth.kind === "guest") {
       void socket.join(`conversation:${auth.conversationId}`);
+      if (auth.meetingId) {
+        void socket.join(`call:${auth.meetingId}`);
+        void socket.join(`meeting:${auth.meetingId}`);
+      }
+      socket.on("call:join", (callSessionId) => {
+        if (typeof callSessionId !== "string" || callSessionId !== auth.meetingId) return;
+        void socket.join(`call:${callSessionId}`);
+        void socket.join(`meeting:${callSessionId}`);
+      });
+      socket.on("call:leave", (callSessionId) => {
+        if (typeof callSessionId !== "string") return;
+        void socket.leave(`call:${callSessionId}`);
+        void socket.leave(`meeting:${callSessionId}`);
+      });
     } else if (auth.kind === "lobby") {
       void socket.join(`lobby:${auth.requestId}`);
 

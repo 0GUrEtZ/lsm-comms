@@ -1,5 +1,21 @@
 import { createHash } from "node:crypto";
-import { DEFAULT_WAKE_WORDS, type AiAgentRuntimeConfigDTO } from "@lsm/shared";
+import {
+  DEFAULT_WAKE_WORDS,
+  type AiAgentRuntimeConfigDTO,
+  type GlossaryEntryDTO,
+} from "@lsm/shared";
+
+export function formatGlossaryForPrompt(glossary?: GlossaryEntryDTO[]): string {
+  if (!glossary || glossary.length === 0) return "";
+  const lines = glossary
+    .slice(0, 80)
+    .map((g) => {
+      const aliases = g.aliases?.length ? ` (синонимы: ${g.aliases.join(", ")})` : "";
+      const desc = g.description?.trim() ? ` — ${g.description.trim()}` : "";
+      return `- ${g.term}${aliases}${desc}`;
+    });
+  return `Корпоративный глоссарий и термины компании:\n${lines.join("\n")}`;
+}
 
 const CACHE_TTL_MS = 10_000;
 
@@ -37,6 +53,7 @@ function buildFallbackConfig(): AiAgentRuntimeConfigDTO {
     maxSilenceWaitMs: Number(process.env.PLUSHKIN_MAX_SILENCE_WAIT_MS || 9000),
     postProcessOnlyIfRecorded: process.env.PLUSHKIN_POSTPROCESS_ONLY_IF_RECORDED !== "false",
     systemPromptExtra: "",
+    glossary: [],
 
     llmProvider:
       (process.env.PLUSHKIN_LLM_PROVIDER as AiAgentRuntimeConfigDTO["llmProvider"]) ||

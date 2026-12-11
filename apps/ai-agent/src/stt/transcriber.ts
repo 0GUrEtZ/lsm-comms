@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
-import type { AiAgentRuntimeConfigDTO } from "@lsm/shared";
+import { applyGlossaryToTranscript, type AiAgentRuntimeConfigDTO } from "@lsm/shared";
+import { getAgentSecret } from "../config-client.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -65,6 +66,21 @@ export function cleanServerSttText(raw: string | null | undefined): string | nul
   return cleaned;
 }
 
+function cleanAndApplyGlossary(
+  raw: string | null | undefined,
+  cfg: AiAgentRuntimeConfigDTO,
+): string | null {
+  const cleaned = cleanServerSttText(raw);
+  if (!cleaned) return null;
+  if (!cfg.glossary || cfg.glossary.length === 0) return cleaned;
+  const withGlossary = applyGlossaryToTranscript(cleaned, cfg.glossary).trim();
+  return withGlossary.length >= 2 ? withGlossary : cleaned;
+}
+
+function shouldProxySttToSupervisor(): boolean {
+  return Boolean(process.env.PLUSHKIN_WORKER_ID) && process.env.PLUSHKIN_STT_PROXY_SUPERVISOR !== "false";
+}
+
 class ConcurrencyLimiter {
   private active = 0;
   private queue: Array<() => void> = [];
@@ -93,6 +109,7 @@ const sttLimiter = new ConcurrencyLimiter(MAX_CONCURRENCY);
 class PythonSttWorkerClient {
   private child: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
+  private readonly serialLimiter = new ConcurrencyLimiter(1);
   private pending = new Map<
     string,
     {
@@ -108,6 +125,7 @@ class PythonSttWorkerClient {
   }
 
   private ensureStarted(): boolean {
+    if (shouldProxySttToSupervisor()) return false;
     if (Date.now() < this.disabledUntil) return false;
     if (this.child && !this.child.killed && this.child.exitCode === null) {
       return true;
@@ -182,26 +200,36 @@ class PythonSttWorkerClient {
   }
 
   public request(payload: Record<string, unknown>, timeoutMs: number): Promise<SttWorkerResponse> {
-    if (!this.ensureStarted() || !this.child?.stdin.writable) {
-      return Promise.reject(new Error("Python STT worker unavailable"));
-    }
-
-    const id = randomBytes(6).toString("hex");
-    return new Promise<SttWorkerResponse>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Python STT worker timeout (${timeoutMs}ms)`));
-      }, timeoutMs);
-      timer.unref?.();
-
-      this.pending.set(id, { resolve, reject, timer });
-      try {
-        this.child!.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error("Failed to write to STT worker"));
+    return this.serialLimiter.run(async () => {
+      if (!this.ensureStarted() || !this.child?.stdin.writable) {
+        throw new Error("Python STT worker unavailable");
       }
+
+      const id = randomBytes(6).toString("hex");
+      return await new Promise<SttWorkerResponse>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          console.warn(
+            `[plushkin:stt-worker] action=${String(payload.action ?? "unknown")} timed out after ${timeoutMs}ms — restarting worker`,
+          );
+          try {
+            this.child?.kill("SIGKILL");
+          } catch {
+            // ignore kill errors
+          }
+          reject(new Error(`Python STT worker timeout (${timeoutMs}ms)`));
+        }, timeoutMs);
+        timer.unref?.();
+
+        this.pending.set(id, { resolve, reject, timer });
+        try {
+          this.child!.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+        } catch (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(err instanceof Error ? err : new Error("Failed to write to STT worker"));
+        }
+      });
     });
   }
 }
@@ -214,6 +242,9 @@ let warmupInFlight: Promise<void> | null = null;
  * spoken utterance in a meeting transcribes in ~150-300ms instead of paying model load time.
  */
 export function warmupServerStt(cfg: AiAgentRuntimeConfigDTO): Promise<void> {
+  if (shouldProxySttToSupervisor()) {
+    return Promise.resolve();
+  }
   if (
     cfg.serverSttEngine === "none" ||
     cfg.serverSttEngine === "whisper_cpp" ||
@@ -334,10 +365,10 @@ async function transcribeWithOpenAiApiBuffer(
     const contentType = res.headers.get("content-type") || "";
     if (contentType.includes("application/json")) {
       const data = (await res.json()) as { text?: string };
-      return { text: cleanServerSttText(data.text), modelUsed: model };
+      return { text: cleanAndApplyGlossary(data.text, cfg), modelUsed: model };
     }
     const plain = await res.text();
-    return { text: cleanServerSttText(plain), modelUsed: model };
+    return { text: cleanAndApplyGlossary(plain, cfg), modelUsed: model };
   } catch (err) {
     return {
       text: null,
@@ -380,7 +411,7 @@ async function transcribeWithWhisperCppFile(
       { timeout: timeoutMs },
     );
     const txt = await fs.readFile(`${outBase}.txt`, "utf8");
-    return { text: cleanServerSttText(txt) };
+    return { text: cleanAndApplyGlossary(txt, cfg) };
   } catch (err) {
     return {
       text: null,
@@ -422,6 +453,163 @@ async function transcribeWithWhisperCppBuffer(
     return await transcribeWithWhisperCppFile(cfg, targetPath, language, 45_000);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function transcribeChunkViaSupervisorProxy(
+  cfg: AiAgentRuntimeConfigDTO,
+  input: { audioBase64: string; mimeType: string; language: string },
+  startedAt: number,
+): Promise<{
+  ok: boolean;
+  text: string | null;
+  modelUsed: string;
+  latencyMs: number;
+  error?: string;
+}> {
+  const port = Number(process.env.PLUSHKIN_PORT ?? 4150);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/stt/transcribe`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-lsm-agent-secret": getAgentSecret(),
+      },
+      body: JSON.stringify({
+        audioBase64: input.audioBase64,
+        mimeType: input.mimeType,
+        language: input.language,
+        engine: "gigaam_onnx",
+        model: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+        internalProxy: true,
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      text?: string | null;
+      model?: string;
+      latencyMs?: number;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        text: null,
+        modelUsed: data?.model || cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+        latencyMs: data?.latencyMs ?? Date.now() - startedAt,
+        error: data?.error || `Supervisor HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      text: cleanAndApplyGlossary(data.text, cfg),
+      modelUsed: data.model || cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+      latencyMs: data.latencyMs ?? Date.now() - startedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      text: null,
+      modelUsed: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message : "STT supervisor proxy failed",
+    };
+  }
+}
+
+async function transcribeFileViaSupervisorProxy(
+  cfg: AiAgentRuntimeConfigDTO,
+  filePath: string,
+  language = "ru",
+): Promise<{ ok: boolean; text: string | null; error?: string }> {
+  const port = Number(process.env.PLUSHKIN_PORT ?? 4150);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/stt/transcribe`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-lsm-agent-secret": getAgentSecret(),
+      },
+      body: JSON.stringify({
+        filePath,
+        language,
+        engine: "gigaam_onnx",
+        model: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+        internalProxy: true,
+      }),
+      signal: AbortSignal.timeout(240_000),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      text?: string | null;
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        text: null,
+        error: data?.error || `Supervisor HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      text: cleanAndApplyGlossary(data.text, cfg),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      text: null,
+      error: err instanceof Error ? err.message : "STT file supervisor proxy failed",
+    };
+  }
+}
+
+/**
+ * Transcribes a prepared 16kHz audio file on the Pool Supervisor's single GigaAM worker.
+ */
+export async function transcribePreparedFileWithGigaAm(
+  cfg: AiAgentRuntimeConfigDTO,
+  filePath: string,
+): Promise<ServerSttResult> {
+  const startedAt = Date.now();
+  const modelRequested = cfg.serverSttModel || "gigaam-v3-e2e-ctc";
+  try {
+    const res = await gigaAmWorker.request(
+      {
+        action: "transcribe_file",
+        filePath,
+        model: modelRequested,
+      },
+      240_000,
+    );
+    if (res.ok) {
+      const cleaned = cleanAndApplyGlossary(res.text, cfg);
+      return {
+        text: cleaned,
+        engineUsed: "gigaam_onnx",
+        modelUsed: res.model || modelRequested,
+        latencyMs: res.latencyMs ?? Date.now() - startedAt,
+        confidence: cleaned ? 0.95 : null,
+      };
+    }
+    return {
+      text: null,
+      engineUsed: "gigaam_onnx",
+      modelUsed: modelRequested,
+      latencyMs: res.latencyMs ?? Date.now() - startedAt,
+      confidence: null,
+      error: res.error || "worker failed",
+    };
+  } catch (err) {
+    return {
+      text: null,
+      engineUsed: "gigaam_onnx",
+      modelUsed: modelRequested,
+      latencyMs: Date.now() - startedAt,
+      confidence: null,
+      error: err instanceof Error ? err.message : "unavailable",
+    };
   }
 }
 
@@ -484,30 +672,49 @@ export async function transcribeAudioChunk(
     }
 
     // 2. Local self-hosted GigaAM v3/v2 ONNX int8 via persistent Python worker (fast on CPU)
+    // Forked workers MUST proxy to the Pool Supervisor so at most ONE ~500 MiB stt_worker.py runs.
     if (cfg.serverSttEngine === "gigaam_onnx" || cfg.serverSttEngine === "auto") {
-      try {
-        const res = await gigaAmWorker.request(
-          {
-            action: "transcribe",
-            audioBase64: input.audioBase64,
-            mimeType,
-            model: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
-          },
-          60_000,
+      if (shouldProxySttToSupervisor()) {
+        const proxied = await transcribeChunkViaSupervisorProxy(
+          cfg,
+          { audioBase64: input.audioBase64, mimeType, language },
+          startedAt,
         );
-        if (res.ok) {
-          const cleaned = cleanServerSttText(res.text);
+        if (proxied.ok) {
           return {
-            text: cleaned,
+            text: proxied.text,
             engineUsed: "gigaam_onnx",
-            modelUsed: res.model || cfg.serverSttModel || "gigaam-v3-e2e-ctc",
-            latencyMs: res.latencyMs ?? Date.now() - startedAt,
-            confidence: cleaned ? 0.95 : null,
+            modelUsed: proxied.modelUsed,
+            latencyMs: proxied.latencyMs,
+            confidence: proxied.text ? 0.95 : null,
           };
         }
-        errors.push(`gigaam_onnx: ${res.error || "worker failed"}`);
-      } catch (err) {
-        errors.push(`gigaam_onnx: ${err instanceof Error ? err.message : "unavailable"}`);
+        errors.push(`gigaam_onnx_proxy: ${proxied.error || "failed"}`);
+      } else {
+        try {
+          const res = await gigaAmWorker.request(
+            {
+              action: "transcribe",
+              audioBase64: input.audioBase64,
+              mimeType,
+              model: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+            },
+            60_000,
+          );
+          if (res.ok) {
+            const cleaned = cleanAndApplyGlossary(res.text, cfg);
+            return {
+              text: cleaned,
+              engineUsed: "gigaam_onnx",
+              modelUsed: res.model || cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+              latencyMs: res.latencyMs ?? Date.now() - startedAt,
+              confidence: cleaned ? 0.95 : null,
+            };
+          }
+          errors.push(`gigaam_onnx: ${res.error || "worker failed"}`);
+        } catch (err) {
+          errors.push(`gigaam_onnx: ${err instanceof Error ? err.message : "unavailable"}`);
+        }
       }
       if (cfg.serverSttEngine === "gigaam_onnx") {
         return {
@@ -601,20 +808,27 @@ export async function transcribeMediaFile(
   }
 
   if (cfg.serverSttEngine === "gigaam_onnx" || cfg.serverSttEngine === "auto") {
-    try {
-      const res = await gigaAmWorker.request(
-        {
-          action: "transcribe_file",
-          filePath: preparedAudioPath,
-          model: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
-        },
-        240_000,
-      );
-      if (res.ok && res.text) {
-        return { text: cleanServerSttText(res.text), engineUsed: "gigaam_onnx" };
+    if (shouldProxySttToSupervisor()) {
+      const proxied = await transcribeFileViaSupervisorProxy(cfg, preparedAudioPath, "ru");
+      if (proxied.ok && proxied.text) {
+        return { text: proxied.text, engineUsed: "gigaam_onnx" };
       }
-    } catch {
-      // Fall through
+    } else {
+      try {
+        const res = await gigaAmWorker.request(
+          {
+            action: "transcribe_file",
+            filePath: preparedAudioPath,
+            model: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+          },
+          240_000,
+        );
+        if (res.ok && res.text) {
+          return { text: cleanAndApplyGlossary(res.text, cfg), engineUsed: "gigaam_onnx" };
+        }
+      } catch {
+        // Fall through
+      }
     }
     if (cfg.serverSttEngine === "gigaam_onnx") {
       return { text: null, engineUsed: "gigaam_onnx" };
