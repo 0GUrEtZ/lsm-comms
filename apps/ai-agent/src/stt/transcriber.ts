@@ -7,8 +7,23 @@ import readline from "node:readline";
 import { promisify } from "node:util";
 import { applyGlossaryToTranscript, type AiAgentRuntimeConfigDTO } from "@lsm/shared";
 import { getAgentSecret } from "../config-client.js";
+import { reportSttUsage, type AiUsageContext } from "../usage-tracker.js";
 
 const execFileAsync = promisify(execFile);
+
+function estimateAudioDurationMs(audioBuf: Buffer, mimeType: string): number {
+  if (audioBuf.length >= 44 && audioBuf.toString("ascii", 0, 4) === "RIFF") {
+    const byteRate = audioBuf.readUInt32LE(28);
+    if (byteRate > 0) {
+      const dataBytes = Math.max(0, audioBuf.length - 44);
+      return Math.max(200, Math.round((dataBytes / byteRate) * 1000));
+    }
+  }
+  // Rough estimate for compressed audio (~8 KB/s for opus/webm/mp3 speech)
+  const lower = mimeType.toLowerCase();
+  const bytesPerSec = lower.includes("wav") ? 32_000 : 8_000;
+  return Math.max(200, Math.round((audioBuf.length / bytesPerSec) * 1000));
+}
 
 export interface ServerSttResult {
   text: string | null;
@@ -617,6 +632,35 @@ export async function transcribePreparedFileWithGigaAm(
  * Transcribes a short real-time audio chunk sent from a client VAD controller (Web, Desktop, Mobile).
  */
 export async function transcribeAudioChunk(
+  cfg: AiAgentRuntimeConfigDTO,
+  input: {
+    audioBase64: string;
+    mimeType?: string;
+    language?: string;
+    skipUsageTracking?: boolean;
+    usageContext?: AiUsageContext;
+  },
+): Promise<ServerSttResult> {
+  const audioBuf = Buffer.from(input.audioBase64, "base64");
+  const mimeType = input.mimeType || "audio/wav";
+  const result = await transcribeAudioChunkInner(cfg, input);
+  if (!input.skipUsageTracking && result.engineUsed !== "disabled") {
+    reportSttUsage({
+      engine: result.engineUsed,
+      model: result.modelUsed || cfg.serverSttModel || result.engineUsed,
+      baseUrl: result.engineUsed === "openai_compatible" ? cfg.serverSttUrl : null,
+      status: result.error ? "error" : "ok",
+      audioDurationMs: estimateAudioDurationMs(audioBuf, mimeType),
+      latencyMs: result.latencyMs,
+      operation: "stt_realtime",
+      errorMessage: result.error ?? null,
+      context: input.usageContext,
+    });
+  }
+  return result;
+}
+
+async function transcribeAudioChunkInner(
   cfg: AiAgentRuntimeConfigDTO,
   input: {
     audioBase64: string;

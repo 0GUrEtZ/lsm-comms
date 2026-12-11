@@ -3,6 +3,8 @@ import type {
   AgentMode,
   AgentPoolStatusDTO,
   AgentToolExecutionDTO,
+  AiAgentUsageStatsDTO,
+  AiUsageRange,
   AttachmentDTO,
   CalendarEventDTO,
   CallInviteDTO,
@@ -720,6 +722,27 @@ export const mobileApi = {
   endMeeting: (baseUrl: string, token: string, meetingId: string) =>
     request<{ ok: boolean }>(baseUrl, `/api/v1/meetings/${meetingId}/end`, { method: "POST" }, token),
 
+  startRecording: (
+    baseUrl: string,
+    token: string,
+    meetingId: string,
+    mode?: "audio_video" | "audio_only",
+  ) =>
+    request<{ recording: { id: string; mode: "audio_video" | "audio_only" } }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/recording/start`,
+      { method: "POST", body: JSON.stringify(mode ? { mode } : {}) },
+      token,
+    ),
+
+  stopRecording: (baseUrl: string, token: string, meetingId: string) =>
+    request<{ ok: boolean }>(
+      baseUrl,
+      `/api/v1/meetings/${meetingId}/recording/stop`,
+      { method: "POST" },
+      token,
+    ),
+
   listCalendarEvents: async (baseUrl: string, token: string, fromIso: string, toIso: string) => {
     const res = await request<{
       from?: string;
@@ -1095,6 +1118,14 @@ export const mobileApi = {
 
   getAdminAiPool: (baseUrl: string, token: string) =>
     request<{ pool: AgentPoolStatusDTO }>(baseUrl, "/api/v1/admin/ai-config/pool", {}, token),
+
+  getAdminAiUsageStats: (baseUrl: string, token: string, range: AiUsageRange = "7d") =>
+    request<{ stats: AiAgentUsageStatsDTO }>(
+      baseUrl,
+      `/api/v1/admin/ai-config/usage-stats?range=${encodeURIComponent(range)}`,
+      {},
+      token,
+    ),
 
   scaleAdminAiPool: (
     baseUrl: string,

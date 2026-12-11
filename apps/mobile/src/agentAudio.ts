@@ -52,6 +52,96 @@ function extensionForMime(mimeType: string): string {
  * via expo-audio without altering LiveKit WebRTC AudioSession, falling back
  * gracefully to expo-speech when audio bytes are absent or playback fails.
  */
+export interface MobileFloorSpeakerSample {
+  identity: string;
+  audioLevel?: number;
+}
+
+export interface MobileBargeInPlaybackState {
+  isPlaying: boolean;
+  priority: "direct" | "heartbeat" | null;
+  startedAtMs: number;
+}
+
+export class MobileFloorBargeInTracker {
+  private readonly directGraceMs = 1_200;
+  private readonly directHoldMs = 1_500;
+  private readonly heartbeatGraceMs = 700;
+  private readonly heartbeatHoldMs = 900;
+  private readonly briefPauseToleranceMs = 350;
+  private readonly minAudioLevel = 0.14;
+
+  private overlapStartedAt: number | null = null;
+  private lastOverlapAt: number | null = null;
+  private triggeredForPlaybackStart: number | null = null;
+
+  public reset(): void {
+    this.overlapStartedAt = null;
+    this.lastOverlapAt = null;
+    this.triggeredForPlaybackStart = null;
+  }
+
+  public evaluate(
+    speakers: readonly MobileFloorSpeakerSample[],
+    playback: MobileBargeInPlaybackState,
+    nowMs = Date.now(),
+  ): { shouldBargeIn: boolean; eligibleSpeakers: string[] } {
+    if (!playback.isPlaying) {
+      this.reset();
+      return { shouldBargeIn: false, eligibleSpeakers: [] };
+    }
+
+    const eligibleSpeakers = speakers
+      .filter((s) => {
+        if (typeof s.audioLevel !== "number" || !Number.isFinite(s.audioLevel) || s.audioLevel <= 0) {
+          return true;
+        }
+        return s.audioLevel >= this.minAudioLevel;
+      })
+      .map((s) => s.identity);
+
+    if (this.triggeredForPlaybackStart === playback.startedAtMs) {
+      return { shouldBargeIn: false, eligibleSpeakers };
+    }
+
+    const isHeartbeat = playback.priority === "heartbeat";
+    const graceMs = isHeartbeat ? this.heartbeatGraceMs : this.directGraceMs;
+    const holdMs = isHeartbeat ? this.heartbeatHoldMs : this.directHoldMs;
+    const elapsedMs = Math.max(0, nowMs - playback.startedAtMs);
+
+    if (elapsedMs < graceMs) {
+      this.overlapStartedAt = null;
+      this.lastOverlapAt = null;
+      return { shouldBargeIn: false, eligibleSpeakers };
+    }
+
+    if (eligibleSpeakers.length > 0) {
+      if (this.overlapStartedAt === null) {
+        this.overlapStartedAt = nowMs;
+      }
+      this.lastOverlapAt = nowMs;
+      if (nowMs - this.overlapStartedAt >= holdMs) {
+        this.triggeredForPlaybackStart = playback.startedAtMs;
+        this.overlapStartedAt = null;
+        this.lastOverlapAt = null;
+        return { shouldBargeIn: true, eligibleSpeakers };
+      }
+      return { shouldBargeIn: false, eligibleSpeakers };
+    }
+
+    if (
+      this.overlapStartedAt !== null &&
+      this.lastOverlapAt !== null &&
+      nowMs - this.lastOverlapAt > this.briefPauseToleranceMs
+    ) {
+      this.overlapStartedAt = null;
+      this.lastOverlapAt = null;
+    }
+
+    return { shouldBargeIn: false, eligibleSpeakers: [] };
+  }
+}
+
 export class MobileAgentAudioPlayer {
   private muted = false;
   private playSeq = 0;
@@ -61,6 +151,8 @@ export class MobileAgentAudioPlayer {
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private isPlaying = false;
   private livekitPlaying = false;
+  private currentPriority: "direct" | "heartbeat" | null = null;
+  private startedAtMs = 0;
   private onSpeakingChange?: (speaking: boolean, speechId: string | null) => void;
 
   constructor(onSpeakingChange?: (speaking: boolean, speechId: string | null) => void) {
@@ -71,6 +163,14 @@ export class MobileAgentAudioPlayer {
     return this.isPlaying;
   }
 
+  public getPlaybackState(): MobileBargeInPlaybackState {
+    return {
+      isPlaying: this.isPlaying,
+      priority: this.currentPriority,
+      startedAtMs: this.startedAtMs,
+    };
+  }
+
   private clearTimer(): void {
     if (this.watchdogTimer !== null) {
       clearTimeout(this.watchdogTimer);
@@ -79,6 +179,10 @@ export class MobileAgentAudioPlayer {
   }
 
   private setSpeaking(speaking: boolean, speechId: string | null): void {
+    if (!speaking) {
+      this.currentPriority = null;
+      this.startedAtMs = 0;
+    }
     if (this.isPlaying === speaking && (!speaking || speechId === null)) {
       return;
     }
@@ -147,12 +251,15 @@ export class MobileAgentAudioPlayer {
 
   public play(event: AgentSpeechEventDTO): void {
     const cleanText = sanitizeTextForSpeechMobile(event.text) || event.text.trim();
+    const priority = event.priority ?? "direct";
     if (event.deliveredViaLivekit) {
       this.stop();
       if (!this.muted) {
         const seq = this.playSeq;
         const estMs = Math.min(25_000, Math.max(1_800, cleanText.length * 65));
         this.livekitPlaying = true;
+        this.currentPriority = priority;
+        this.startedAtMs = Date.now();
         this.setSpeaking(true, event.speechId);
         this.watchdogTimer = setTimeout(() => {
           this.watchdogTimer = null;
@@ -167,6 +274,8 @@ export class MobileAgentAudioPlayer {
     if (this.muted) return;
     this.stop();
     const seq = ++this.playSeq;
+    this.currentPriority = priority;
+    this.startedAtMs = Date.now();
 
     if (event.audioBase64 && event.audioMimeType) {
       const played = this.playBase64Audio(

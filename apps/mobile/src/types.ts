@@ -499,6 +499,50 @@ export interface AgentPoolStatusDTO {
   error?: string;
 }
 
+export type AiUsageRange = "24h" | "7d" | "30d" | "all";
+
+export interface AiAgentUsageStatsDTO {
+  range: AiUsageRange;
+  from: string | null;
+  to: string;
+  totals: {
+    totalCostUsd: number;
+    llmCostUsd: number;
+    sttCostUsd: number;
+    ttsCostUsd: number;
+    totalRequests: number;
+    errorRequests: number;
+    freeRequests: number;
+    paidRequests: number;
+    totalTokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    totalAudioSec: number;
+    totalTtsChars: number;
+    avgLatencyMs: number;
+  };
+  byModel: Array<{
+    serviceType: "llm" | "stt" | "tts";
+    provider: string;
+    model: string;
+    requests: number;
+    errorRequests: number;
+    totalTokens: number;
+    audioSec: number;
+    ttsChars: number;
+    costUsd: number;
+    avgLatencyMs: number;
+    costSource: "provider" | "estimated" | "free";
+  }>;
+  byOperation: Array<{
+    operation: string;
+    requests: number;
+    totalTokens: number;
+    costUsd: number;
+  }>;
+}
+
 export interface MeetingSummary {
   id: string;
   conversationId: string;

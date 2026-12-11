@@ -9,6 +9,8 @@ import type {
   AgentPoolStatusDTO,
   AgentToolExecutionDTO,
   AiAgentPublicConfigDTO,
+  AiAgentUsageStatsDTO,
+  AiUsageRange,
   AttachmentDTO,
   AuditLogDTO,
   CallInviteDTO,
@@ -1701,6 +1703,20 @@ export const api = {
 
   getAdminAiToolLogs: (token: string) =>
     request<{ logs: AgentToolExecutionDTO[] }>("/api/v1/admin/ai-config/tool-logs", {}, token),
+
+  getAdminAiUsageStats: (token: string, range: AiUsageRange = "7d") =>
+    request<{ stats: AiAgentUsageStatsDTO }>(
+      `/api/v1/admin/ai-config/usage-stats?range=${encodeURIComponent(range)}`,
+      {},
+      token,
+    ),
+
+  clearAdminAiUsageStats: (token: string) =>
+    request<{ ok: boolean; deletedCount: number }>(
+      "/api/v1/admin/ai-config/usage-stats",
+      { method: "DELETE" },
+      token,
+    ),
 
   getAdminAiPool: (token: string) =>
     request<{ pool: AgentPoolStatusDTO }>("/api/v1/admin/ai-config/pool", {}, token),

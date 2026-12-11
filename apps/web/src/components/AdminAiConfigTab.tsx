@@ -47,6 +47,7 @@ import {
   type UpdateAiAgentConfigInput,
 } from "@lsm/shared";
 import { api, type OAuthPresetDTO } from "../api";
+import { AdminAiUsageSection } from "./AdminAiUsageSection";
 
 interface AdminAiConfigTabProps {
   token: string;
@@ -254,6 +255,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
   const [toolLogs, setToolLogs] = useState<AgentToolExecutionDTO[]>([]);
   const [pool, setPool] = useState<AgentPoolStatusDTO | null>(null);
   const [poolScaling, setPoolScaling] = useState(false);
+  const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const [modelProxyModels, setModelProxyModels] =
     useState<ModelProxyModelOption[]>(DEFAULT_MODELPROXY_MODELS);
   const [loadingMpModels, setLoadingMpModels] = useState(false);
@@ -868,7 +870,10 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void loadAll()}
+              onClick={() => {
+                setUsageRefreshKey((k) => k + 1);
+                void loadAll();
+              }}
               className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 text-xs text-slate-200 hover:bg-white/10 transition cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -895,6 +900,7 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
         <div className="hidden sm:flex items-center gap-1.5 overflow-x-auto pt-2 border-t border-white/[0.07]">
           {[
             { id: "ai-sec-pool", label: "Пул" },
+            { id: "ai-sec-usage", label: "Затраты" },
             { id: "ai-sec-llm", label: "1. LLM" },
             { id: "ai-sec-behavior", label: "2. Поведение" },
             { id: "ai-sec-speech", label: "3. Речь" },
@@ -1185,6 +1191,14 @@ export function AdminAiConfigTab({ token, onNotice, onError }: AdminAiConfigTabP
           </div>
         )}
       </section>
+
+      {/* Section 0.5: Cost & Token Usage Analytics */}
+      <AdminAiUsageSection
+        token={token}
+        refreshKey={usageRefreshKey}
+        onNotice={onNotice}
+        onError={onError}
+      />
 
       {/* Section 1: LLM Router */}
       <section

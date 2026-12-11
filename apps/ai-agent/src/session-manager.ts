@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
   applyGlossaryToTranscript,
   detectWakeWord,
+  isExplicitStopOnlyCommand,
   sanitizeTextForSpeech,
   type AgentCallEndedWebhook,
   type AgentChatMentionWebhook,
@@ -11,6 +12,7 @@ import {
   type AgentSessionRequestedWebhook,
   type AgentSessionStatus,
   type AgentSessionTerminatedWebhook,
+  type AgentTranscriptUtteranceBatchWebhook,
   type AgentTranscriptUtteranceWebhook,
   type AiAgentRuntimeConfigDTO,
   type MeetingActionItemDTO,
@@ -38,9 +40,30 @@ import { synthesizeLocalSpeech, type SynthesizedSpeech } from "./tts/synthesizer
 const BARE_WAKE_HOLD_MS = 750;
 const FOLLOW_UP_TTL_MS = 10_000;
 const STALE_FLOOR_TTL_MS = 3_000;
-const DIRECT_FLOOR_MAX_WAIT_MS = 2_500;
+const DIRECT_FLOOR_MAX_WAIT_MS = 3_200;
+const DIRECT_BARGE_IN_GRACE_MS = 1_000;
+const HEARTBEAT_BARGE_IN_GRACE_MS = 500;
 const TTS_HARD_TIMEOUT_MS = 34_000;
 const MAX_BOUNDED_HISTORY = 500;
+const MAX_DIRECT_QUEUE_SIZE = 3;
+const MAX_HEARTBEAT_UTTERANCES_PER_TICK = 25;
+const MAX_HEARTBEAT_CONTEXT_CHARS = 3_500;
+const MAX_DIRECT_CONTEXT_ENTRIES = 20;
+const MAX_DIRECT_CONTEXT_CHARS = 3_500;
+const MAX_AGENT_TURNS_HISTORY = 20;
+const INTERRUPTED_SPEECH_MEMORY_TTL_MS = 5 * 60_000;
+
+export interface AgentSpeechAttempt {
+  id: string;
+  spokenText: string;
+  chatText: string;
+  priority: "direct" | "heartbeat";
+  replyToSpeaker: string | null;
+  status: "speaking" | "completed" | "interrupted" | "deferred_to_chat" | "preempted";
+  interruptedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface SessionInsightsState {
   summary: string;
@@ -69,6 +92,7 @@ export interface PlushkinSession {
 
   // Rolling conversation memory & structured insights
   transcriptBuffer: TranscriptUtteranceDTO[];
+  ingestedUtteranceIds: Set<string>;
   lastHeartbeatProcessedIndex: number;
   rollingSummary: string;
   insights: SessionInsightsState;
@@ -76,14 +100,24 @@ export interface PlushkinSession {
   heartbeatTick: number;
   toolCallsCount: number;
 
-  // Floor control & turn-taking (never interrupt colleagues!)
+  // Agent self-memory (remember what Plushkin said or tried to say before barge-in!)
+  recentAgentTurns: AgentSpeechAttempt[];
+  activeSpeechAttempt: AgentSpeechAttempt | null;
+  lastInterruptedSpeech: AgentSpeechAttempt | null;
+  lastSpokenSpeech: AgentSpeechAttempt | null;
+
+  // Floor control & turn-taking
   activeSpeakers: Set<string>;
   lastSpeakerSilenceAt: number;
   lastFloorUpdateAt: number;
+  speechStartedAt: number;
   bargeInCounter: number;
+  forceStopCounter: number;
+  lastBargeInBy: string | null;
   isProcessingDirect: boolean;
   directQueue: Array<{ utterance: TranscriptUtteranceDTO; commandText: string }>;
   isProcessingHeartbeat: boolean;
+  heartbeatAbortController: AbortController | null;
 
   // Speech serialization & heartbeat preemption
   speechTail: Promise<void>;
@@ -270,6 +304,313 @@ function mergeSessionInsights(
   return changed;
 }
 
+function isTrivialAckSpeech(text: string): boolean {
+  const norm = text.trim().toLowerCase().replace(/ё/g, "е").replace(/[.!?,]+$/g, "");
+  return (
+    norm === "да, слушаю" ||
+    norm === "слушаю" ||
+    norm === "да" ||
+    norm === "ага" ||
+    norm === "понял, замолкаю"
+  );
+}
+
+export function recordAgentSpeechAttempt(
+  session: Pick<
+    PlushkinSession,
+    "recentAgentTurns" | "activeSpeechAttempt" | "lastInterruptedSpeech" | "lastSpokenSpeech"
+  >,
+  attempt: AgentSpeechAttempt,
+): void {
+  const text = (attempt.spokenText || attempt.chatText || "").trim();
+  if (!text || isTrivialAckSpeech(text)) {
+    if (session.activeSpeechAttempt?.id === attempt.id && attempt.status !== "speaking") {
+      session.activeSpeechAttempt = null;
+    }
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const normalized: AgentSpeechAttempt = {
+    ...attempt,
+    spokenText: attempt.spokenText.trim() || text,
+    chatText: (attempt.chatText || attempt.spokenText).trim() || text,
+    updatedAt: nowIso,
+  };
+
+  const existingIdx = session.recentAgentTurns.findIndex((t) => t.id === normalized.id);
+  if (existingIdx >= 0) {
+    session.recentAgentTurns[existingIdx] = normalized;
+  } else {
+    session.recentAgentTurns.push(normalized);
+    if (session.recentAgentTurns.length > MAX_AGENT_TURNS_HISTORY) {
+      session.recentAgentTurns.splice(0, session.recentAgentTurns.length - MAX_AGENT_TURNS_HISTORY);
+    }
+  }
+
+  if (normalized.status === "speaking") {
+    session.activeSpeechAttempt = normalized;
+    return;
+  }
+
+  if (session.activeSpeechAttempt?.id === normalized.id) {
+    session.activeSpeechAttempt = null;
+  }
+
+  session.lastSpokenSpeech = normalized;
+  if (
+    normalized.status === "interrupted" ||
+    normalized.status === "deferred_to_chat" ||
+    normalized.status === "preempted"
+  ) {
+    session.lastInterruptedSpeech = normalized;
+  } else if (normalized.status === "completed") {
+    session.lastInterruptedSpeech = null;
+  }
+}
+
+export function compactUtterancesForPrompt(
+  utterances: readonly TranscriptUtteranceDTO[],
+  opts: { maxItems: number; maxChars: number; includeTimestamp?: boolean },
+): string {
+  if (utterances.length === 0) return "";
+
+  interface CompactLine {
+    speakerKey: string;
+    speakerName: string;
+    text: string;
+    tsMs: number;
+    timeLabel: string;
+  }
+
+  const merged: CompactLine[] = [];
+  for (const u of utterances) {
+    const clean = u.text.trim().replace(/\s+/g, " ");
+    if (!clean) continue;
+    const speakerKey = getSpeakerKey(u);
+    const tsIso = u.startedAt || u.createdAt || new Date().toISOString();
+    const tsMs = Date.parse(tsIso) || 0;
+    const timeLabel = tsIso.length >= 19 ? tsIso.slice(11, 19) : "";
+
+    const prev = merged[merged.length - 1];
+    if (prev && prev.speakerKey === speakerKey && Math.abs(tsMs - prev.tsMs) <= 4_000) {
+      const prevNorm = prev.text.toLowerCase().replace(/ё/g, "е");
+      const nextNorm = clean.toLowerCase().replace(/ё/g, "е");
+      if (prevNorm === nextNorm || prevNorm.endsWith(nextNorm)) {
+        continue;
+      }
+      if (prev.text.length + clean.length + 1 <= 360) {
+        prev.text = `${prev.text} ${clean}`;
+        prev.tsMs = tsMs;
+        continue;
+      }
+    }
+
+    merged.push({
+      speakerKey,
+      speakerName: u.speakerName || "Участник",
+      text: clean.slice(0, 400),
+      tsMs,
+      timeLabel,
+    });
+  }
+
+  const recent = merged.slice(-opts.maxItems);
+  const formatted: string[] = [];
+  let charBudget = opts.maxChars;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const item = recent[i]!;
+    const prefix = opts.includeTimestamp && item.timeLabel ? `[${item.timeLabel}] ` : "";
+    const line = `${prefix}${item.speakerName}: ${item.text}`;
+    if (formatted.length > 0 && line.length + 1 > charBudget) {
+      break;
+    }
+    formatted.unshift(line);
+    charBudget -= line.length + 1;
+  }
+
+  return formatted.join("\n");
+}
+
+export function buildUnifiedDialogueContext(
+  session: Pick<PlushkinSession, "transcriptBuffer" | "recentAgentTurns">,
+  agentName: string,
+  opts: { maxItems?: number; maxChars?: number } = {},
+): string {
+  const maxItems = opts.maxItems ?? MAX_DIRECT_CONTEXT_ENTRIES;
+  const maxChars = opts.maxChars ?? MAX_DIRECT_CONTEXT_CHARS;
+
+  interface TimelineEntry {
+    tsMs: number;
+    timeLabel: string;
+    line: string;
+  }
+
+  const entries: TimelineEntry[] = [];
+  const recentHumans = session.transcriptBuffer.slice(-(maxItems + 10));
+  for (const u of recentHumans) {
+    const clean = u.text.trim().replace(/\s+/g, " ");
+    if (!clean) continue;
+    const tsIso = u.startedAt || u.createdAt || "";
+    const tsMs = Date.parse(tsIso) || 0;
+    const timeLabel = tsIso.length >= 19 ? tsIso.slice(11, 19) : "";
+
+    const prev = entries[entries.length - 1];
+    const lineBody = `${u.speakerName}: ${clean.slice(0, 360)}`;
+    if (prev && prev.line.endsWith(lineBody) && Math.abs(tsMs - prev.tsMs) <= 4_000) {
+      continue;
+    }
+    entries.push({
+      tsMs,
+      timeLabel,
+      line: timeLabel ? `[${timeLabel}] ${lineBody}` : lineBody,
+    });
+  }
+
+  for (const turn of session.recentAgentTurns.slice(-8)) {
+    const tsIso = turn.updatedAt || turn.createdAt;
+    const tsMs = Date.parse(tsIso) || 0;
+    const timeLabel = tsIso.length >= 19 ? tsIso.slice(11, 19) : "";
+    const roleTag =
+      turn.status === "interrupted"
+        ? "ты начал говорить, но тебя перебили"
+        : turn.status === "deferred_to_chat" || turn.status === "preempted"
+          ? "ты хотел сказать, но уступил слово"
+          : "ты сказал";
+    const clipped = turn.spokenText.trim().replace(/\s+/g, " ").slice(0, 360);
+    if (!clipped) continue;
+    entries.push({
+      tsMs,
+      timeLabel,
+      line: timeLabel
+        ? `[${timeLabel}] ${agentName} (${roleTag}): ${clipped}`
+        : `${agentName} (${roleTag}): ${clipped}`,
+    });
+  }
+
+  entries.sort((a, b) => a.tsMs - b.tsMs);
+  const sliced = entries.slice(-maxItems);
+
+  const selected: string[] = [];
+  let remaining = maxChars;
+  for (let i = sliced.length - 1; i >= 0; i--) {
+    const line = sliced[i]!.line;
+    if (selected.length > 0 && line.length + 1 > remaining) {
+      break;
+    }
+    selected.unshift(line);
+    remaining -= line.length + 1;
+  }
+
+  return selected.join("\n");
+}
+
+export function formatInterruptedMemoryBlock(
+  session: Pick<PlushkinSession, "lastInterruptedSpeech" | "lastSpokenSpeech">,
+  nowMs = Date.now(),
+): string {
+  const interrupted = session.lastInterruptedSpeech;
+  if (interrupted) {
+    const ageMs = nowMs - (Date.parse(interrupted.updatedAt || interrupted.createdAt) || 0);
+    if (ageMs <= INTERRUPTED_SPEECH_MEMORY_TTL_MS) {
+      const reasonNote =
+        interrupted.status === "interrupted"
+          ? interrupted.interruptedBy
+            ? `перебил(а) ${interrupted.interruptedBy}`
+            : "тебя перебили во время озвучки"
+          : "ты уступил слово и не успел озвучить";
+      return [
+        `ВАЖНО — твоя последняя недосказанная/перебитая реплика (${reasonNote}; если просят «повтори», «договори» или «что ты хотел сказать?», опирайся именно на неё):`,
+        `"${interrupted.spokenText.slice(0, 500)}"`,
+      ].join("\n");
+    }
+  }
+
+  const lastSpoken = session.lastSpokenSpeech;
+  if (lastSpoken) {
+    const ageMs = nowMs - (Date.parse(lastSpoken.updatedAt || lastSpoken.createdAt) || 0);
+    if (ageMs <= INTERRUPTED_SPEECH_MEMORY_TTL_MS) {
+      return [
+        "Твоя последняя сказанная реплика:",
+        `"${lastSpoken.spokenText.slice(0, 500)}"`,
+      ].join("\n");
+    }
+  }
+
+  return "";
+}
+
+function appendTranscriptUtterance(
+  session: PlushkinSession,
+  utterance: TranscriptUtteranceDTO,
+  glossary: AiAgentRuntimeConfigDTO["glossary"],
+  webhookTier?: SpeakerPrivilegeTier,
+): TranscriptUtteranceDTO {
+  const speakerTier = resolveSpeakerTier(utterance, webhookTier);
+  const normalizedText = glossary?.length
+    ? applyGlossaryToTranscript(utterance.text, glossary)
+    : utterance.text;
+  const enriched: TranscriptUtteranceDTO = {
+    ...utterance,
+    text: normalizedText,
+    speakerTier,
+  };
+
+  if (enriched.id && session.ingestedUtteranceIds.has(enriched.id)) {
+    return enriched;
+  }
+  if (enriched.id) {
+    session.ingestedUtteranceIds.add(enriched.id);
+    if (session.ingestedUtteranceIds.size > 1_000) {
+      const firstId = session.ingestedUtteranceIds.values().next().value;
+      if (firstId) session.ingestedUtteranceIds.delete(firstId);
+    }
+  }
+
+  session.transcriptBuffer.push(enriched);
+  if (session.transcriptBuffer.length > MAX_BOUNDED_HISTORY) {
+    const trimmed = session.transcriptBuffer.length - MAX_BOUNDED_HISTORY;
+    session.transcriptBuffer.splice(0, trimmed);
+    session.lastHeartbeatProcessedIndex = Math.max(0, session.lastHeartbeatProcessedIndex - trimmed);
+  }
+
+  // A finalized VAD utterance means this speaker just paused; clear them from activeSpeakers
+  // so stale LiveKit floor events don't delay Plushkin's direct reply.
+  if (
+    enriched.isFinal !== false &&
+    enriched.speakerIdentity &&
+    session.activeSpeakers.has(enriched.speakerIdentity)
+  ) {
+    session.activeSpeakers.delete(enriched.speakerIdentity);
+    if (session.activeSpeakers.size === 0) {
+      session.lastSpeakerSilenceAt = Date.now();
+    }
+  }
+
+  return enriched;
+}
+
+function preemptHeartbeatForDirect(session: PlushkinSession): void {
+  session.heartbeatSpeechGen += 1;
+  if (session.heartbeatAbortController) {
+    try {
+      session.heartbeatAbortController.abort();
+    } catch {
+      // ignore
+    }
+    session.heartbeatAbortController = null;
+  }
+  if (session.activeSpeechPriority === "heartbeat") {
+    if (session.activeSpeechAttempt) {
+      recordAgentSpeechAttempt(session, {
+        ...session.activeSpeechAttempt,
+        status: "preempted",
+      });
+    }
+    session.livekitPublisher?.stopSpeaking();
+  }
+}
+
 function clearSessionTimers(session: PlushkinSession): void {
   if (session.heartbeatTimer) {
     clearInterval(session.heartbeatTimer);
@@ -278,6 +619,14 @@ function clearSessionTimers(session: PlushkinSession): void {
   if (session.speakingDoneTimer) {
     clearTimeout(session.speakingDoneTimer);
     session.speakingDoneTimer = undefined;
+  }
+  if (session.heartbeatAbortController) {
+    try {
+      session.heartbeatAbortController.abort();
+    } catch {
+      // ignore
+    }
+    session.heartbeatAbortController = null;
   }
   for (const pending of session.pendingBareWake.values()) {
     clearTimeout(pending.timer);
@@ -472,9 +821,26 @@ async function rehydrateSession(sessionId: string): Promise<PlushkinSession | nu
           identity: string;
           canPublish: boolean;
         };
+        recentUtterances?: TranscriptUtteranceDTO[];
+        insights?: SessionInsightsState | null;
       };
 
       const cfg = await getPlushkinConfig();
+      const hydratedUtterances = Array.isArray(data.recentUtterances)
+        ? data.recentUtterances.slice(-MAX_BOUNDED_HISTORY)
+        : [];
+      const hydratedInsights: SessionInsightsState = data.insights
+        ? {
+            summary: data.insights.summary || "",
+            decisions: Array.isArray(data.insights.decisions) ? data.insights.decisions : [],
+            actionItems: Array.isArray(data.insights.actionItems) ? data.insights.actionItems : [],
+            openQuestions: Array.isArray(data.insights.openQuestions)
+              ? data.insights.openQuestions
+              : [],
+            updatedAt: data.insights.updatedAt || new Date().toISOString(),
+          }
+        : createEmptyInsights();
+
       const session: PlushkinSession = {
         sessionId: data.sessionId,
         meetingId: data.meetingId,
@@ -489,19 +855,28 @@ async function rehydrateSession(sessionId: string): Promise<PlushkinSession | nu
         mode: data.mode,
         status: "listening",
         createdAt: Date.now(),
-        transcriptBuffer: [],
-        lastHeartbeatProcessedIndex: 0,
-        rollingSummary: "",
-        insights: createEmptyInsights(),
+        transcriptBuffer: hydratedUtterances,
+        ingestedUtteranceIds: new Set(hydratedUtterances.map((u) => u.id).filter(Boolean)),
+        lastHeartbeatProcessedIndex: hydratedUtterances.length,
+        rollingSummary: hydratedInsights.summary || "",
+        insights: hydratedInsights,
         heartbeatTick: 0,
         toolCallsCount: 0,
+        recentAgentTurns: [],
+        activeSpeechAttempt: null,
+        lastInterruptedSpeech: null,
+        lastSpokenSpeech: null,
         activeSpeakers: new Set<string>(),
         lastSpeakerSilenceAt: Date.now() - 2_000,
         lastFloorUpdateAt: Date.now(),
+        speechStartedAt: 0,
         bargeInCounter: 0,
+        forceStopCounter: 0,
+        lastBargeInBy: null,
         isProcessingDirect: false,
         directQueue: [],
         isProcessingHeartbeat: false,
+        heartbeatAbortController: null,
         speechTail: Promise.resolve(),
         activeSpeechPriority: null,
         heartbeatSpeechGen: 0,
@@ -818,27 +1193,50 @@ async function deliverPoliteSpeech(input: {
   replyToSpeakerKey?: string | null;
   alsoPostToChat?: boolean;
   skipFloorWait?: boolean;
+  isAckOnly?: boolean;
   timingStartMs?: number;
   llmMs?: number;
 }): Promise<void> {
   const { session, cfg, spokenText, chatText, priority, replyToSpeaker, replyToSpeakerKey } = input;
-  const startBargeIn = session.bargeInCounter;
+  const startForceStop = session.forceStopCounter;
+  const myDirectGen = session.directTurnGen;
   const cleanForSpeech =
     sanitizeTextForSpeech(spokenText, cfg.glossary) ||
     sanitizeTextForSpeech(chatText || "", cfg.glossary);
   const shouldPostToChat = input.alsoPostToChat !== false;
+  const attemptId = `sp_${randomBytes(5).toString("hex")}`;
+  const attemptCreatedAt = new Date().toISOString();
 
   if (priority === "direct") {
-    // Preempt any queued or currently playing Heartbeat speech immediately
-    session.heartbeatSpeechGen += 1;
-    if (session.activeSpeechPriority === "heartbeat") {
-      session.livekitPublisher?.stopSpeaking();
-    }
+    preemptHeartbeatForDirect(session);
   }
   const myHbGen = session.heartbeatSpeechGen;
 
   const isHeartbeatPreempted = () =>
     priority === "heartbeat" && session.heartbeatSpeechGen !== myHbGen;
+  const isDirectSuperseded = () =>
+    priority === "direct" && !input.isAckOnly && session.directTurnGen !== myDirectGen;
+  const isForceStopped = () => session.forceStopCounter !== startForceStop;
+
+  const rememberUnfinishedAttempt = (
+    status: "interrupted" | "deferred_to_chat" | "preempted",
+    textForMemory: string,
+  ) => {
+    if (input.isAckOnly) return;
+    const trimmed = (textForMemory || spokenText || chatText || "").trim();
+    if (!trimmed) return;
+    recordAgentSpeechAttempt(session, {
+      id: attemptId,
+      spokenText: trimmed,
+      chatText: (chatText || trimmed).trim(),
+      priority,
+      replyToSpeaker: replyToSpeaker ?? null,
+      status,
+      interruptedBy: status === "interrupted" ? session.lastBargeInBy : null,
+      createdAt: attemptCreatedAt,
+      updatedAt: new Date().toISOString(),
+    });
+  };
 
   // Start TTS synthesis IMMEDIATELY in parallel with floor silence waiting & speech mutex
   const preferredFormat: "wav" | "mp3" =
@@ -848,7 +1246,14 @@ async function deliverPoliteSpeech(input: {
 
   let synthSettled = false;
   const rawSynthPromise: Promise<SynthesizedSpeech> = cleanForSpeech
-    ? synthesizeLocalSpeech(cfg, cleanForSpeech, { preferredFormat })
+    ? synthesizeLocalSpeech(cfg, cleanForSpeech, {
+        preferredFormat,
+        usageContext: {
+          operation: "tts_reply",
+          callSessionId: session.meetingId,
+          conversationId: session.conversationId,
+        },
+      })
     : Promise.resolve<SynthesizedSpeech>({
         ttsEngine: "client_browser",
         audioBase64: null,
@@ -884,7 +1289,13 @@ async function deliverPoliteSpeech(input: {
   });
 
   const runSpeechSlot = async (): Promise<void> => {
-    if (!sessions.has(session.sessionId) || isHeartbeatPreempted()) {
+    if (!sessions.has(session.sessionId)) return;
+    if (isHeartbeatPreempted()) {
+      rememberUnfinishedAttempt("preempted", cleanForSpeech || spokenText);
+      return;
+    }
+    if (isDirectSuperseded() || isForceStopped()) {
+      rememberUnfinishedAttempt("interrupted", cleanForSpeech || spokenText);
       return;
     }
 
@@ -902,7 +1313,14 @@ async function deliverPoliteSpeech(input: {
       const pollStepMs = priority === "direct" ? 100 : 200;
 
       while (sessions.has(session.sessionId)) {
-        if (isHeartbeatPreempted()) return;
+        if (isHeartbeatPreempted()) {
+          rememberUnfinishedAttempt("preempted", cleanForSpeech || spokenText);
+          return;
+        }
+        if (isDirectSuperseded() || isForceStopped()) {
+          canSpeakAloud = false;
+          break;
+        }
         const now = Date.now();
         pruneStaleActiveSpeakers(session, now);
 
@@ -913,13 +1331,11 @@ async function deliverPoliteSpeech(input: {
           break;
         }
 
-        if (session.bargeInCounter !== startBargeIn) {
-          canSpeakAloud = false;
-          break;
-        }
-
         if (now - floorStart >= maxWaitMs) {
-          canSpeakAloud = false;
+          // For Priority-1 direct commands (someone called Plushkin by name), politely take the floor
+          // after waiting for a pause instead of giving up and staying silent during active conversation.
+          // Heartbeat unsolicited remarks remain strictly polite and yield to humans.
+          canSpeakAloud = priority === "direct";
           break;
         }
 
@@ -931,10 +1347,18 @@ async function deliverPoliteSpeech(input: {
     }
     const floorMs = Date.now() - floorStart;
 
-    if (!sessions.has(session.sessionId) || isHeartbeatPreempted()) return;
+    if (!sessions.has(session.sessionId)) return;
+    if (isHeartbeatPreempted()) {
+      rememberUnfinishedAttempt("preempted", cleanForSpeech || spokenText);
+      return;
+    }
 
     if (!canSpeakAloud) {
-      if (shouldPostToChat) {
+      rememberUnfinishedAttempt(
+        isForceStopped() ? "interrupted" : "deferred_to_chat",
+        cleanForSpeech || spokenText,
+      );
+      if (shouldPostToChat && !isDirectSuperseded()) {
         await postChatMessage(session, chatText || cleanForSpeech || spokenText, "text");
       }
       void postStatus(session, "listening", "Ответ отправлен в чат, чтобы не перебивать");
@@ -947,7 +1371,11 @@ async function deliverPoliteSpeech(input: {
     }
 
     const synth = await synthPromise;
-    if (!sessions.has(session.sessionId) || isHeartbeatPreempted()) return;
+    if (!sessions.has(session.sessionId)) return;
+    if (isHeartbeatPreempted()) {
+      rememberUnfinishedAttempt("preempted", synth.spokenText || cleanForSpeech || spokenText);
+      return;
+    }
 
     const finalSpokenText = synth.spokenText || cleanForSpeech;
     if (!finalSpokenText) {
@@ -969,13 +1397,18 @@ async function deliverPoliteSpeech(input: {
       ]);
     }
 
-    if (!sessions.has(session.sessionId) || isHeartbeatPreempted()) return;
+    if (!sessions.has(session.sessionId)) return;
+    if (isHeartbeatPreempted()) {
+      rememberUnfinishedAttempt("preempted", finalSpokenText);
+      return;
+    }
 
-    // Re-check barge-in AND session.activeSpeakers.size === 0 after TTS synthesis + decode complete!
+    // Re-check explicit force-stop & active speakers after TTS synthesis + decode complete
     pruneStaleActiveSpeakers(session);
     if (!input.skipFloorWait) {
-      if (session.bargeInCounter !== startBargeIn) {
-        if (shouldPostToChat) {
+      if (isForceStopped() || isDirectSuperseded()) {
+        rememberUnfinishedAttempt("interrupted", finalSpokenText);
+        if (shouldPostToChat && !isDirectSuperseded()) {
           await postChatMessage(session, chatText || finalSpokenText, "text");
         }
         void postStatus(session, "listening", "Уступил слово участнику");
@@ -984,6 +1417,7 @@ async function deliverPoliteSpeech(input: {
 
       if (session.activeSpeakers.size > 0) {
         if (priority === "heartbeat") {
+          rememberUnfinishedAttempt("deferred_to_chat", finalSpokenText);
           if (shouldPostToChat) {
             await postChatMessage(session, chatText || finalSpokenText, "text");
           }
@@ -991,37 +1425,34 @@ async function deliverPoliteSpeech(input: {
           return;
         }
 
-        // Direct command: wait briefly for colleague who began speaking during synthesis to pause
-        const rewaitDeadline = Math.max(Date.now() + 800, floorStart + maxWaitMs);
+        // Direct command: wait briefly (up to 600ms) for a micro-pause, then politely speak aloud
+        const rewaitDeadline = Date.now() + 600;
         while (sessions.has(session.sessionId) && Date.now() < rewaitDeadline) {
-          if (isHeartbeatPreempted()) return;
-          pruneStaleActiveSpeakers(session);
-          if (session.bargeInCounter !== startBargeIn) {
-            if (shouldPostToChat) {
+          if (isForceStopped() || isDirectSuperseded()) {
+            rememberUnfinishedAttempt("interrupted", finalSpokenText);
+            if (shouldPostToChat && !isDirectSuperseded()) {
               await postChatMessage(session, chatText || finalSpokenText, "text");
             }
             void postStatus(session, "listening", "Уступил слово участнику");
             return;
           }
+          pruneStaleActiveSpeakers(session);
           if (session.activeSpeakers.size === 0) {
             break;
           }
-          if (session.status !== "waiting_for_silence") {
-            void postStatus(session, "waiting_for_silence", "Жду паузу в речи коллег...");
-          }
           await sleep(80);
         }
-
-        if (!sessions.has(session.sessionId) || isHeartbeatPreempted()) return;
-        pruneStaleActiveSpeakers(session);
-        if (session.activeSpeakers.size > 0) {
-          if (shouldPostToChat) {
-            await postChatMessage(session, chatText || finalSpokenText, "text");
-          }
-          void postStatus(session, "listening", "Уступил слово участнику");
-          return;
-        }
       }
+    }
+
+    if (!sessions.has(session.sessionId)) return;
+    if (isHeartbeatPreempted()) {
+      rememberUnfinishedAttempt("preempted", finalSpokenText);
+      return;
+    }
+    if (isForceStopped() || isDirectSuperseded()) {
+      rememberUnfinishedAttempt("interrupted", finalSpokenText);
+      return;
     }
 
     const useLivekit = Boolean(pcm16 && publisher && publisher.isConnected());
@@ -1029,11 +1460,29 @@ async function deliverPoliteSpeech(input: {
       synth.audioBase64 && synth.audioBase64.length <= 3_800_000 ? synth.audioBase64 : null;
     const fallbackAudioMimeType = fallbackAudioBase64 ? synth.audioMimeType : null;
 
+    const playStartBargeIn = session.bargeInCounter;
     session.activeSpeechPriority = priority;
+    session.speechStartedAt = Date.now();
+
+    const activeAttempt: AgentSpeechAttempt = {
+      id: attemptId,
+      spokenText: finalSpokenText,
+      chatText: (chatText || spokenText || finalSpokenText).trim(),
+      priority,
+      replyToSpeaker: replyToSpeaker ?? null,
+      status: "speaking",
+      createdAt: attemptCreatedAt,
+      updatedAt: new Date().toISOString(),
+    };
+    if (!input.isAckOnly) {
+      recordAgentSpeechAttempt(session, activeAttempt);
+    }
+
     void postStatus(session, "speaking", "Озвучиваю ответ");
 
     let deliveredViaLivekit = useLivekit;
     let speakResult: { completed: boolean; durationMs: number } | null = null;
+    let wasInterruptedDuringPlayback = false;
 
     try {
       await postSpeechConnectorEvent(session, {
@@ -1049,22 +1498,17 @@ async function deliverPoliteSpeech(input: {
       });
 
       if (useLivekit && pcm16 && publisher) {
-        speakResult = await publisher.speakPcm(
-          pcm16,
-          () =>
-            session.bargeInCounter !== startBargeIn ||
-            !sessions.has(session.sessionId) ||
-            session.mode !== "active_voice" ||
-            isHeartbeatPreempted(),
-        );
-
-        const wasBargeInOrAbort =
-          session.bargeInCounter !== startBargeIn ||
+        const shouldAbortPlayback = () =>
+          session.bargeInCounter !== playStartBargeIn ||
+          session.forceStopCounter !== startForceStop ||
           !sessions.has(session.sessionId) ||
           session.mode !== "active_voice" ||
           isHeartbeatPreempted();
 
-        if (!speakResult.completed && !wasBargeInOrAbort) {
+        speakResult = await publisher.speakPcm(pcm16, shouldAbortPlayback);
+        wasInterruptedDuringPlayback = shouldAbortPlayback();
+
+        if (!speakResult.completed && !wasInterruptedDuringPlayback) {
           console.warn(
             `[plushkin:lk-audio] WebRTC speakPcm failed without barge-in for session=${session.sessionId.slice(0, 8)} — falling back to Socket.IO audioBase64`,
           );
@@ -1086,6 +1530,21 @@ async function deliverPoliteSpeech(input: {
           });
         }
 
+        if (!input.isAckOnly) {
+          if (wasInterruptedDuringPlayback) {
+            recordAgentSpeechAttempt(session, {
+              ...activeAttempt,
+              status: isHeartbeatPreempted() ? "preempted" : "interrupted",
+              interruptedBy: session.lastBargeInBy,
+            });
+          } else {
+            recordAgentSpeechAttempt(session, {
+              ...activeAttempt,
+              status: "completed",
+            });
+          }
+        }
+
         if (session.speakingDoneTimer) {
           clearTimeout(session.speakingDoneTimer);
           session.speakingDoneTimer = undefined;
@@ -1097,6 +1556,16 @@ async function deliverPoliteSpeech(input: {
         const estMs = Math.min(8000, Math.max(1200, finalSpokenText.length * 45));
         if (session.speakingDoneTimer) clearTimeout(session.speakingDoneTimer);
         session.speakingDoneTimer = setTimeout(() => {
+          const wasBargeIn =
+            session.bargeInCounter !== playStartBargeIn ||
+            session.forceStopCounter !== startForceStop;
+          if (!input.isAckOnly && session.activeSpeechAttempt?.id === activeAttempt.id) {
+            recordAgentSpeechAttempt(session, {
+              ...activeAttempt,
+              status: wasBargeIn ? "interrupted" : "completed",
+              interruptedBy: wasBargeIn ? session.lastBargeInBy : null,
+            });
+          }
           if (sessions.has(session.sessionId) && session.status === "speaking") {
             void postStatus(session, "listening", "Слушаю участников");
           }
@@ -1113,6 +1582,7 @@ async function deliverPoliteSpeech(input: {
     if (
       replyToSpeakerKey &&
       spokenText.trim().endsWith("?") &&
+      !wasInterruptedDuringPlayback &&
       (!speakResult || speakResult.completed)
     ) {
       session.followUpSpeakers.set(replyToSpeakerKey, Date.now() + FOLLOW_UP_TTL_MS);
@@ -1151,6 +1621,7 @@ async function runAgentTurnWithTools(input: {
   canSearchTranscript?: boolean;
   skipToolProgress?: boolean;
   maxTokens?: number;
+  abortSignal?: AbortSignal;
 }): Promise<{ spokenText: string; chatText: string; postedToChat: boolean; meetingEnded: boolean }> {
   const { session, cfg, systemPrompt, userPrompt, speakerTier, isHeartbeat } = input;
   const tools = getEnabledToolDefinitions(cfg, {
@@ -1177,8 +1648,18 @@ async function runAgentTurnWithTools(input: {
       tools,
       maxTokens: input.maxTokens ?? 350,
       timeoutMs: 16_000,
+      abortSignal: input.abortSignal,
       preferFastModel: true,
       speakerTier,
+      usageContext: {
+        operation: input.isChatMention
+          ? "chat_mention"
+          : input.isHeartbeat
+            ? "heartbeat"
+            : "voice_command",
+        callSessionId: session?.meetingId ?? null,
+        conversationId: input.conversationId,
+      },
     });
 
     if (completion.toolCalls.length === 0) {
@@ -1260,8 +1741,18 @@ async function runAgentTurnWithTools(input: {
     messages,
     maxTokens: input.maxTokens ?? 350,
     timeoutMs: 16_000,
+    abortSignal: input.abortSignal,
     preferFastModel: true,
     speakerTier,
+    usageContext: {
+      operation: input.isChatMention
+        ? "chat_mention"
+        : input.isHeartbeat
+          ? "heartbeat"
+          : "voice_command",
+      callSessionId: session?.meetingId ?? null,
+      conversationId: input.conversationId,
+    },
   });
 
   const answer = finalCompletion.content || "Выполнил.";
@@ -1301,18 +1792,68 @@ async function handleDirectWakeCommand(
   speakerTier: SpeakerPrivilegeTier,
 ): Promise<void> {
   if (session.mode !== "active_voice") return;
+
+  // Priority-1 direct command ALWAYS preempts any running Heartbeat LLM or speech immediately
+  preemptHeartbeatForDirect(session);
+
+  // Explicit stop-only voice command ("Плюшкин, стоп/тихо/подожди") yields immediately
+  // without calling LLM and WITHOUT overwriting lastInterruptedSpeech memory!
+  if (isExplicitStopOnlyCommand(commandText)) {
+    session.forceStopCounter += 1;
+    session.bargeInCounter += 1;
+    session.lastBargeInBy = utterance.speakerName || null;
+    session.directQueue = [];
+    if (session.activeSpeechAttempt) {
+      recordAgentSpeechAttempt(session, {
+        ...session.activeSpeechAttempt,
+        status: "interrupted",
+        interruptedBy: utterance.speakerName || null,
+      });
+    }
+    session.livekitPublisher?.stopSpeaking();
+    if (session.speakingDoneTimer) {
+      clearTimeout(session.speakingDoneTimer);
+      session.speakingDoneTimer = undefined;
+    }
+    void postStatus(session, "listening", "Понял, уступаю слово");
+    return;
+  }
+
   if (session.isProcessingDirect) {
-    if (session.directQueue.length < 10) {
+    const incomingSpeakerKey = getSpeakerKey(utterance);
+    // If an older direct turn is already speaking and a brand-new Priority-1 wake command arrived,
+    // gracefully cut off the old speech (preserving it in lastInterruptedSpeech) so the new request answers fast.
+    if (session.activeSpeechPriority === "direct") {
+      session.bargeInCounter += 1;
+      session.lastBargeInBy = utterance.speakerName || null;
+      if (session.activeSpeechAttempt) {
+        recordAgentSpeechAttempt(session, {
+          ...session.activeSpeechAttempt,
+          status: "interrupted",
+          interruptedBy: utterance.speakerName || null,
+        });
+      }
+      session.livekitPublisher?.stopSpeaking();
+    }
+
+    // Coalesce duplicate/back-to-back queued commands from the same speaker and cap queue size
+    // so Plushkin never chokes on a backlog of stale commands.
+    const existingIdx = session.directQueue.findIndex(
+      (item) => getSpeakerKey(item.utterance) === incomingSpeakerKey,
+    );
+    if (existingIdx >= 0) {
+      session.directQueue[existingIdx] = { utterance, commandText };
+    } else {
+      if (session.directQueue.length >= MAX_DIRECT_QUEUE_SIZE) {
+        session.directQueue.shift();
+      }
       session.directQueue.push({ utterance, commandText });
     }
     return;
   }
+
   session.isProcessingDirect = true;
   session.directTurnGen += 1;
-  session.heartbeatSpeechGen += 1;
-  if (session.activeSpeechPriority === "heartbeat") {
-    session.livekitPublisher?.stopSpeaking();
-  }
   const turnStartMs = Date.now();
 
   try {
@@ -1320,19 +1861,37 @@ async function handleDirectWakeCommand(
     // Non-blocking status push so LLM call starts immediately
     void postStatus(session, "thinking", `Обрабатываю запрос от ${utterance.speakerName}`);
 
-    const recentContext = session.transcriptBuffer
-      .slice(-10)
-      .map((u) => `${u.speakerName}: ${u.text}`)
-      .join("\n");
+    const recentDialogue = buildUnifiedDialogueContext(session, cfg.agentName, {
+      maxItems: MAX_DIRECT_CONTEXT_ENTRIES,
+      maxChars: MAX_DIRECT_CONTEXT_CHARS,
+    });
+    const interruptedMemoryBlock = formatInterruptedMemoryBlock(session);
+
+    const insightsLines: string[] = [];
+    if (session.insights.decisions.length > 0) {
+      insightsLines.push(`Решения: ${session.insights.decisions.slice(-4).join("; ")}`);
+    }
+    if (session.insights.actionItems.length > 0) {
+      insightsLines.push(
+        `Задачи: ${session.insights.actionItems
+          .slice(-4)
+          .map((a) => (a.assigneeName ? `${a.text} (${a.assigneeName})` : a.text))
+          .join("; ")}`,
+      );
+    }
+    if (session.insights.openQuestions.length > 0) {
+      insightsLines.push(`Открытые вопросы: ${session.insights.openQuestions.slice(-3).join("; ")}`);
+    }
 
     const glossaryBlock = formatGlossaryForPrompt(cfg.glossary);
     const systemPrompt = [
       `Ты — ${cfg.agentName}, живой, дружелюбный и остроумный корпоративный ИИ-участник на голосовой встрече.`,
       "Отвечай как живой коллега в разговоре: естественно, тепло и предельно кратко (1-2 коротких предложения для озвучки).",
-      "СТРОГИЕ ПРАВИЛА РЕЧИ:",
+      "СТРОГИЕ ПРАВИЛА РЕЧИ И КОНТЕКСТА:",
       "- НИКОГДА не перечисляй список своих возможностей или команд, если тебя прямо не спросили «что ты умеешь?».",
       "- НИКОГДА не используй в устном ответе Markdown (*, **, #, ```), эмодзи, скобки, кавычки-ёлочки, ссылки URL или технические ID — текст сразу пойдёт в голосовой синтезатор.",
       "- Не повторяй фразу пользователя дословно («Вы сказали...»). Сразу отвечай по делу или делай действие.",
+      "- Ты помнишь ход встречи и всё, что сам говорил или пытался сказать до перебивания. Если тебя просят «повтори», «договори» или спрашивают «что ты хотел сказать?» — сразу повтори или договори суть своей перебитой/последней реплики, НЕ говори, что ничего не пытался сказать.",
       buildSecurityPromptForTier(speakerTier),
       glossaryBlock,
       cfg.systemPromptExtra || "",
@@ -1341,8 +1900,10 @@ async function handleDirectWakeCommand(
       .join("\n");
 
     const userPrompt = [
-      session.rollingSummary ? `Контекст встречи:\n${session.rollingSummary}\n` : "",
-      recentContext ? `Последние реплики:\n${recentContext}\n` : "",
+      session.rollingSummary ? `Контекст встречи (саммари):\n${session.rollingSummary.slice(0, 1_500)}\n` : "",
+      insightsLines.length > 0 ? `Ключевые итоги на сейчас:\n${insightsLines.join("\n")}\n` : "",
+      recentDialogue ? `Последние реплики диалога (включая твои собственные):\n${recentDialogue}\n` : "",
+      interruptedMemoryBlock ? `${interruptedMemoryBlock}\n` : "",
       `К тебе напрямую обратился(ась) ${utterance.speakerName}: "${commandText}"`,
     ]
       .filter(Boolean)
@@ -1439,11 +2000,11 @@ async function runHeartbeatTick(
 
   session.isProcessingHeartbeat = true;
   const hbStartDirectGen = session.directTurnGen;
+  const abortController = new AbortController();
+  session.heartbeatAbortController = abortController;
 
   try {
     const cfg = await getPlushkinConfig();
-    session.heartbeatTick++;
-    session.lastHeartbeatProcessedIndex = Math.min(snapshotLen, session.transcriptBuffer.length);
 
     // Determine requester context from the most recent verified non-external utterance;
     // if ALL utterances are external (or none verified), fall back strictly to speakerTier="external".
@@ -1467,15 +2028,27 @@ async function runHeartbeatTick(
           transcriptBuffer: session.transcriptBuffer,
         };
 
-    const newLines = newUtterances
-      .map((u) => `[${u.startedAt.slice(11, 19)}] ${u.speakerName}: ${u.text}`)
+    // Compact, deduplicate, and bound the heartbeat batch so Plushkin NEVER chokes on large history bursts
+    const newLines = compactUtterancesForPrompt(newUtterances, {
+      maxItems: MAX_HEARTBEAT_UTTERANCES_PER_TICK,
+      maxChars: MAX_HEARTBEAT_CONTEXT_CHARS,
+      includeTimestamp: true,
+    });
+    if (!newLines) {
+      session.lastHeartbeatProcessedIndex = Math.min(snapshotLen, session.transcriptBuffer.length);
+      return;
+    }
+
+    const recentAgentNote = session.recentAgentTurns
+      .slice(-3)
+      .map((t) => `- ${cfg.agentName} (${t.status}): ${t.spokenText.slice(0, 180)}`)
       .join("\n");
 
     const glossaryBlock = formatGlossaryForPrompt(cfg.glossary);
     const hbPrompt = [
       `Ты — ${cfg.agentName}, фоновый аналитик на живой корпоративной встрече.`,
       "Твоя задача раз в 20-30 секунд:",
-      "1) Обновить краткое саммари встречи (updatedSummary) и выделить структурированные инсайты из новых реплик: принятые решения (decisions), задачи/action items (actionItems) и открытые вопросы (openQuestions).",
+      "1) Обновить краткое саммари встречи (updatedSummary, сохраняя ключевой контекст предыдущего саммари!) и выделить структурированные инсайты из новых реплик: принятые решения (decisions), задачи/action items (actionItems) и открытые вопросы (openQuestions).",
       "2) Решить, НУЖНО ли тебе вмешаться. По умолчанию отвечай decision='silent'!",
       hbSpeakerTier === "external"
         ? "ВАЖНО: сейчас говорят только внешние гости. Корпоративные действия (Jira/Confluence/LSM.Comms) ЗАПРЕЩЕНЫ, ставь decision='silent'."
@@ -1490,12 +2063,13 @@ async function runHeartbeatTick(
 
     const userMsg = [
       session.rollingSummary
-        ? `Предыдущее саммари:\n${session.rollingSummary}\n`
+        ? `Предыдущее саммари:\n${session.rollingSummary.slice(0, 1_800)}\n`
         : "Предыдущее саммари: встреча только началась.\n",
       session.insights.decisions.length > 0
         ? `Уже зафиксированные решения:\n${session.insights.decisions.slice(-6).map((d) => `- ${d}`).join("\n")}\n`
         : "",
-      `Новые реплики за последние ${cfg.heartbeatIntervalSec} сек:\n${newLines}`,
+      recentAgentNote ? `Твои недавние реплики:\n${recentAgentNote}\n` : "",
+      `Новые реплики за последние ${cfg.heartbeatIntervalSec} сек (сжато, всего ${newUtterances.length}):\n${newLines}`,
     ]
       .filter(Boolean)
       .join("\n");
@@ -1509,9 +2083,23 @@ async function runHeartbeatTick(
       jsonMode: true,
       maxTokens: 600,
       timeoutMs: 16_000,
+      abortSignal: abortController.signal,
       preferFastModel: true,
       speakerTier: hbSpeakerTier,
+      usageContext: {
+        operation: "heartbeat",
+        callSessionId: session.meetingId,
+        conversationId: session.conversationId,
+      },
     });
+
+    if (abortController.signal.aborted || !sessions.has(session.sessionId)) {
+      return;
+    }
+
+    // Advance heartbeat cursor ONLY after LLM succeeds (never drop utterances on abort/error!)
+    session.heartbeatTick++;
+    session.lastHeartbeatProcessedIndex = Math.min(snapshotLen, session.transcriptBuffer.length);
 
     let parsed: {
       updatedSummary?: string;
@@ -1539,7 +2127,11 @@ async function runHeartbeatTick(
     }
 
     if (parsed.updatedSummary && parsed.updatedSummary.trim().length > 0) {
-      session.rollingSummary = parsed.updatedSummary.trim().slice(0, 3000);
+      const candidateSummary = parsed.updatedSummary.trim().slice(0, 3000);
+      // Guard against an empty/generic placeholder wiping out a rich existing summary
+      if (candidateSummary.length >= 12 || !session.rollingSummary) {
+        session.rollingSummary = candidateSummary;
+      }
     }
 
     const insightsChanged = mergeSessionInsights(session, {
@@ -1586,7 +2178,11 @@ async function runHeartbeatTick(
     });
 
     if (shouldIntervene) {
-      if (session.directTurnGen !== hbStartDirectGen || session.isProcessingDirect) {
+      if (
+        abortController.signal.aborted ||
+        session.directTurnGen !== hbStartDirectGen ||
+        session.isProcessingDirect
+      ) {
         return;
       }
 
@@ -1609,10 +2205,15 @@ async function runHeartbeatTick(
           conversationId: session.conversationId,
           sessionId: session.sessionId,
           isHeartbeat: true,
+          abortSignal: abortController.signal,
           maxTokens: 350,
         });
 
-        if (session.directTurnGen !== hbStartDirectGen || session.isProcessingDirect) {
+        if (
+          abortController.signal.aborted ||
+          session.directTurnGen !== hbStartDirectGen ||
+          session.isProcessingDirect
+        ) {
           if (!postedToChat && chatText) {
             await postChatMessage(session, chatText, "text");
           }
@@ -1638,8 +2239,13 @@ async function runHeartbeatTick(
       }
     }
   } catch (err) {
-    console.error("[plushkin:heartbeat] Tick error:", err);
+    if (!abortController.signal.aborted) {
+      console.error("[plushkin:heartbeat] Tick error:", err);
+    }
   } finally {
+    if (session.heartbeatAbortController === abortController) {
+      session.heartbeatAbortController = null;
+    }
     session.isProcessingHeartbeat = false;
   }
 }
@@ -1676,18 +2282,27 @@ export async function handleSessionRequested(
     status: "joining",
     createdAt: Date.now(),
     transcriptBuffer: [],
+    ingestedUtteranceIds: new Set<string>(),
     lastHeartbeatProcessedIndex: 0,
     rollingSummary: "",
     insights: createEmptyInsights(),
     heartbeatTick: 0,
     toolCallsCount: 0,
+    recentAgentTurns: [],
+    activeSpeechAttempt: null,
+    lastInterruptedSpeech: null,
+    lastSpokenSpeech: null,
     activeSpeakers: new Set<string>(),
     lastSpeakerSilenceAt: Date.now() - 2_000,
     lastFloorUpdateAt: Date.now(),
+    speechStartedAt: 0,
     bargeInCounter: 0,
+    forceStopCounter: 0,
+    lastBargeInBy: null,
     isProcessingDirect: false,
     directQueue: [],
     isProcessingHeartbeat: false,
+    heartbeatAbortController: null,
     speechTail: Promise.resolve(),
     activeSpeechPriority: null,
     heartbeatSpeechGen: 0,
@@ -1728,6 +2343,29 @@ export async function handleSessionRequested(
   return session;
 }
 
+/**
+ * Passive ingestion for batched normal (non-wake-word) utterances.
+ * Normal utterances NEVER trigger immediate LLM/TTS turns — they are buffered
+ * cleanly and processed exclusively via Heartbeat ticks.
+ */
+export async function handleTranscriptBatch(
+  payload: AgentTranscriptUtteranceBatchWebhook,
+): Promise<void> {
+  if (!Array.isArray(payload.utterances) || payload.utterances.length === 0) {
+    return;
+  }
+  let session = sessions.get(payload.sessionId);
+  if (!session) {
+    session = (await rehydrateSession(payload.sessionId)) ?? undefined;
+    if (!session) return;
+  }
+
+  const cfg = await getPlushkinConfig();
+  for (const utt of payload.utterances) {
+    appendTranscriptUtterance(session, utt, cfg.glossary);
+  }
+}
+
 export async function handleTranscriptUtterance(
   payload: AgentTranscriptUtteranceWebhook,
 ): Promise<void> {
@@ -1738,36 +2376,21 @@ export async function handleTranscriptUtterance(
   }
 
   const cfg = await getPlushkinConfig();
-  const u = payload.utterance;
-  const speakerTier = resolveSpeakerTier(u, payload.speakerTier);
-  const normalizedText = cfg.glossary?.length
-    ? applyGlossaryToTranscript(u.text, cfg.glossary)
-    : u.text;
-  const enrichedUtterance: TranscriptUtteranceDTO = {
-    ...u,
-    text: normalizedText,
-    speakerTier,
-  };
 
-  session.transcriptBuffer.push(enrichedUtterance);
-  if (session.transcriptBuffer.length > 500) {
-    const trimmed = session.transcriptBuffer.length - 500;
-    session.transcriptBuffer.splice(0, trimmed);
-    session.lastHeartbeatProcessedIndex = Math.max(0, session.lastHeartbeatProcessedIndex - trimmed);
-  }
-
-  // A finalized VAD utterance means this speaker just paused; clear them from activeSpeakers
-  // so stale LiveKit floor events don't delay Plushkin's direct reply.
-  if (
-    enrichedUtterance.isFinal !== false &&
-    enrichedUtterance.speakerIdentity &&
-    session.activeSpeakers.has(enrichedUtterance.speakerIdentity)
-  ) {
-    session.activeSpeakers.delete(enrichedUtterance.speakerIdentity);
-    if (session.activeSpeakers.size === 0) {
-      session.lastSpeakerSilenceAt = Date.now();
+  // First passively ingest any normal utterances buffered right before this Priority-1 direct command
+  if (Array.isArray(payload.contextUtterances) && payload.contextUtterances.length > 0) {
+    for (const ctxUtt of payload.contextUtterances) {
+      appendTranscriptUtterance(session, ctxUtt, cfg.glossary);
     }
   }
+
+  const enrichedUtterance = appendTranscriptUtterance(
+    session,
+    payload.utterance,
+    cfg.glossary,
+    payload.speakerTier,
+  );
+  const speakerTier = resolveSpeakerTier(enrichedUtterance, payload.speakerTier);
 
   if (session.mode !== "active_voice") {
     return;
@@ -1799,8 +2422,9 @@ export async function handleTranscriptUtterance(
     }
   }
 
-  // 2. Detect wake word (exact + fuzzy phonetic match)
+  // 2. Priority-1 wake word detection (exact + fuzzy phonetic match)
   if (localWake.matched && localWake.isBareWakeWord && !isManualForced) {
+    preemptHeartbeatForDirect(session);
     const timer = setTimeout(() => {
       session!.pendingBareWake.delete(speakerKey);
       if (!sessions.has(session!.sessionId)) return;
@@ -1811,6 +2435,7 @@ export async function handleTranscriptUtterance(
         spokenText: "Да, слушаю!",
         alsoPostToChat: false,
         priority: "direct",
+        isAckOnly: true,
         replyToSpeaker: enrichedUtterance.speakerName,
         replyToSpeakerKey: speakerKey,
       });
@@ -1832,7 +2457,7 @@ export async function handleTranscriptUtterance(
     return;
   }
 
-  // 3. Follow-up window: speaker replies right after "Да, слушаю!" or a question from Plushkin
+  // 3. Follow-up window: speaker replies right after "Да, слушаю!" or a direct question from Plushkin
   const followUpUntil = session.followUpSpeakers.get(speakerKey);
   if (followUpUntil && Date.now() <= followUpUntil && enrichedUtterance.text.trim().length >= 2) {
     session.followUpSpeakers.delete(speakerKey);
@@ -1840,6 +2465,7 @@ export async function handleTranscriptUtterance(
   } else if (followUpUntil) {
     session.followUpSpeakers.delete(speakerKey);
   }
+  // All other ordinary utterances stay in transcriptBuffer and are processed strictly by Heartbeat!
 }
 
 export async function handleFloorUpdated(payload: AgentFloorUpdateWebhook): Promise<void> {
@@ -1849,23 +2475,61 @@ export async function handleFloorUpdated(payload: AgentFloorUpdateWebhook): Prom
     if (!session) return;
   }
 
+  const now = Date.now();
   const prevSize = session.activeSpeakers.size;
   session.activeSpeakers = new Set(payload.speakingIdentities);
-  session.lastFloorUpdateAt = Date.now();
+  session.lastFloorUpdateAt = now;
 
   if (session.activeSpeakers.size === 0 && prevSize > 0) {
-    session.lastSpeakerSilenceAt = Date.now();
+    session.lastSpeakerSilenceAt = now;
   }
-  if (payload.bargeIn) {
-    session.bargeInCounter++;
-    session.livekitPublisher?.stopSpeaking();
-    if (session.status === "speaking" || session.status === "waiting_for_silence") {
-      void postStatus(
-        session,
-        "listening",
-        payload.bargeInBy ? `Уступил слово (${payload.bargeInBy})` : "Уступил слово",
-      );
+
+  if (!payload.bargeIn) {
+    return;
+  }
+
+  const isForced = payload.force === true;
+  if (!isForced) {
+    // Non-forced automatic voice barge-in ONLY applies while Plushkin is actually speaking,
+    // and only after the initial echo/onset grace window has elapsed!
+    if (session.status !== "speaking") {
+      return;
     }
+    const graceMs =
+      session.activeSpeechPriority === "heartbeat"
+        ? HEARTBEAT_BARGE_IN_GRACE_MS
+        : DIRECT_BARGE_IN_GRACE_MS;
+    if (session.speechStartedAt > 0 && now - session.speechStartedAt < graceMs) {
+      return;
+    }
+  } else {
+    session.forceStopCounter++;
+  }
+
+  session.bargeInCounter++;
+  session.lastBargeInBy = payload.bargeInBy ?? null;
+
+  // Preserve the interrupted speech attempt in session memory immediately
+  // (works for both LiveKit WebRTC playback AND Socket.IO/browser TTS fallback!)
+  if (session.activeSpeechAttempt) {
+    recordAgentSpeechAttempt(session, {
+      ...session.activeSpeechAttempt,
+      status: "interrupted",
+      interruptedBy: payload.bargeInBy ?? null,
+    });
+  }
+
+  session.livekitPublisher?.stopSpeaking();
+  if (session.speakingDoneTimer) {
+    clearTimeout(session.speakingDoneTimer);
+    session.speakingDoneTimer = undefined;
+  }
+  if (session.status === "speaking" || (isForced && session.status === "waiting_for_silence")) {
+    void postStatus(
+      session,
+      "listening",
+      payload.bargeInBy ? `Уступил слово (${payload.bargeInBy})` : "Уступил слово",
+    );
   }
 }
 
@@ -2036,6 +2700,11 @@ export async function generateSessionCatchUp(
       maxTokens: 700,
       timeoutMs: 14_000,
       preferFastModel: true,
+      usageContext: {
+        operation: "catch_up",
+        callSessionId: session.meetingId,
+        conversationId: session.conversationId,
+      },
     });
 
     const cleaned = completion.content.replace(/^```json\s*|\s*```$/gi, "").trim();

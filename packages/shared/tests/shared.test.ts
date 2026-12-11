@@ -22,6 +22,15 @@ import {
   zonedPartsToUtcDate,
 } from "../src/recurrence.js";
 import {
+  estimateLlmCostMicroUsd,
+  estimateSttCostMicroUsd,
+  estimateTtsCostMicroUsd,
+  isLocalOrPrivateEndpoint,
+  microUsdToUsd,
+} from "../src/ai-pricing.js";
+import { FloorBargeInTracker, isExplicitStopOnlyCommand } from "../src/barge-in.js";
+import {
+  connectorReportAiUsageSchema,
   createMeetingSchema,
   createPollSchema,
   registerAgentSchema,
@@ -502,4 +511,190 @@ test("tts-voices & schemas: voice catalog inference and Zod validation", () => {
     true,
   );
   assert.equal(updateAiAgentConfigSchema.safeParse({ ttsSpeed: 5.0 }).success, false);
+});
+
+test("ai-pricing & usage schema: local vs cloud cost calculation and validation", () => {
+  assert.equal(isLocalOrPrivateEndpoint("http://localhost:11434/v1"), true);
+  assert.equal(isLocalOrPrivateEndpoint("http://192.168.1.50:8000/v1"), true);
+  assert.equal(isLocalOrPrivateEndpoint("http://vllm:8000/v1"), true);
+  assert.equal(isLocalOrPrivateEndpoint("https://api.modelproxy.org/v1"), false);
+  assert.equal(isLocalOrPrivateEndpoint("https://openrouter.ai/api/v1"), false);
+
+  // Local heuristic & self-hosted Ollama must be free
+  assert.deepEqual(
+    estimateLlmCostMicroUsd({
+      provider: "local_heuristic",
+      model: "builtin-ru-v2",
+      inputTokens: 1000,
+      outputTokens: 500,
+    }),
+    { costMicroUsd: 0, costSource: "free" },
+  );
+  assert.deepEqual(
+    estimateLlmCostMicroUsd({
+      provider: "openai_compatible",
+      model: "qwen2.5:7b",
+      baseUrl: "http://localhost:11434/v1",
+      inputTokens: 5000,
+      outputTokens: 1000,
+    }),
+    { costMicroUsd: 0, costSource: "free" },
+  );
+
+  // Provider-supplied billing cost takes precedence
+  assert.deepEqual(
+    estimateLlmCostMicroUsd({
+      provider: "openrouter",
+      model: "openai/gpt-4o-mini",
+      inputTokens: 1000,
+      outputTokens: 200,
+      providerCostUsd: 0.001234,
+    }),
+    { costMicroUsd: 1234, costSource: "provider" },
+  );
+
+  // Cloud estimated pricing (gpt-4o-mini: $0.15/1M in, $0.60/1M out)
+  const est = estimateLlmCostMicroUsd({
+    provider: "openai_compatible",
+    model: "gpt-4o-mini",
+    baseUrl: "https://api.openai.com/v1",
+    inputTokens: 1_000_000,
+    outputTokens: 1_000_000,
+  });
+  assert.equal(est.costSource, "estimated");
+  assert.equal(microUsdToUsd(est.costMicroUsd), 0.75);
+
+  // STT local vs cloud
+  assert.deepEqual(
+    estimateSttCostMicroUsd({
+      engine: "gigaam_onnx",
+      model: "gigaam-v3-e2e-ctc",
+      audioDurationMs: 60_000,
+    }),
+    { costMicroUsd: 0, costSource: "free" },
+  );
+  const sttCloud = estimateSttCostMicroUsd({
+    engine: "openai_compatible",
+    model: "whisper-1",
+    baseUrl: "https://api.openai.com/v1",
+    audioDurationMs: 60_000,
+  });
+  assert.equal(sttCloud.costSource, "estimated");
+  assert.equal(microUsdToUsd(sttCloud.costMicroUsd), 0.006);
+
+  // TTS local vs cloud
+  assert.deepEqual(
+    estimateTtsCostMicroUsd({
+      engine: "teratts_v2",
+      model: "ru_m5",
+      charactersCount: 500,
+    }),
+    { costMicroUsd: 0, costSource: "free" },
+  );
+  const ttsCloud = estimateTtsCostMicroUsd({
+    engine: "openai_compatible",
+    model: "tts-1",
+    baseUrl: "https://api.openai.com/v1",
+    charactersCount: 1_000_000,
+  });
+  assert.equal(ttsCloud.costSource, "estimated");
+  assert.equal(microUsdToUsd(ttsCloud.costMicroUsd), 15);
+
+  // Usage payload validation
+  const parsed = connectorReportAiUsageSchema.safeParse({
+    serviceType: "llm",
+    operation: "voice_command",
+    provider: "modelproxy",
+    model: "gpt-5.6-luna",
+    inputTokens: 1200,
+    outputTokens: 300,
+    totalTokens: 1500,
+    latencyMs: 640,
+    costMicroUsd: 600,
+    costSource: "estimated",
+  });
+  assert.equal(parsed.success, true);
+});
+
+test("barge-in: FloorBargeInTracker ignores brief noise/echo and requires sustained speech", () => {
+  const tracker = new FloorBargeInTracker({
+    directGraceMs: 1200,
+    directHoldMs: 1500,
+    heartbeatGraceMs: 700,
+    heartbeatHoldMs: 900,
+    briefPauseToleranceMs: 350,
+    minAudioLevel: 0.14,
+  });
+
+  const directPlayback = { isPlaying: true, priority: "direct" as const, startedAtMs: 10_000 };
+
+  // 1. Inside echo/onset grace window (first 1200ms) -> never triggers barge-in
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.5 }], directPlayback, 10_500).shouldBargeIn,
+    false,
+  );
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.5 }], directPlayback, 11_100).shouldBargeIn,
+    false,
+  );
+
+  // 2. Quiet speaker bleed below minAudioLevel -> ignored
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.08 }], directPlayback, 11_500).shouldBargeIn,
+    false,
+  );
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.09 }], directPlayback, 14_000).shouldBargeIn,
+    false,
+  );
+
+  // 3. Brief cough / "угу" lasting 800ms after grace window -> ignored
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.4 }], directPlayback, 11_300).shouldBargeIn,
+    false,
+  );
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.4 }], directPlayback, 12_100).shouldBargeIn,
+    false,
+  );
+  // Silence for 500ms (> 350ms tolerance) resets the hold timer
+  assert.equal(tracker.evaluate([], directPlayback, 12_600).shouldBargeIn, false);
+
+  // 4. Sustained speech >= 1500ms (with a brief 200ms breath pause) -> confirms barge-in ONCE
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.45 }], directPlayback, 13_000).shouldBargeIn,
+    false,
+  );
+  assert.equal(tracker.evaluate([], directPlayback, 13_200).shouldBargeIn, false); // brief pause <= 350ms
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.45 }], directPlayback, 14_400).shouldBargeIn,
+    false,
+  );
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.45 }], directPlayback, 14_550).shouldBargeIn,
+    true,
+  );
+  // Already triggered for this playback -> must not double-fire
+  assert.equal(
+    tracker.evaluate([{ identity: "user:1", audioLevel: 0.45 }], directPlayback, 16_500).shouldBargeIn,
+    false,
+  );
+
+  // 5. Heartbeat speech yields faster (700ms grace + 900ms hold)
+  const hbPlayback = { isPlaying: true, priority: "heartbeat" as const, startedAtMs: 20_000 };
+  assert.equal(
+    tracker.evaluate([{ identity: "user:2" }], hbPlayback, 20_750).shouldBargeIn,
+    false,
+  );
+  assert.equal(
+    tracker.evaluate([{ identity: "user:2" }], hbPlayback, 21_700).shouldBargeIn,
+    true,
+  );
+
+  // 6. Explicit stop-only command detection
+  assert.equal(isExplicitStopOnlyCommand("стоп"), true);
+  assert.equal(isExplicitStopOnlyCommand("пожалуйста, тихо!"), true);
+  assert.equal(isExplicitStopOnlyCommand("подожди секунду"), true);
+  assert.equal(isExplicitStopOnlyCommand("подожди, повтори что ты хотел сказать"), false);
+  assert.equal(isExplicitStopOnlyCommand("создай задачу в Jira"), false);
 });

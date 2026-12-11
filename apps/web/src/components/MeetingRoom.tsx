@@ -80,6 +80,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  FloorBargeInTracker,
   detectWakeWord,
   findTtsVoicePreset,
   type AgentHeartbeatEventDTO,
@@ -89,6 +90,7 @@ import {
   type AgentToolProgressEventDTO,
   type CallInviteDTO,
   type ClientSttMode,
+  type FloorSpeakerSample,
   type JoinMeetingResponse,
   type LobbyRequestDTO,
   type MeetingAiInsightsDTO,
@@ -2048,7 +2050,7 @@ function MeetingWorkspace({
         }
       >
         {/* Верхняя панель (minimalist header matching reference) */}
-        <header className="lsm-cinema-dark flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 bg-[#18191B] px-3 sm:px-5 overflow-hidden">
+        <header className="lsm-cinema-dark relative z-30 flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-3 bg-[#18191B] px-3 sm:px-5">
           {/* Левая часть: свернуть + иконка встречи + название + статусные бейджи */}
           <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5 overflow-hidden">
             {canMinimize && onMinimize && (
@@ -2324,7 +2326,7 @@ function MeetingWorkspace({
               {!recordingActive && recordingMenuOpen && (
                 <div
                   data-testid="recording-mode-menu"
-                  className="absolute right-0 top-11 z-40 w-64 rounded-xl border border-white/12 bg-[#1e2229]/95 p-2 shadow-2xl backdrop-blur-xl"
+                  className="animate-lsm-popover absolute right-0 top-11 z-50 w-64 max-w-[calc(100vw-1rem)] rounded-xl border border-white/12 bg-[#1e2229]/95 p-2 shadow-2xl backdrop-blur-xl"
                 >
                   <div className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                     Серверная запись встречи
@@ -4613,35 +4615,66 @@ export function MeetingRoom({
     };
   }, [room]);
 
-  // Floor Control + Barge-in: сообщаем Плюшкину, когда люди говорят, и мгновенно уступаем слово
+  // Floor Control + устойчивый Barge-in: сообщаем Плюшкину, кто говорит,
+  // и уступаем слово только при устойчивой речи (после grace-окна), а не от случайного шума/эха
   useEffect(() => {
     let lastSentKey = "";
     let lastSentIdentities: string[] = [];
+    const bargeInTracker = new FloorBargeInTracker();
+    let bargeInPollTimer: number | null = null;
 
-    const readCurrentHumanSpeakers = (speakers?: Participant[]): string[] => {
+    const clearBargeInPoll = () => {
+      if (bargeInPollTimer !== null) {
+        window.clearTimeout(bargeInPollTimer);
+        bargeInPollTimer = null;
+      }
+    };
+
+    const readCurrentHumanSpeakerSamples = (speakers?: Participant[]): FloorSpeakerSample[] => {
       const list = speakers ?? room.activeSpeakers ?? [];
       const localId = room.localParticipant.identity;
       const localMicEnabled = room.localParticipant.isMicrophoneEnabled;
       return list
-        .map((p) => p.identity)
-        .filter((id) => !id.startsWith("agent:") && (localMicEnabled || id !== localId));
+        .filter((p) => !p.identity.startsWith("agent:") && (localMicEnabled || p.identity !== localId))
+        .map((p) => ({
+          identity: p.identity,
+          audioLevel: typeof p.audioLevel === "number" ? p.audioLevel : undefined,
+        }));
     };
 
-    const sendFloor = (humanIdentities: string[], force = false) => {
-      const isPlaying = audioPlayerRef.current?.getIsPlaying() ?? false;
-      const bargeIn = isPlaying && humanIdentities.length > 0;
-
-      if (bargeIn) {
-        audioPlayerRef.current?.stop();
-      }
-
+    const sendFloor = (samples: FloorSpeakerSample[], force = false) => {
       if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") {
+        clearBargeInPoll();
+        bargeInTracker.reset();
         lastSentIdentities = [];
         lastSentKey = "";
         return;
       }
 
-      const sorted = humanIdentities.slice().sort();
+      const playback = audioPlayerRef.current?.getPlaybackState() ?? {
+        isPlaying: false,
+        priority: null,
+        startedAtMs: 0,
+      };
+      const evalRes = bargeInTracker.evaluate(samples, playback, Date.now());
+      const bargeIn = evalRes.shouldBargeIn;
+
+      if (bargeIn) {
+        clearBargeInPoll();
+        audioPlayerRef.current?.stop();
+      } else if (playback.isPlaying && evalRes.eligibleSpeakers.length > 0) {
+        // Re-check sustained speech in 200ms while a human keeps speaking over Plushkin
+        if (bargeInPollTimer === null) {
+          bargeInPollTimer = window.setTimeout(() => {
+            bargeInPollTimer = null;
+            sendFloor(readCurrentHumanSpeakerSamples(), false);
+          }, 200);
+        }
+      } else if (!playback.isPlaying) {
+        clearBargeInPoll();
+      }
+
+      const sorted = samples.map((s) => s.identity).sort();
       const key = `${sorted.join(",")}|${bargeIn ? "1" : "0"}`;
       if (!force && key === lastSentKey && !bargeIn) return;
       lastSentKey = key;
@@ -4656,13 +4689,13 @@ export function MeetingRoom({
     };
 
     const handleActiveSpeakers = (speakers: Participant[]) => {
-      sendFloor(readCurrentHumanSpeakers(speakers));
+      sendFloor(readCurrentHumanSpeakerSamples(speakers));
     };
 
     const handleLocalMicMuted = () => {
       const localId = room.localParticipant.identity;
       if (lastSentIdentities.includes(localId)) {
-        sendFloor(readCurrentHumanSpeakers());
+        sendFloor(readCurrentHumanSpeakerSamples());
       }
     };
 
@@ -4670,7 +4703,7 @@ export function MeetingRoom({
     // продлевает свежий TTL на сервере при долгой речи и сбрасывает зависшее состояние при пропущенном событии
     const floorHeartbeat = window.setInterval(() => {
       if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") return;
-      const current = readCurrentHumanSpeakers();
+      const current = readCurrentHumanSpeakerSamples();
       if (current.length > 0 || lastSentIdentities.length > 0) {
         sendFloor(current, current.length > 0);
       }
@@ -4680,6 +4713,7 @@ export function MeetingRoom({
     room.on(RoomEvent.TrackMuted, handleLocalMicMuted);
     room.on(RoomEvent.LocalTrackUnpublished, handleLocalMicMuted);
     return () => {
+      clearBargeInPoll();
       window.clearInterval(floorHeartbeat);
       room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
       room.off(RoomEvent.TrackMuted, handleLocalMicMuted);

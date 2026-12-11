@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { AiAgentRuntimeConfigDTO } from "@lsm/shared";
+import type { AiAgentRuntimeConfigDTO, TranscriptUtteranceDTO } from "@lsm/shared";
 import {
   decodeAudioToPcm48k,
   LivekitVoicePublisher,
   resolveLivekitWsUrls,
 } from "../src/livekit-publisher.js";
+import { runLlmCompletion } from "../src/llm/router.js";
+import { SessionPriorityQueue } from "../src/priority-queue.js";
+import {
+  buildUnifiedDialogueContext,
+  compactUtterancesForPrompt,
+  formatInterruptedMemoryBlock,
+  recordAgentSpeechAttempt,
+  type AgentSpeechAttempt,
+} from "../src/session-manager.js";
 import { cleanServerSttText } from "../src/stt/transcriber.js";
 import { executeAgentTool, getEnabledToolDefinitions } from "../src/tools/registry.js";
 
@@ -324,4 +333,214 @@ test("tools/registry: privilege tier enforcement prevents external guests from r
   const internalEnd = await executeAgentTool("room_end_meeting", {}, cfg, fakeCtx("internal"));
   assert.equal(internalEnd.ok, false);
   assert.equal(internalEnd.error, "Forbidden for internal employee");
+});
+
+test("priority-queue: Priority 1 direct wake jumps ahead of normal messages and coalesces floor bursts", async () => {
+  const queue = new SessionPriorityQueue();
+  const order: string[] = [];
+
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  // Occupy session queue with an active task so subsequent enqueues wait in the priority queue
+  const p0 = queue.enqueue("sess-1", 2, async () => {
+    order.push("active-normal");
+    await firstGate;
+  });
+
+  // Enqueue 3 normal utterances (priority 2) + 2 coalesced floor updates (priority 0) + 1 direct wake (priority 1)
+  const pN1 = queue.enqueue("sess-1", 2, async () => {
+    order.push("normal-1");
+  });
+  const pN2 = queue.enqueue("sess-1", 2, async () => {
+    order.push("normal-2");
+  });
+  const pFloor1 = queue.enqueue(
+    "sess-1",
+    0,
+    async () => {
+      order.push("floor-stale");
+    },
+    { coalesceKey: "floor" },
+  );
+  const pFloor2 = queue.enqueue(
+    "sess-1",
+    0,
+    async () => {
+      order.push("floor-latest");
+    },
+    { coalesceKey: "floor" },
+  );
+  const pDirect = queue.enqueue("sess-1", 1, async () => {
+    order.push("direct-wake");
+  });
+
+  releaseFirst();
+  await Promise.all([p0, pN1, pN2, pFloor1, pFloor2, pDirect]);
+
+  assert.deepEqual(order, [
+    "active-normal",
+    "floor-latest",
+    "direct-wake",
+    "normal-1",
+    "normal-2",
+  ]);
+});
+
+test("session-manager: interrupted speech memory survives bare-wake ack and repeats accurately", async () => {
+  const nowIso = new Date().toISOString();
+  const mockSession = {
+    transcriptBuffer: [] as TranscriptUtteranceDTO[],
+    recentAgentTurns: [] as AgentSpeechAttempt[],
+    activeSpeechAttempt: null as AgentSpeechAttempt | null,
+    lastInterruptedSpeech: null as AgentSpeechAttempt | null,
+    lastSpokenSpeech: null as AgentSpeechAttempt | null,
+  };
+
+  // 1. Plushkin starts speaking an important point and gets interrupted
+  const attempt: AgentSpeechAttempt = {
+    id: "sp-1",
+    spokenText: "Нужно не забыть перенести базу данных в пятницу вечером после бэкапа.",
+    chatText: "Нужно не забыть перенести базу данных в пятницу вечером после бэкапа.",
+    priority: "direct",
+    replyToSpeaker: "Иван",
+    status: "speaking",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  recordAgentSpeechAttempt(mockSession, attempt);
+  assert.equal(mockSession.activeSpeechAttempt?.id, "sp-1");
+
+  recordAgentSpeechAttempt(mockSession, {
+    ...attempt,
+    status: "interrupted",
+    interruptedBy: "Иван",
+  });
+  assert.equal(mockSession.activeSpeechAttempt, null);
+  assert.equal(mockSession.lastInterruptedSpeech?.id, "sp-1");
+
+  // 2. User says bare "Плюшкин" -> "Да, слушаю!" MUST NOT wipe out lastInterruptedSpeech!
+  recordAgentSpeechAttempt(mockSession, {
+    id: "sp-ack",
+    spokenText: "Да, слушаю!",
+    chatText: "Да, слушаю!",
+    priority: "direct",
+    replyToSpeaker: "Иван",
+    status: "completed",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  assert.equal(
+    mockSession.lastInterruptedSpeech?.id,
+    "sp-1",
+    'Trivial "Да, слушаю!" ack must never overwrite interrupted speech memory',
+  );
+
+  // 3. Prompt memory block & unified dialogue context include the interrupted speech
+  const memBlock = formatInterruptedMemoryBlock(mockSession);
+  assert.ok(memBlock.includes("перенести базу данных в пятницу"));
+
+  mockSession.transcriptBuffer.push({
+    id: "u-1",
+    meetingId: "m-1",
+    conversationId: "c-1",
+    speakerId: "user-1",
+    speakerIdentity: "user:user-1",
+    speakerName: "Иван",
+    text: "Плюшкин, повтори что ты хотел сказать?",
+    isFinal: true,
+    source: "server_stt",
+    language: "ru",
+    confidence: 0.95,
+    wakeWordDetected: true,
+    wakeCommand: "повтори что ты хотел сказать?",
+    startedAt: nowIso,
+    endedAt: nowIso,
+    createdAt: nowIso,
+  });
+
+  const timeline = buildUnifiedDialogueContext(mockSession, "Плюшкин");
+  assert.ok(timeline.includes("ты начал говорить, но тебя перебили"));
+  assert.ok(timeline.includes("перенести базу данных"));
+
+  // 4. Local heuristic repeats the exact interrupted speech when asked "повтори"
+  const cfg = makeRuntimeConfig({ llmProvider: "local_heuristic" });
+  const repeatRes = await runLlmCompletion({
+    config: cfg,
+    messages: [
+      { role: "system", content: "Ты — Плюшкин" },
+      {
+        role: "user",
+        content: `${memBlock}\n\nК тебе напрямую обратился(ась) Иван: "повтори, что ты хотел сказать?"`,
+      },
+    ],
+  });
+  assert.ok(
+    repeatRes.content.includes("перенести базу данных в пятницу"),
+    `Expected repeat response to include interrupted text, got: ${repeatRes.content}`,
+  );
+
+  // 5. Once Plushkin completes a substantive reply, lastInterruptedSpeech clears while lastSpokenSpeech remains
+  recordAgentSpeechAttempt(mockSession, {
+    id: "sp-2",
+    spokenText: repeatRes.content,
+    chatText: repeatRes.content,
+    priority: "direct",
+    replyToSpeaker: "Иван",
+    status: "completed",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  assert.equal(mockSession.lastInterruptedSpeech, null);
+  assert.equal(mockSession.lastSpokenSpeech?.id, "sp-2");
+});
+
+test("session-manager & router: bounded history compaction and abortable heartbeat LLM", async () => {
+  const baseMs = Date.parse("2026-12-11T10:00:00.000Z");
+  const burst: TranscriptUtteranceDTO[] = [];
+  for (let i = 0; i < 40; i++) {
+    const ts = new Date(baseMs + i * 5000).toISOString();
+    burst.push({
+      id: `u-${i}`,
+      meetingId: "m-1",
+      conversationId: "c-1",
+      speakerId: "u1",
+      speakerIdentity: "user:u1",
+      speakerName: i % 2 === 0 ? "Анна" : "Борис",
+      text: `Обсуждаем пункт повестки номер ${i} и детали архитектуры микросервисов.`,
+      isFinal: true,
+      source: "server_stt",
+      language: "ru",
+      confidence: 0.92,
+      wakeWordDetected: false,
+      wakeCommand: null,
+      startedAt: ts,
+      endedAt: ts,
+      createdAt: ts,
+    });
+  }
+
+  const compacted = compactUtterancesForPrompt(burst, {
+    maxItems: 10,
+    maxChars: 600,
+    includeTimestamp: true,
+  });
+  assert.ok(compacted.length <= 620, `Compacted context exceeded char budget: ${compacted.length}`);
+  assert.ok(compacted.includes("номер 39"), "Compacted context must retain newest utterances");
+  assert.ok(!compacted.includes("номер 0"), "Compacted context must drop oldest overflow utterances");
+
+  // Pre-aborted AbortSignal must abort immediately without fallback
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () =>
+      runLlmCompletion({
+        config: makeRuntimeConfig({ llmProvider: "local_heuristic" }),
+        messages: [{ role: "user", content: "test" }],
+        abortSignal: ac.signal,
+      }),
+    (err: unknown) => err instanceof Error && err.name === "AbortError",
+  );
 });

@@ -15,11 +15,14 @@ import {
   type TtsEngine,
 } from "@lsm/shared";
 import { getAgentSecret } from "../config-client.js";
+import { reportTtsUsage, type AiUsageContext } from "../usage-tracker.js";
 
 const execFileAsync = promisify(execFile);
 
 export interface SynthesizeSpeechOptions {
   preferredFormat?: "mp3" | "wav";
+  skipUsageTracking?: boolean;
+  usageContext?: AiUsageContext;
 }
 
 export interface SynthesizedSpeech {
@@ -592,6 +595,29 @@ async function synthesizeViaSupervisorProxy(
 }
 
 export async function synthesizeLocalSpeech(
+  cfg: AiAgentRuntimeConfigDTO,
+  rawText: string,
+  options?: SynthesizeSpeechOptions,
+): Promise<SynthesizedSpeech> {
+  const result = await synthesizeLocalSpeechInner(cfg, rawText, options);
+  if (!options?.skipUsageTracking && result.spokenText) {
+    reportTtsUsage({
+      engine: result.ttsEngine,
+      model:
+        result.ttsEngine === "openai_compatible"
+          ? cfg.ttsModel || "gpt-4o-mini-tts"
+          : result.voiceUsed || cfg.ttsVoice || result.ttsEngine,
+      baseUrl: result.ttsEngine === "openai_compatible" ? cfg.ttsApiUrl : null,
+      status: "ok",
+      charactersCount: result.spokenText.length,
+      latencyMs: result.latencyMs,
+      context: options?.usageContext,
+    });
+  }
+  return result;
+}
+
+async function synthesizeLocalSpeechInner(
   cfg: AiAgentRuntimeConfigDTO,
   rawText: string,
   options?: SynthesizeSpeechOptions,

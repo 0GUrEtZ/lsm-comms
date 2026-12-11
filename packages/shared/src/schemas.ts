@@ -603,6 +603,17 @@ export interface AgentTranscriptUtteranceWebhook {
   priority: "direct" | "normal";
   speakerTier?: SpeakerPrivilegeTier;
   utterance: TranscriptUtteranceDTO;
+  /** Optional buffered normal utterances flushed alongside a Priority-1 direct command */
+  contextUtterances?: TranscriptUtteranceDTO[];
+}
+
+export interface AgentTranscriptUtteranceBatchWebhook {
+  event: "transcript.utterance_batch";
+  timestamp: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  utterances: TranscriptUtteranceDTO[];
 }
 
 export interface AgentFloorUpdateWebhook {
@@ -614,6 +625,8 @@ export interface AgentFloorUpdateWebhook {
   speakingIdentities: string[];
   bargeIn: boolean;
   bargeInBy?: string | null;
+  /** True for explicit user/host stop button; false/omitted for automatic voice activity barge-in */
+  force?: boolean;
 }
 
 export interface AgentModeChangedWebhook {
@@ -663,6 +676,7 @@ export type AgentWebhookPayload =
   | AgentCallEndedWebhook
   | AgentRecordingReadyWebhook
   | AgentTranscriptUtteranceWebhook
+  | AgentTranscriptUtteranceBatchWebhook
   | AgentFloorUpdateWebhook
   | AgentModeChangedWebhook
   | AgentChatMentionWebhook;
@@ -2449,4 +2463,138 @@ export interface ConnectorCalendarScheduleResponseDTO {
   items: ConnectorScheduleItemDTO[];
   lsmEventsCount: number;
   exchangeEventsCount: number;
+}
+
+// --- AI Agent Usage & Cost Analytics ---
+
+export const aiUsageServiceTypeSchema = z.enum(["llm", "stt", "tts"]);
+export type AiUsageServiceType = z.infer<typeof aiUsageServiceTypeSchema>;
+
+export const aiUsageOperationSchema = z.enum([
+  "voice_command",
+  "chat_mention",
+  "heartbeat",
+  "catch_up",
+  "post_process",
+  "stt_realtime",
+  "stt_postprocess",
+  "tts_reply",
+  "other",
+]);
+export type AiUsageOperation = z.infer<typeof aiUsageOperationSchema>;
+
+export const aiUsageCostSourceSchema = z.enum(["provider", "estimated", "free"]);
+
+export const aiUsageRangeSchema = z.enum(["24h", "7d", "30d", "all"]);
+export type AiUsageRange = z.infer<typeof aiUsageRangeSchema>;
+
+export const connectorReportAiUsageSchema = z.object({
+  serviceType: aiUsageServiceTypeSchema,
+  operation: aiUsageOperationSchema.default("other"),
+  provider: z.string().trim().min(1).max(80),
+  model: z.string().trim().max(160).default(""),
+  status: z.enum(["ok", "error"]).default("ok"),
+  callSessionId: z.string().uuid().nullable().optional(),
+  conversationId: z.string().uuid().nullable().optional(),
+  inputTokens: z.number().int().min(0).max(50_000_000).default(0),
+  outputTokens: z.number().int().min(0).max(50_000_000).default(0),
+  cachedTokens: z.number().int().min(0).max(50_000_000).default(0),
+  totalTokens: z.number().int().min(0).max(100_000_000).default(0),
+  audioDurationMs: z.number().int().min(0).max(86_400_000).default(0),
+  charactersCount: z.number().int().min(0).max(10_000_000).default(0),
+  latencyMs: z.number().int().min(0).max(3_600_000).default(0),
+  costMicroUsd: z.number().int().min(0).max(1_000_000_000_000).default(0),
+  costSource: aiUsageCostSourceSchema.default("estimated"),
+  errorMessage: z.string().max(400).nullable().optional(),
+});
+export type ConnectorReportAiUsageInput = z.infer<typeof connectorReportAiUsageSchema>;
+
+export interface AiAgentUsageTotalsDTO {
+  totalCostUsd: number;
+  llmCostUsd: number;
+  sttCostUsd: number;
+  ttsCostUsd: number;
+  totalRequests: number;
+  errorRequests: number;
+  freeRequests: number;
+  paidRequests: number;
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalAudioSec: number;
+  totalTtsChars: number;
+  avgLatencyMs: number;
+}
+
+export interface AiAgentUsageByDayDTO {
+  date: string;
+  costUsd: number;
+  requests: number;
+  totalTokens: number;
+}
+
+export interface AiAgentUsageByModelDTO {
+  serviceType: AiUsageServiceType;
+  provider: string;
+  model: string;
+  requests: number;
+  errorRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  audioSec: number;
+  ttsChars: number;
+  costUsd: number;
+  avgLatencyMs: number;
+  costSource: "provider" | "estimated" | "free";
+}
+
+export interface AiAgentUsageByOperationDTO {
+  operation: AiUsageOperation;
+  requests: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface AiAgentUsageByMeetingDTO {
+  callSessionId: string;
+  title: string;
+  requests: number;
+  totalTokens: number;
+  costUsd: number;
+  lastAt: string;
+}
+
+export interface AiAgentUsageRecentItemDTO {
+  id: string;
+  serviceType: AiUsageServiceType;
+  operation: AiUsageOperation;
+  provider: string;
+  model: string;
+  status: "ok" | "error";
+  callSessionId: string | null;
+  meetingTitle: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  audioDurationMs: number;
+  charactersCount: number;
+  latencyMs: number;
+  costUsd: number;
+  costSource: "provider" | "estimated" | "free";
+  createdAt: string;
+}
+
+export interface AiAgentUsageStatsDTO {
+  range: AiUsageRange;
+  from: string | null;
+  to: string;
+  totals: AiAgentUsageTotalsDTO;
+  byDay: AiAgentUsageByDayDTO[];
+  byModel: AiAgentUsageByModelDTO[];
+  byOperation: AiAgentUsageByOperationDTO[];
+  topMeetings: AiAgentUsageByMeetingDTO[];
+  recent: AiAgentUsageRecentItemDTO[];
 }

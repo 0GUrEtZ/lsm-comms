@@ -1,12 +1,14 @@
 import { config } from "dotenv";
 import path from "node:path";
 import type {
+  AgentFloorUpdateWebhook,
   AgentSessionRequestedWebhook,
   AgentWebhookPayload,
   AgentWorkerMeetingDTO,
   MeetingCatchUpResponseDTO,
 } from "@lsm/shared";
 import { getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
+import { SessionPriorityQueue } from "./priority-queue.js";
 import {
   generateSessionCatchUp,
   getActiveSessionsSnapshot,
@@ -16,6 +18,7 @@ import {
   handleModeChanged,
   handleSessionRequested,
   handleSessionTerminated,
+  handleTranscriptBatch,
   handleTranscriptUtterance,
   shutdownAllSessions,
   triggerManualHeartbeatForSession,
@@ -31,21 +34,34 @@ let activePostProcessJobs = 0;
 let isDraining = false;
 let shuttingDown = false;
 
-const sessionQueues = new Map<string, Promise<void>>();
+const sessionPriorityQueue = new SessionPriorityQueue();
+const pendingCoalescedFloors = new Map<string, AgentFloorUpdateWebhook>();
 const meetingToSession = new Map<string, string>();
 
-function enqueueForSession(sessionId: string, fn: () => Promise<void>): Promise<void> {
-  const prev = sessionQueues.get(sessionId) ?? Promise.resolve();
-  const next = prev
-    .catch(() => {})
-    .then(fn)
-    .finally(() => {
-      if (sessionQueues.get(sessionId) === next) {
-        sessionQueues.delete(sessionId);
+function enqueueFloorUpdate(payload: AgentFloorUpdateWebhook): Promise<void> {
+  const prev = pendingCoalescedFloors.get(payload.sessionId);
+  const merged: AgentFloorUpdateWebhook = prev
+    ? {
+        ...payload,
+        bargeIn: prev.bargeIn || payload.bargeIn,
+        bargeInBy: payload.bargeIn ? payload.bargeInBy : prev.bargeInBy,
+        force: Boolean(prev.force || payload.force),
       }
-    });
-  sessionQueues.set(sessionId, next);
-  return next;
+    : payload;
+  pendingCoalescedFloors.set(payload.sessionId, merged);
+
+  return sessionPriorityQueue.enqueue(
+    payload.sessionId,
+    0,
+    async () => {
+      const latest = pendingCoalescedFloors.get(payload.sessionId);
+      pendingCoalescedFloors.delete(payload.sessionId);
+      if (latest) {
+        await handleFloorUpdated(latest);
+      }
+    },
+    { coalesceKey: "floor" },
+  );
 }
 
 export type SupervisorToWorkerMsg =
@@ -148,7 +164,7 @@ process.on("message", (msg: SupervisorToWorkerMsg) => {
         startingSessions++;
         meetingToSession.set(msg.payload.meetingId, msg.payload.sessionId);
         try {
-          await enqueueForSession(msg.payload.sessionId, async () => {
+          await sessionPriorityQueue.enqueue(msg.payload.sessionId, 0, async () => {
             await handleSessionRequested(msg.payload);
           });
           sendToSupervisor({ type: "session_ack", reqId: msg.reqId, ok: true });
@@ -168,26 +184,50 @@ process.on("message", (msg: SupervisorToWorkerMsg) => {
       case "webhook_event": {
         const payload = msg.payload;
         switch (payload.event) {
-          case "transcript.utterance":
-            await enqueueForSession(payload.sessionId, () => handleTranscriptUtterance(payload));
+          case "transcript.utterance": {
+            const isDirectPriority =
+              payload.priority === "direct" || Boolean(payload.utterance?.wakeWordDetected);
+            await sessionPriorityQueue.enqueue(
+              payload.sessionId,
+              isDirectPriority ? 1 : 2,
+              () => handleTranscriptUtterance(payload),
+              isDirectPriority ? undefined : { maxPendingForPriority: 30 },
+            );
+            break;
+          }
+          case "transcript.utterance_batch":
+            await sessionPriorityQueue.enqueue(
+              payload.sessionId,
+              2,
+              () => handleTranscriptBatch(payload),
+              { maxPendingForPriority: 15 },
+            );
             break;
           case "room.floor_updated":
-            await enqueueForSession(payload.sessionId, () => handleFloorUpdated(payload));
+            await enqueueFloorUpdate(payload);
             break;
           case "agent.mode.changed":
-            await enqueueForSession(payload.sessionId, () => handleModeChanged(payload));
+            await sessionPriorityQueue.enqueue(payload.sessionId, 0, () =>
+              handleModeChanged(payload),
+            );
             break;
           case "agent.session.terminated":
-            await enqueueForSession(payload.sessionId, () => handleSessionTerminated(payload));
+            pendingCoalescedFloors.delete(payload.sessionId);
+            await sessionPriorityQueue.enqueue(payload.sessionId, 0, () =>
+              handleSessionTerminated(payload),
+            );
             reportStats();
             break;
           case "call.ended": {
             const targetSessionId = meetingToSession.get(payload.meetingId);
             meetingToSession.delete(payload.meetingId);
             if (targetSessionId) {
-              await enqueueForSession(targetSessionId, () => handleCallEnded(payload));
+              pendingCoalescedFloors.delete(targetSessionId);
+              await sessionPriorityQueue.enqueue(targetSessionId, 0, () =>
+                handleCallEnded(payload),
+              );
             } else {
-              await Promise.allSettled(Array.from(sessionQueues.values()));
+              await sessionPriorityQueue.waitIdleAll();
               await handleCallEnded(payload);
             }
             reportStats();
@@ -214,12 +254,13 @@ process.on("message", (msg: SupervisorToWorkerMsg) => {
         break;
       }
       case "heartbeat_now":
-        await enqueueForSession(msg.sessionId, async () => {
+        await sessionPriorityQueue.enqueue(msg.sessionId, 2, async () => {
           triggerManualHeartbeatForSession(msg.sessionId);
         });
         break;
       case "catch_up": {
-        await enqueueForSession(msg.sessionId, async () => {
+        // Out-of-band: catch-up LLM call (up to 14s) must NEVER block live utterances or floor updates!
+        void (async () => {
           try {
             const data = await generateSessionCatchUp(msg.sessionId, {
               requesterName: msg.requesterName,
@@ -248,7 +289,7 @@ process.on("message", (msg: SupervisorToWorkerMsg) => {
               error: err instanceof Error ? err.message : "Catch-up generation failed",
             });
           }
-        });
+        })();
         break;
       }
       case "reload_config":

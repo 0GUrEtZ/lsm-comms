@@ -631,6 +631,138 @@ export async function buildMeetingSummary(
   return summary!;
 }
 
+// --- Priority-aware utterance batching & short direct follow-up window ---
+const NORMAL_UTTERANCE_BATCH_FLUSH_MS = 2_500;
+const NORMAL_UTTERANCE_BATCH_MAX_ITEMS = 12;
+
+interface PendingNormalBatch {
+  webhookUrl: string;
+  webhookSecret: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  utterances: TranscriptUtteranceDTO[];
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const pendingNormalBatches = new Map<string, PendingNormalBatch>();
+const directFollowUpUntilByMeeting = new Map<string, number>();
+const sessionSpeechStartedAt = new Map<
+  string,
+  { startedAt: number; priority: "direct" | "heartbeat" }
+>();
+
+export function markSessionSpeechStarted(
+  sessionId: string,
+  priority: "direct" | "heartbeat" = "direct",
+): void {
+  sessionSpeechStartedAt.set(sessionId, { startedAt: Date.now(), priority });
+  if (sessionSpeechStartedAt.size > 500) {
+    const oldest = sessionSpeechStartedAt.keys().next().value;
+    if (oldest) sessionSpeechStartedAt.delete(oldest);
+  }
+}
+
+function isSessionPastBargeInGraceWindow(sessionId: string, nowMs = Date.now()): boolean {
+  const rec = sessionSpeechStartedAt.get(sessionId);
+  if (!rec) return true;
+  const graceMs = rec.priority === "heartbeat" ? 450 : 900;
+  return nowMs - rec.startedAt >= graceMs;
+}
+
+export function markMeetingDirectFollowUpWindow(meetingId: string, ttlMs = 11_000): void {
+  const until = Date.now() + Math.max(1_000, ttlMs);
+  directFollowUpUntilByMeeting.set(meetingId, until);
+  if (directFollowUpUntilByMeeting.size > 500) {
+    const now = Date.now();
+    for (const [k, v] of directFollowUpUntilByMeeting.entries()) {
+      if (v <= now) directFollowUpUntilByMeeting.delete(k);
+    }
+  }
+}
+
+function isMeetingInDirectFollowUpWindow(meetingId: string): boolean {
+  const until = directFollowUpUntilByMeeting.get(meetingId);
+  if (!until) return false;
+  if (Date.now() > until) {
+    directFollowUpUntilByMeeting.delete(meetingId);
+    return false;
+  }
+  return true;
+}
+
+function drainPendingNormalBatch(sessionId: string): TranscriptUtteranceDTO[] {
+  const existing = pendingNormalBatches.get(sessionId);
+  if (!existing) return [];
+  if (existing.timer) {
+    clearTimeout(existing.timer);
+    existing.timer = null;
+  }
+  pendingNormalBatches.delete(sessionId);
+  return existing.utterances;
+}
+
+function flushPendingNormalBatch(sessionId: string): void {
+  const existing = pendingNormalBatches.get(sessionId);
+  if (!existing) return;
+  if (existing.timer) {
+    clearTimeout(existing.timer);
+    existing.timer = null;
+  }
+  pendingNormalBatches.delete(sessionId);
+  if (existing.utterances.length === 0) return;
+
+  void sendAgentWebhook({
+    webhookUrl: existing.webhookUrl,
+    webhookSecret: existing.webhookSecret,
+    pathSuffix: "/events",
+    payload: {
+      event: "transcript.utterance_batch",
+      timestamp: new Date().toISOString(),
+      sessionId: existing.sessionId,
+      meetingId: existing.meetingId,
+      conversationId: existing.conversationId,
+      utterances: existing.utterances,
+    },
+  }).catch(() => {});
+}
+
+function enqueueNormalUtteranceForBatch(params: {
+  webhookUrl: string;
+  webhookSecret: string;
+  sessionId: string;
+  meetingId: string;
+  conversationId: string;
+  utterance: TranscriptUtteranceDTO;
+}): void {
+  let batch = pendingNormalBatches.get(params.sessionId);
+  if (!batch) {
+    batch = {
+      webhookUrl: params.webhookUrl,
+      webhookSecret: params.webhookSecret,
+      sessionId: params.sessionId,
+      meetingId: params.meetingId,
+      conversationId: params.conversationId,
+      utterances: [],
+      timer: null,
+    };
+    pendingNormalBatches.set(params.sessionId, batch);
+  }
+  batch.utterances.push(params.utterance);
+
+  if (batch.utterances.length >= NORMAL_UTTERANCE_BATCH_MAX_ITEMS) {
+    flushPendingNormalBatch(params.sessionId);
+    return;
+  }
+
+  if (!batch.timer) {
+    batch.timer = setTimeout(() => {
+      flushPendingNormalBatch(params.sessionId);
+    }, NORMAL_UTTERANCE_BATCH_FLUSH_MS);
+    batch.timer.unref?.();
+  }
+}
+
 export async function postSystemMessage(
   conversationId: string,
   content: string,
@@ -2210,6 +2342,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
           ),
         );
       for (const row of activeAgentRows) {
+        drainPendingNormalBatch(row.session.id);
         await removeLivekitParticipant(meeting.livekitRoomName, row.session.livekitIdentity).catch(() => {});
         await enqueueAndDispatchAgentWebhook({
           agentId: row.agent.id,
@@ -3338,6 +3471,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         return reply.code(404).send({ error: "Сессия ИИ-агента не найдена" });
       }
 
+      drainPendingNormalBatch(sessionRow.session.id);
       await removeLivekitParticipant(meeting.livekitRoomName, sessionRow.session.livekitIdentity);
 
       await db
@@ -3595,7 +3729,31 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         ),
       );
 
+    // Доставка текста активному ИИ-агенту:
+    // Приоритет 1 (имя бота / forceDirect / активное окно уточнения) — немедленно (с прикреплением буфера обычных реплик).
+    // Обычные реплики для Плюшкина — батчем без спама вебхуками (обрабатываются только через Heartbeat).
+    if (wakeWordDetected) {
+      markMeetingDirectFollowUpWindow(meeting.id, 11_000);
+    }
+    const inFollowUpWindow = !wakeWordDetected && isMeetingInDirectFollowUpWindow(meeting.id);
+
     for (const row of activeSessions) {
+      const isDirectOrFollowUp = wakeWordDetected || inFollowUpWindow;
+      const shouldBatchNormal = row.agent.slug === "plushkin" && !isDirectOrFollowUp;
+
+      if (shouldBatchNormal) {
+        enqueueNormalUtteranceForBatch({
+          webhookUrl: row.agent.webhookUrl,
+          webhookSecret: row.agent.webhookSecret,
+          sessionId: row.session.id,
+          meetingId: meeting.id,
+          conversationId: meeting.conversationId,
+          utterance: dto,
+        });
+        continue;
+      }
+
+      const bufferedContext = drainPendingNormalBatch(row.session.id);
       void sendAgentWebhook({
         webhookUrl: row.agent.webhookUrl,
         webhookSecret: row.agent.webhookSecret,
@@ -3606,9 +3764,10 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
           sessionId: row.session.id,
           meetingId: meeting.id,
           conversationId: meeting.conversationId,
-          priority: wakeWordDetected ? "direct" : "normal",
+          priority: isDirectOrFollowUp ? "direct" : "normal",
           speakerTier,
           utterance: dto,
+          ...(bufferedContext.length > 0 ? { contextUtterances: bufferedContext } : {}),
         },
       }).catch(() => {});
     }
@@ -4432,7 +4591,15 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
           ),
         );
 
-      if (parsed.data.bargeIn && activeSessions.length > 0) {
+      const nowMs = Date.now();
+      const speakingPastGrace = activeSessions.some(
+        (row) =>
+          row.session.status === "speaking" &&
+          isSessionPastBargeInGraceWindow(row.session.id, nowMs),
+      );
+      const effectiveBargeIn = parsed.data.bargeIn && speakingPastGrace;
+
+      if (effectiveBargeIn && activeSessions.length > 0) {
         getSocketServer()
           ?.to(`conversation:${meeting.conversationId}`)
           .emit("meeting:agent_speech_cancel", {
@@ -4455,8 +4622,9 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
             meetingId: meeting.id,
             conversationId: meeting.conversationId,
             speakingIdentities: parsed.data.speakingIdentities,
-            bargeIn: parsed.data.bargeIn,
-            bargeInBy: parsed.data.bargeIn ? auth.displayName : null,
+            bargeIn: effectiveBargeIn,
+            bargeInBy: effectiveBargeIn ? auth.displayName : null,
+            force: false,
           },
         }).catch(() => {});
       }
@@ -4533,6 +4701,7 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
             speakingIdentities: [],
             bargeIn: true,
             bargeInBy: auth.displayName,
+            force: true,
           },
         }).catch(() => {});
       }
@@ -4594,6 +4763,8 @@ export async function registerMeetingRoutes(app: FastifyInstance): Promise<void>
         .set({ mode: parsed.data.mode })
         .where(eq(aiAgentSessions.id, row.session.id))
         .returning();
+
+      flushPendingNormalBatch(row.session.id);
 
       void sendAgentWebhook({
         webhookUrl: row.agent.webhookUrl,

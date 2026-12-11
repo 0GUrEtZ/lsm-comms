@@ -2,6 +2,7 @@ import https from "node:https";
 import type { FastifyInstance } from "fastify";
 import { desc, eq } from "drizzle-orm";
 import {
+  aiUsageRangeSchema,
   atlassianAuthTypeSchema,
   atlassianDeploymentSchema,
   llmProviderTypeSchema,
@@ -26,6 +27,7 @@ import {
   saveOAuthTokens,
   updateAiConfig,
 } from "../services/ai-config.js";
+import { clearAiUsageStats, getAiUsageStats } from "../services/ai-usage.js";
 import { recordAuditLog } from "../services/audit.js";
 import { validateOutboundUrl } from "../services/url-guard.js";
 import { requireUser } from "./auth.js";
@@ -1248,6 +1250,47 @@ export async function registerAiConfigRoutes(app: FastifyInstance): Promise<void
     }));
 
     return reply.send({ logs });
+  });
+
+  // Статистика затрат ИИ-агента «Плюшкин» (LLM / STT / TTS)
+  app.get<{ Querystring: { range?: string } }>(
+    "/api/v1/admin/ai-config/usage-stats",
+    async (request, reply) => {
+      const auth = await requireUser(request, reply);
+      if (!auth) return;
+      if (auth.role !== "admin") {
+        return reply.code(403).send({ error: "Доступ только для администраторов" });
+      }
+
+      const parsedRange = aiUsageRangeSchema.safeParse(request.query.range ?? "7d");
+      const range = parsedRange.success ? parsedRange.data : "7d";
+      const stats = await getAiUsageStats(range);
+      return reply.send({ stats });
+    },
+  );
+
+  app.delete("/api/v1/admin/ai-config/usage-stats", async (request, reply) => {
+    const auth = await requireUser(request, reply);
+    if (!auth) return;
+    if (auth.role !== "admin") {
+      return reply.code(403).send({ error: "Доступ только для администраторов" });
+    }
+
+    const deletedCount = await clearAiUsageStats();
+
+    void recordAuditLog({
+      actorId: auth.sub,
+      actorName: auth.displayName,
+      actorRole: auth.role,
+      action: "admin.ai_usage_cleared",
+      targetType: "ai_agent_usage",
+      targetId: "plushkin",
+      summary: `Очищена статистика затрат ИИ-агента «Плюшкин» (удалено записей: ${deletedCount})`,
+      metadata: { deletedCount },
+      ipAddress: request.ip,
+    });
+
+    return reply.send({ ok: true, deletedCount });
   });
 
   // --- Динамический пул воркеров «Плюшкина» и масштабирование ---

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Modal,
   PermissionsAndroid,
@@ -41,7 +42,11 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 import type { Socket } from "socket.io-client";
 import { mobileApi, resolveLivekitUrlForDevice } from "../api";
-import { MobileAgentAudioPlayer } from "../agentAudio";
+import {
+  MobileAgentAudioPlayer,
+  MobileFloorBargeInTracker,
+  type MobileFloorSpeakerSample,
+} from "../agentAudio";
 import {
   attachMobileAppStateRecovery,
   classifyMobileDisconnectReason,
@@ -218,7 +223,11 @@ const ParticipantTile = memo(function ParticipantTile({
 
 function RoomContent({
   title,
+  isHost = false,
   recordingActive = false,
+  recordingMode = null,
+  recordingBusy = false,
+  onPressRecording,
   directCallRinging,
   startedAt,
   initialAudio,
@@ -243,7 +252,11 @@ function RoomContent({
   onChangeNoiseMode,
 }: {
   title: string;
+  isHost?: boolean;
   recordingActive?: boolean;
+  recordingMode?: "audio_video" | "audio_only" | null;
+  recordingBusy?: boolean;
+  onPressRecording?: () => void;
   directCallRinging: boolean;
   startedAt: number;
   initialAudio: boolean;
@@ -259,7 +272,7 @@ function RoomContent({
   hasActiveAgent: boolean;
   hasActiveVoiceAgent: boolean;
   agentVoiceMuted: boolean;
-  onFloorUpdate: (speakingIdentities: string[], allowBargeIn?: boolean) => void;
+  onFloorUpdate: (samples: MobileFloorSpeakerSample[], forceSend?: boolean) => boolean;
   onMinimize: () => void;
   onExpand: () => void;
   onLeave: () => void;
@@ -383,45 +396,68 @@ function RoomContent({
   useEffect(() => {
     if (!hasActiveVoiceAgent) return;
     let lastSentSpeakers: string[] = [];
-    const readHumanSpeakers = (speakers?: Participant[]) => {
+    let bargeInPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearBargeInPoll = () => {
+      if (bargeInPollTimer !== null) {
+        clearTimeout(bargeInPollTimer);
+        bargeInPollTimer = null;
+      }
+    };
+
+    const readHumanSpeakerSamples = (speakers?: Participant[]): MobileFloorSpeakerSample[] => {
       const list = speakers ?? room.activeSpeakers ?? [];
       const localId = room.localParticipant.identity;
       const localMicOn = room.localParticipant.isMicrophoneEnabled;
       return list
         .filter((s) => !isAgentParticipant(s) && (localMicOn || s.identity !== localId))
-        .map((s) => s.identity);
+        .map((s) => ({
+          identity: s.identity,
+          audioLevel: typeof s.audioLevel === "number" ? s.audioLevel : undefined,
+        }));
     };
+
+    const reportFloor = (samples: MobileFloorSpeakerSample[], forceSend = false) => {
+      lastSentSpeakers = samples.map((s) => s.identity);
+      const shouldPoll = onFloorUpdate(samples, forceSend);
+      if (shouldPoll) {
+        if (bargeInPollTimer === null) {
+          bargeInPollTimer = setTimeout(() => {
+            bargeInPollTimer = null;
+            reportFloor(readHumanSpeakerSamples(), false);
+          }, 200);
+        }
+      } else {
+        clearBargeInPoll();
+      }
+    };
+
     const handleActiveSpeakers = (speakers: Participant[]) => {
-      const prevCount = lastSentSpeakers.length;
-      const humans = readHumanSpeakers(speakers);
-      lastSentSpeakers = humans;
-      onFloorUpdate(humans, prevCount === 0 && humans.length > 0);
+      reportFloor(readHumanSpeakerSamples(speakers), false);
     };
     const handleLocalTrackMuted = () => {
       const localId = room.localParticipant.identity;
       if (lastSentSpeakers.includes(localId)) {
-        const humans = readHumanSpeakers();
-        lastSentSpeakers = humans;
-        onFloorUpdate(humans, false);
+        reportFloor(readHumanSpeakerSamples(), true);
       }
     };
     const floorHeartbeat = setInterval(() => {
-      const current = readHumanSpeakers();
+      const current = readHumanSpeakerSamples();
       if (current.length > 0 || lastSentSpeakers.length > 0) {
-        lastSentSpeakers = current;
-        onFloorUpdate(current, false);
+        reportFloor(current, current.length > 0);
       }
     }, 1800);
     room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
     room.on(RoomEvent.TrackMuted, handleLocalTrackMuted);
     room.on(RoomEvent.LocalTrackUnpublished, handleLocalTrackMuted);
     return () => {
+      clearBargeInPoll();
       clearInterval(floorHeartbeat);
       room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
       room.off(RoomEvent.TrackMuted, handleLocalTrackMuted);
       room.off(RoomEvent.LocalTrackUnpublished, handleLocalTrackMuted);
       if (lastSentSpeakers.length > 0) {
-        onFloorUpdate([], false);
+        onFloorUpdate([], true);
       }
     };
   }, [room, hasActiveVoiceAgent, onFloorUpdate]);
@@ -769,13 +805,38 @@ function RoomContent({
                 <Text style={styles.roomSubtitle}>• Участников: {participants.length}</Text>
                 {recordingActive && (
                   <Text style={[styles.roomSubtitle, { color: colors.danger, fontWeight: "700" }]}>
-                    • REC
+                    {recordingMode === "audio_only" ? "• REC (Аудио)" : "• REC"}
                   </Text>
                 )}
               </>
             )}
           </View>
         </View>
+        {isHost && onPressRecording && (
+          <Pressable
+            testID="call-recording-btn"
+            hitSlop={8}
+            disabled={recordingBusy}
+            style={({ pressed }) => [
+              styles.headerChatBtn,
+              recordingActive && {
+                backgroundColor: "rgba(244,63,94,0.22)",
+                borderWidth: 1,
+                borderColor: "rgba(244,63,94,0.55)",
+              },
+              recordingBusy && { opacity: 0.45 },
+              pressed && { opacity: 0.72 },
+            ]}
+            onPress={onPressRecording}
+            accessibilityLabel={recordingActive ? "Остановить запись" : "Начать запись"}
+          >
+            <Ionicons
+              name={recordingActive ? "stop-circle-outline" : "radio-button-on-outline"}
+              size={18}
+              color={recordingActive ? colors.dangerText : colors.text}
+            />
+          </Pressable>
+        )}
         <Pressable
           testID="call-invite-open-btn"
           hitSlop={8}
@@ -1184,6 +1245,11 @@ export function MeetingRoomScreen({
   const [recordingActive, setRecordingActive] = useState(
     Boolean(callState.session.meeting.activeRecordingId),
   );
+  const [recordingMode, setRecordingMode] = useState<"audio_video" | "audio_only" | null>(
+    callState.session.meeting.activeRecordingMode ?? null,
+  );
+  const [recordingBusy, setRecordingBusy] = useState(false);
+  const [recordingModalOpen, setRecordingModalOpen] = useState(false);
   const [agentVoiceMuted, setAgentVoiceMuted] = useState(false);
   const [serverSttAvailable, setServerSttAvailable] = useState(true);
   const [plushkinTtsEngine, setPlushkinTtsEngine] = useState("auto");
@@ -1192,6 +1258,8 @@ export function MeetingRoomScreen({
   const agentVoiceMutedRef = useRef(agentVoiceMuted);
   agentVoiceMutedRef.current = agentVoiceMuted;
   const mobileAudioPlayerRef = useRef<MobileAgentAudioPlayer | null>(null);
+  const mobileBargeInTrackerRef = useRef<MobileFloorBargeInTracker>(new MobileFloorBargeInTracker());
+  const lastMobileFloorKeyRef = useRef("");
   const bargeInSentDuringSpeechRef = useRef(false);
   const onLeaveRef = useRef(onLeave);
   onLeaveRef.current = onLeave;
@@ -1207,7 +1275,12 @@ export function MeetingRoomScreen({
   useEffect(() => {
     setMeetingTitle(callState.session.meeting.title);
     setRecordingActive(Boolean(callState.session.meeting.activeRecordingId));
-  }, [callState.session.meeting.activeRecordingId, callState.session.meeting.title]);
+    setRecordingMode(callState.session.meeting.activeRecordingMode ?? null);
+  }, [
+    callState.session.meeting.activeRecordingId,
+    callState.session.meeting.activeRecordingMode,
+    callState.session.meeting.title,
+  ]);
 
   useEffect(() => {
     mobileAudioPlayerRef.current?.setMuted(agentVoiceMuted);
@@ -1216,6 +1289,44 @@ export function MeetingRoomScreen({
   const callSessionId = callState.session.meeting.id;
   const conversationId = callState.session.meeting.conversationId;
   const isHost = callState.session.meeting.isOrganizer;
+
+  const handleStartRecording = useCallback(
+    async (mode: "audio_video" | "audio_only") => {
+      if (recordingBusy) return;
+      setRecordingBusy(true);
+      setRecordingModalOpen(false);
+      try {
+        await mobileApi.startRecording(serverUrl, token, callSessionId, mode);
+        setRecordingActive(true);
+        setRecordingMode(mode);
+      } catch (err) {
+        Alert.alert(
+          "Запись встречи",
+          err instanceof Error ? err.message : "Не удалось запустить запись встречи",
+        );
+      } finally {
+        setRecordingBusy(false);
+      }
+    },
+    [callSessionId, recordingBusy, serverUrl, token],
+  );
+
+  const handleStopRecording = useCallback(async () => {
+    if (recordingBusy) return;
+    setRecordingBusy(true);
+    try {
+      await mobileApi.stopRecording(serverUrl, token, callSessionId);
+      setRecordingActive(false);
+      setRecordingMode(null);
+    } catch (err) {
+      Alert.alert(
+        "Запись встречи",
+        err instanceof Error ? err.message : "Не удалось остановить запись встречи",
+      );
+    } finally {
+      setRecordingBusy(false);
+    }
+  }, [callSessionId, recordingBusy, serverUrl, token]);
 
   const refreshTranscript = useCallback(() => {
     void mobileApi
@@ -1391,9 +1502,15 @@ export function MeetingRoomScreen({
       meetingId: string;
       recordingId: string | null;
       status: string;
+      mode?: "audio_video" | "audio_only" | null;
     }) => {
       if (ev.meetingId !== callSessionId) return;
-      setRecordingActive(ev.status === "active");
+      const active = ev.status === "active";
+      setRecordingActive(active);
+      setRecordingMode(active ? (ev.mode ?? "audio_video") : null);
+      if (active) {
+        setRecordingModalOpen(false);
+      }
     };
     const onRoomUpdated = (ev: {
       meetingId: string;
@@ -1451,26 +1568,39 @@ export function MeetingRoomScreen({
   }, [callSessionId, conversationId, refreshInsights, refreshTranscript, socket]);
 
   const handleFloorUpdate = useCallback(
-    (speakingIdentities: string[], allowBargeIn = false) => {
-      if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") return;
-      const isAgentSpeaking =
-        activeAgentRef.current.status === "speaking" ||
-        (mobileAudioPlayerRef.current?.getIsPlaying() ?? false);
-      const bargeIn =
-        allowBargeIn &&
-        isAgentSpeaking &&
-        speakingIdentities.length > 0 &&
-        !bargeInSentDuringSpeechRef.current;
+    (samples: MobileFloorSpeakerSample[], forceSend = false): boolean => {
+      if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") {
+        mobileBargeInTrackerRef.current.reset();
+        lastMobileFloorKeyRef.current = "";
+        return false;
+      }
+
+      const playerState = mobileAudioPlayerRef.current?.getPlaybackState() ?? {
+        isPlaying: false,
+        priority: null,
+        startedAtMs: 0,
+      };
+      const evalRes = mobileBargeInTrackerRef.current.evaluate(samples, playerState, Date.now());
+      const bargeIn = evalRes.shouldBargeIn && !bargeInSentDuringSpeechRef.current;
+
       if (bargeIn) {
         bargeInSentDuringSpeechRef.current = true;
         mobileAudioPlayerRef.current?.stop();
       }
-      void mobileApi
-        .updateAgentFloor(serverUrl, token, callSessionId, {
-          speakingIdentities,
-          bargeIn,
-        })
-        .catch(() => {});
+
+      const sorted = samples.map((s) => s.identity).sort();
+      const key = `${sorted.join(",")}|${bargeIn ? "1" : "0"}`;
+      if (forceSend || key !== lastMobileFloorKeyRef.current || bargeIn) {
+        lastMobileFloorKeyRef.current = key;
+        void mobileApi
+          .updateAgentFloor(serverUrl, token, callSessionId, {
+            speakingIdentities: sorted,
+            bargeIn,
+          })
+          .catch(() => {});
+      }
+
+      return !bargeIn && playerState.isPlaying && evalRes.eligibleSpeakers.length > 0;
     },
     [callSessionId, serverUrl, token],
   );
@@ -2106,7 +2236,17 @@ export function MeetingRoomScreen({
         )}
         <RoomContent
           title={meetingTitle}
+          isHost={isHost}
           recordingActive={recordingActive}
+          recordingMode={recordingMode}
+          recordingBusy={recordingBusy}
+          onPressRecording={() => {
+            if (recordingActive) {
+              void handleStopRecording();
+            } else {
+              setRecordingModalOpen(true);
+            }
+          }}
           directCallRinging={callState.directCallRinging}
           startedAt={startedAtRef.current}
           initialAudio={callState.initialAudio}
@@ -2316,6 +2456,68 @@ export function MeetingRoomScreen({
             />
           )}
         </View>
+      </Modal>
+
+      <Modal
+        visible={!minimized && recordingModalOpen}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setRecordingModalOpen(false)}
+      >
+        <Pressable
+          style={styles.recordingBackdrop}
+          onPress={() => setRecordingModalOpen(false)}
+        >
+          <Pressable style={styles.recordingCard} onPress={() => {}}>
+            <View style={styles.recordingHeader}>
+              <Text style={styles.recordingTitle}>Серверная запись встречи</Text>
+              <Pressable
+                hitSlop={8}
+                onPress={() => setRecordingModalOpen(false)}
+                style={({ pressed }) => [pressed && { opacity: 0.72 }]}
+              >
+                <Ionicons name="close" size={20} color={colors.textMuted} />
+              </Pressable>
+            </View>
+            <Pressable
+              testID="mobile-start-recording-audio-video-btn"
+              disabled={recordingBusy}
+              onPress={() => void handleStartRecording("audio_video")}
+              style={({ pressed }) => [
+                styles.recordingOptionBtn,
+                pressed && { opacity: 0.78 },
+                recordingBusy && { opacity: 0.5 },
+              ]}
+            >
+              <Ionicons name="videocam-outline" size={20} color="#38bdf8" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.recordingOptionTitle}>Видео + звук</Text>
+                <Text style={styles.recordingOptionDesc}>
+                  MP4 • камеры, показ экрана и аудио
+                </Text>
+              </View>
+            </Pressable>
+            <Pressable
+              testID="mobile-start-recording-audio-only-btn"
+              disabled={recordingBusy}
+              onPress={() => void handleStartRecording("audio_only")}
+              style={({ pressed }) => [
+                styles.recordingOptionBtn,
+                pressed && { opacity: 0.78 },
+                recordingBusy && { opacity: 0.5 },
+              ]}
+            >
+              <Ionicons name="mic-outline" size={20} color="#34d399" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.recordingOptionTitle}>Только звук</Text>
+                <Text style={styles.recordingOptionDesc}>
+                  MP3 • только аудиодорожка на сервере
+                </Text>
+              </View>
+            </Pressable>
+          </Pressable>
+        </Pressable>
       </Modal>
 
       <Modal
@@ -2643,4 +2845,49 @@ const createStyles = (colors: ThemePalette) =>
       borderRadius: 10,
     },
     inviteActionText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+    recordingBackdrop: {
+      flex: 1,
+      backgroundColor: "rgba(0, 0, 0, 0.55)",
+      justifyContent: "center",
+      paddingHorizontal: 20,
+    },
+    recordingCard: {
+      backgroundColor: colors.surface,
+      borderRadius: 16,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+      padding: 16,
+      gap: 10,
+    },
+    recordingHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: 4,
+    },
+    recordingTitle: {
+      color: colors.text,
+      fontSize: 15,
+      fontWeight: "700",
+    },
+    recordingOptionBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 12,
+      backgroundColor: colors.surfaceAlt,
+      borderRadius: 12,
+      padding: 12,
+      borderWidth: 1,
+      borderColor: colors.surfaceBorder,
+    },
+    recordingOptionTitle: {
+      color: colors.text,
+      fontSize: 14,
+      fontWeight: "600",
+    },
+    recordingOptionDesc: {
+      color: colors.textMuted,
+      fontSize: 12,
+      marginTop: 2,
+    },
   });

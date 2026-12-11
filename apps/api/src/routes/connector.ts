@@ -11,6 +11,7 @@ import {
   connectorChatMentionReplySchema,
   connectorCreateMeetingSchema,
   connectorHeartbeatSchema,
+  connectorReportAiUsageSchema,
   connectorRoomEndSchema,
   connectorRoomInviteSchema,
   connectorRoomLobbySchema,
@@ -60,6 +61,7 @@ import {
   saveOAuthTokens,
   setLatestMeetingHeartbeat,
 } from "../services/ai-config.js";
+import { recordAiUsage } from "../services/ai-usage.js";
 import {
   dispatchCallEndedWebhooks,
   dispatchRecordingReadyWebhooks,
@@ -94,6 +96,8 @@ import {
   canAuthAccessMeetingTranscriptByConversation,
   emitToEligibleMeetingTranscriptUsers,
   listVisibleMeetingsForUser,
+  markMeetingDirectFollowUpWindow,
+  markSessionSpeechStarted,
   postSystemMessage,
 } from "./meetings.js";
 import { markSenderReadAndNotifyNewMessage } from "./messenger.js";
@@ -588,9 +592,16 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
         createdAt: new Date().toISOString(),
       };
 
+      markSessionSpeechStarted(session.id, parsed.data.priority);
+
       getSocketServer()
         ?.to(`conversation:${meeting.conversationId}`)
         .emit("meeting:agent_speech", speechEvent);
+
+      const trimmedSpeech = parsed.data.text.trim();
+      if (trimmedSpeech.endsWith("?") || /^да,\s*слушаю/i.test(trimmedSpeech)) {
+        markMeetingDirectFollowUpWindow(meeting.id, 11_000);
+      }
 
       return reply.code(201).send({ ok: true, speech: speechEvent });
     },
@@ -1084,6 +1095,39 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
         canPublish,
       });
 
+      const [recentSegRows, [insightsRow]] = await Promise.all([
+        db
+          .select()
+          .from(meetingTranscriptSegments)
+          .where(eq(meetingTranscriptSegments.callSessionId, row.meeting.id))
+          .orderBy(desc(meetingTranscriptSegments.createdAt))
+          .limit(40),
+        db
+          .select()
+          .from(meetingAiInsights)
+          .where(eq(meetingAiInsights.callSessionId, row.meeting.id))
+          .limit(1),
+      ]);
+
+      const recentUtterances: TranscriptUtteranceDTO[] = recentSegRows.reverse().map((s) => ({
+        id: s.id,
+        meetingId: row.meeting.id,
+        conversationId: row.meeting.conversationId,
+        speakerId: s.speakerUserId,
+        speakerIdentity: s.speakerIdentity,
+        speakerName: s.speakerName,
+        text: s.text,
+        isFinal: s.isFinal,
+        source: s.source,
+        language: s.language,
+        confidence: s.confidence !== null ? s.confidence / 10000 : null,
+        wakeWordDetected: s.wakeWordDetected,
+        wakeCommand: s.wakeCommand,
+        startedAt: s.startedAt.toISOString(),
+        endedAt: s.endedAt.toISOString(),
+        createdAt: s.createdAt.toISOString(),
+      }));
+
       return reply.send({
         sessionId: row.session.id,
         meetingId: row.meeting.id,
@@ -1098,6 +1142,18 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
           identity: row.session.livekitIdentity,
           canPublish,
         },
+        recentUtterances,
+        insights: insightsRow
+          ? {
+              summary: insightsRow.summary,
+              decisions: Array.isArray(insightsRow.decisions) ? insightsRow.decisions : [],
+              actionItems: Array.isArray(insightsRow.actionItems) ? insightsRow.actionItems : [],
+              openQuestions: Array.isArray(insightsRow.openQuestions)
+                ? insightsRow.openQuestions
+                : [],
+              updatedAt: insightsRow.updatedAt.toISOString(),
+            }
+          : null,
       });
     },
   );
@@ -2212,5 +2268,25 @@ export async function registerConnectorRoutes(app: FastifyInstance): Promise<voi
       app.log.warn({ err }, "Invalid LiveKit webhook");
       return reply.code(400).send({ error: "Invalid LiveKit webhook" });
     }
+  });
+
+  // Телеметрия затрат ИИ-агента «Плюшкин» (LLM / STT / TTS)
+  app.post("/api/v1/connector/usage", async (request, reply) => {
+    const agent = await requireAgentSecret(request, reply);
+    if (!agent) return;
+
+    const parsed = connectorReportAiUsageSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "Invalid AI usage payload",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    const id = await recordAiUsage({
+      ...parsed.data,
+      agentId: agent.id,
+    });
+    return reply.code(201).send({ ok: true, id });
   });
 }

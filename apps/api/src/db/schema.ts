@@ -17,6 +17,9 @@ import type {
   AgentSessionStatus,
   AgentToolProvider,
   AgentWebhookPayload,
+  AiUsageCostSource,
+  AiUsageOperation,
+  AiUsageServiceType,
   ChatFolderConversationType,
   ChatFolderIcon,
   ExchangeCalendarAttendeeDTO,
@@ -990,4 +993,39 @@ export const aiAgentToolLogs = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index("ai_agent_tool_logs_session_idx").on(table.callSessionId, table.createdAt)],
+);
+
+export const aiAgentUsageLogs = pgTable(
+  "ai_agent_usage_logs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    agentId: uuid("agent_id").references(() => aiAgents.id, { onDelete: "set null" }),
+    callSessionId: uuid("call_session_id").references(() => callSessions.id, {
+      onDelete: "set null",
+    }),
+    conversationId: uuid("conversation_id").references(() => conversations.id, {
+      onDelete: "set null",
+    }),
+    serviceType: text("service_type").$type<AiUsageServiceType>().notNull(),
+    operation: text("operation").$type<AiUsageOperation>().notNull().default("other"),
+    provider: text("provider").notNull(),
+    model: text("model").notNull().default(""),
+    status: text("status").$type<"ok" | "error">().notNull().default("ok"),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    cachedTokens: integer("cached_tokens").notNull().default(0),
+    totalTokens: integer("total_tokens").notNull().default(0),
+    audioDurationMs: integer("audio_duration_ms").notNull().default(0),
+    charactersCount: integer("characters_count").notNull().default(0),
+    latencyMs: integer("latency_ms").notNull().default(0),
+    costMicroUsd: bigint("cost_micro_usd", { mode: "number" }).notNull().default(0),
+    costSource: text("cost_source").$type<AiUsageCostSource>().notNull().default("estimated"),
+    errorMessage: text("error_message"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("ai_agent_usage_created_idx").on(table.createdAt),
+    index("ai_agent_usage_service_created_idx").on(table.serviceType, table.createdAt),
+    index("ai_agent_usage_call_created_idx").on(table.callSessionId, table.createdAt),
+  ],
 );

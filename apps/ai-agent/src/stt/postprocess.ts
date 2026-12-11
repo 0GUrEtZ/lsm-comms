@@ -203,6 +203,7 @@ function formatInsightsAsMarkdown(
 
 export async function generateMeetingSummaryAndInsights(input: {
   cfg: AiAgentRuntimeConfigDTO;
+  meetingId?: string;
   meetingTitle: string;
   clientSegments: TranscriptUtteranceDTO[];
   recordingTranscript: string | null;
@@ -247,6 +248,10 @@ export async function generateMeetingSummaryAndInsights(input: {
     jsonMode: true,
     maxTokens: 2000,
     timeoutMs: 45_000,
+    usageContext: {
+      operation: "post_process",
+      callSessionId: input.meetingId,
+    },
     messages: [
       {
         role: "system",
@@ -347,6 +352,7 @@ export async function processRecordingReadyWebhook(
 
   const { markdown, insights } = await generateMeetingSummaryAndInsights({
     cfg,
+    meetingId: payload.meetingId,
     meetingTitle: existing.title,
     clientSegments: existing.segments,
     recordingTranscript,
@@ -395,6 +401,7 @@ export async function processCallEndedSummaryIfApplicable(input: {
 
   const { markdown, insights } = await generateMeetingSummaryAndInsights({
     cfg,
+    meetingId: input.meetingId,
     meetingTitle: input.meetingTitle || existing.title,
     clientSegments: existing.segments,
     recordingTranscript: null,

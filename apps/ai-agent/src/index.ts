@@ -140,7 +140,10 @@ async function main() {
       bodyObj.text?.trim() ||
       "Привет! Я Плюшкин. Голос настроен, задержки снижены, готов помочь на встрече.";
     const preferredFormat = bodyObj.preferredFormat === "wav" ? "wav" : "mp3";
-    const synth = await synthesizeLocalSpeech(effectiveCfg, previewText, { preferredFormat });
+    const synth = await synthesizeLocalSpeech(effectiveCfg, previewText, {
+      preferredFormat,
+      skipUsageTracking: true,
+    });
 
     const resolvedVoice = synth.voiceUsed ?? effectiveCfg.ttsVoice;
     return reply.send({
@@ -212,6 +215,7 @@ async function main() {
       audioBase64: bodyObj.audioBase64,
       mimeType: bodyObj.mimeType || "audio/wav",
       language: bodyObj.language || "ru",
+      skipUsageTracking: Boolean(bodyObj.internalProxy),
     });
 
     if (res.error) {

@@ -1,5 +1,6 @@
 import type { AiAgentRuntimeConfigDTO, SpeakerPrivilegeTier } from "@lsm/shared";
 import { persistRefreshedOAuthTokens } from "../config-client.js";
+import { reportLlmUsage, type AiUsageContext } from "../usage-tracker.js";
 
 export interface LlmToolDefinition {
   name: string;
@@ -20,15 +21,52 @@ export interface LlmMessage {
   toolCalls?: LlmToolCall[];
 }
 
+export interface LlmUsageMeta {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  totalTokens?: number;
+  providerCostUsd?: number | null;
+}
+
 export interface LlmCompletionResult {
   content: string;
   toolCalls: LlmToolCall[];
   providerUsed: string;
   modelUsed: string;
+  usage?: LlmUsageMeta;
+}
+
+function estimateMessageTokens(messages: LlmMessage[]): number {
+  let chars = 0;
+  for (const m of messages) {
+    chars += (m.content?.length ?? 0) + 12;
+    if (m.toolCalls?.length) {
+      chars += JSON.stringify(m.toolCalls).length;
+    }
+  }
+  return Math.max(1, Math.ceil(chars / 4));
+}
+
+function estimateCompletionTokens(content: string, toolCalls: LlmToolCall[]): number {
+  let chars = content.length;
+  if (toolCalls.length > 0) {
+    chars += JSON.stringify(toolCalls).length;
+  }
+  return Math.max(1, Math.ceil(chars / 4));
 }
 
 const DEFAULT_VOICE_TIMEOUT_MS = 16_000;
 const RETRYABLE_HTTP_RE = /HTTP (429|500|502|503|504)\b/;
+
+function buildRequestSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([timeoutSignal, externalSignal]);
+  }
+  return externalSignal;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -112,6 +150,7 @@ async function callOpenAiStyle(input: {
   jsonMode?: boolean;
   maxTokens?: number;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
   providerLabel: string;
 }): Promise<LlmCompletionResult> {
   const formattedMessages = input.messages.map((m) => {
@@ -179,7 +218,7 @@ async function callOpenAiStyle(input: {
     method: "POST",
     headers: reqHeaders,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
+    signal: buildRequestSignal(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS, input.abortSignal),
   });
 
   if (!res.ok) {
@@ -197,6 +236,14 @@ async function callOpenAiStyle(input: {
         }>;
       };
     }>;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number };
+      cost?: number;
+      total_cost?: number;
+    };
   };
 
   const msg = data.choices?.[0]?.message;
@@ -218,11 +265,42 @@ async function callOpenAiStyle(input: {
       };
     });
 
+  const content = msg?.content?.trim() ?? "";
+  const rawCost =
+    typeof data.usage?.cost === "number"
+      ? data.usage.cost
+      : typeof data.usage?.total_cost === "number"
+        ? data.usage.total_cost
+        : null;
+  const inputTokens =
+    typeof data.usage?.prompt_tokens === "number"
+      ? data.usage.prompt_tokens
+      : estimateMessageTokens(input.messages);
+  const outputTokens =
+    typeof data.usage?.completion_tokens === "number"
+      ? data.usage.completion_tokens
+      : estimateCompletionTokens(content, toolCalls);
+  const cachedTokens =
+    typeof data.usage?.prompt_tokens_details?.cached_tokens === "number"
+      ? data.usage.prompt_tokens_details.cached_tokens
+      : 0;
+  const totalTokens =
+    typeof data.usage?.total_tokens === "number"
+      ? data.usage.total_tokens
+      : inputTokens + outputTokens;
+
   return {
-    content: msg?.content?.trim() ?? "",
+    content,
     toolCalls,
     providerUsed: input.providerLabel,
     modelUsed: input.model,
+    usage: {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      totalTokens,
+      providerCostUsd: rawCost,
+    },
   };
 }
 
@@ -238,6 +316,7 @@ async function callAnthropicStyle(input: {
   jsonMode?: boolean;
   maxTokens?: number;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
 }): Promise<LlmCompletionResult> {
   const systemMsg = input.messages
     .filter((m) => m.role === "system")
@@ -328,7 +407,7 @@ async function callAnthropicStyle(input: {
       method: "POST",
       headers: reqHeaders,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
+      signal: buildRequestSignal(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS, input.abortSignal),
     });
 
     if (!res.ok) {
@@ -344,6 +423,11 @@ async function callAnthropicStyle(input: {
         | { type: "text"; text?: string }
         | { type: "tool_use"; id?: string; name?: string; input?: Record<string, unknown> }
       >;
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_read_input_tokens?: number;
+      };
     };
     return { data, usedPrefill: usePrefill };
   };
@@ -378,11 +462,30 @@ async function callAnthropicStyle(input: {
     finalContent = finalContent.replace(/^```json\s*|\s*```$/gi, "").trim();
   }
 
+  const inputTokens =
+    typeof resp.data.usage?.input_tokens === "number"
+      ? resp.data.usage.input_tokens
+      : estimateMessageTokens(input.messages);
+  const outputTokens =
+    typeof resp.data.usage?.output_tokens === "number"
+      ? resp.data.usage.output_tokens
+      : estimateCompletionTokens(finalContent, toolCalls);
+  const cachedTokens =
+    typeof resp.data.usage?.cache_read_input_tokens === "number"
+      ? resp.data.usage.cache_read_input_tokens
+      : 0;
+
   return {
     content: finalContent,
     toolCalls,
     providerUsed: input.isOAuthBearer ? "oauth_anthropic" : "anthropic",
     modelUsed: input.model,
+    usage: {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      totalTokens: inputTokens + outputTokens,
+    },
   };
 }
 
@@ -398,6 +501,7 @@ async function callGeminiStyle(input: {
   jsonMode?: boolean;
   maxTokens?: number;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
 }): Promise<LlmCompletionResult> {
   const systemText = input.messages
     .filter((m) => m.role === "system")
@@ -497,7 +601,7 @@ async function callGeminiStyle(input: {
     method: "POST",
     headers: reqHeaders,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS),
+    signal: buildRequestSignal(input.timeoutMs ?? DEFAULT_VOICE_TIMEOUT_MS, input.abortSignal),
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
@@ -513,6 +617,12 @@ async function callGeminiStyle(input: {
         }>;
       };
     }>;
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      totalTokenCount?: number;
+      cachedContentTokenCount?: number;
+    };
   };
 
   let text = "";
@@ -528,11 +638,35 @@ async function callGeminiStyle(input: {
     }
   }
 
+  const finalContent = text.trim();
+  const inputTokens =
+    typeof data.usageMetadata?.promptTokenCount === "number"
+      ? data.usageMetadata.promptTokenCount
+      : estimateMessageTokens(input.messages);
+  const outputTokens =
+    typeof data.usageMetadata?.candidatesTokenCount === "number"
+      ? data.usageMetadata.candidatesTokenCount
+      : estimateCompletionTokens(finalContent, toolCalls);
+  const cachedTokens =
+    typeof data.usageMetadata?.cachedContentTokenCount === "number"
+      ? data.usageMetadata.cachedContentTokenCount
+      : 0;
+  const totalTokens =
+    typeof data.usageMetadata?.totalTokenCount === "number"
+      ? data.usageMetadata.totalTokenCount
+      : inputTokens + outputTokens;
+
   return {
-    content: text.trim(),
+    content: finalContent,
     toolCalls,
     providerUsed: input.isOAuthBearer ? "oauth_gemini" : "gemini",
     modelUsed: input.model,
+    usage: {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      totalTokens,
+    },
   };
 }
 
@@ -1199,6 +1333,31 @@ function runLocalHeuristic(input: {
     };
   }
 
+  // Repeat / resume interrupted speech memory (handles "повтори", "что ты хотел сказать?", "договори")
+  if (
+    /(повтори|что\s+(ты\s+)?хотел\s+сказать|что\s+(ты\s+)?говорил|договори|скажи\s+ещ[её]\s+раз|ещ[её]\s+раз\s+повтори|продолжи|теперь\s+говори)/i.test(
+      cmdLower,
+    )
+  ) {
+    const interruptedMatch = lastUser.match(
+      /ВАЖНО\s+[—-]\s+твоя\s+последняя\s+недосказанная\/перебитая\s+реплика[^:]*:\s*\n"([^"]+)"/i,
+    );
+    const lastSpokenMatch = lastUser.match(
+      /Твоя\s+последняя\s+сказанная\s+реплика:\s*\n"([^"]+)"/i,
+    );
+    const remembered = interruptedMatch?.[1]?.trim() || lastSpokenMatch?.[1]?.trim();
+    if (remembered) {
+      return {
+        content: interruptedMatch?.[1]
+          ? `Я хотел сказать следующее: ${remembered}`
+          : `Повторяю: ${remembered}`,
+        toolCalls: [],
+        providerUsed: "local_heuristic",
+        modelUsed: "builtin-ru-v2",
+      };
+    }
+  }
+
   // Conversational human responses (no robotic capability list spam!)
   if (/^(привет|здравствуй|добрый\s+(день|вечер|утро)|хай)/i.test(cmdLower)) {
     return {
@@ -1272,19 +1431,38 @@ export async function runLlmCompletion(input: {
   jsonMode?: boolean;
   maxTokens?: number;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
   preferFastModel?: boolean;
   speakerTier?: SpeakerPrivilegeTier;
+  usageContext?: AiUsageContext;
 }): Promise<LlmCompletionResult> {
   const { config: cfg, messages, tools, jsonMode } = input;
 
+  if (input.abortSignal?.aborted) {
+    const abortErr = new Error("LLM request aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+
   if (cfg.llmProvider === "local_heuristic") {
-    return runLocalHeuristic({
+    const startedAt = Date.now();
+    const res = runLocalHeuristic({
       messages,
       tools,
       jsonMode,
       speakerTier: input.speakerTier,
       isExternalFallback: false,
     });
+    reportLlmUsage({
+      provider: res.providerUsed,
+      model: res.modelUsed,
+      status: "ok",
+      inputTokens: 0,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      context: input.usageContext,
+    });
+    return res;
   }
 
   const rawModels: string[] = [];
@@ -1318,6 +1496,7 @@ export async function runLlmCompletion(input: {
         jsonMode,
         maxTokens: input.maxTokens,
         timeoutMs: input.timeoutMs,
+        abortSignal: input.abortSignal,
       });
     }
 
@@ -1335,6 +1514,7 @@ export async function runLlmCompletion(input: {
         jsonMode,
         maxTokens: input.maxTokens,
         timeoutMs: input.timeoutMs,
+        abortSignal: input.abortSignal,
       });
     }
 
@@ -1355,6 +1535,7 @@ export async function runLlmCompletion(input: {
           jsonMode,
           maxTokens: input.maxTokens,
           timeoutMs: input.timeoutMs,
+          abortSignal: input.abortSignal,
         });
       }
       if (cfg.oauthApiProtocol === "gemini") {
@@ -1370,6 +1551,7 @@ export async function runLlmCompletion(input: {
           jsonMode,
           maxTokens: input.maxTokens,
           timeoutMs: input.timeoutMs,
+          abortSignal: input.abortSignal,
         });
       }
       return await callOpenAiStyle({
@@ -1383,6 +1565,7 @@ export async function runLlmCompletion(input: {
         jsonMode,
         maxTokens: input.maxTokens,
         timeoutMs: input.timeoutMs,
+        abortSignal: input.abortSignal,
         providerLabel: "oauth_openai",
       });
     }
@@ -1402,6 +1585,7 @@ export async function runLlmCompletion(input: {
         jsonMode,
         maxTokens: input.maxTokens,
         timeoutMs: input.timeoutMs,
+        abortSignal: input.abortSignal,
         providerLabel: "openrouter",
       });
     }
@@ -1424,6 +1608,7 @@ export async function runLlmCompletion(input: {
         jsonMode,
         maxTokens: input.maxTokens,
         timeoutMs: input.timeoutMs,
+        abortSignal: input.abortSignal,
         providerLabel: "modelproxy",
       });
     }
@@ -1440,26 +1625,99 @@ export async function runLlmCompletion(input: {
       jsonMode,
       maxTokens: input.maxTokens,
       timeoutMs: input.timeoutMs,
+      abortSignal: input.abortSignal,
       providerLabel: "openai_compatible",
     });
+  };
+
+  const resolveEffectiveBaseUrl = (): string | null => {
+    if (cfg.llmProvider === "modelproxy") return cfg.modelProxyUrl || "https://api.modelproxy.org/v1";
+    if (cfg.llmProvider === "oauth_subscription") return cfg.oauthApiBaseUrl || cfg.llmBaseUrl || null;
+    return cfg.llmBaseUrl || null;
   };
 
   for (let i = 0; i < modelsToTry.length; i++) {
     const model = modelsToTry[i]!;
     const attemptStart = Date.now();
     try {
-      return await invokeModel(model);
+      const result = await invokeModel(model);
+      reportLlmUsage({
+        provider: result.providerUsed,
+        model: result.modelUsed,
+        baseUrl: resolveEffectiveBaseUrl(),
+        status: "ok",
+        inputTokens: result.usage?.inputTokens ?? 0,
+        outputTokens: result.usage?.outputTokens ?? 0,
+        cachedTokens: result.usage?.cachedTokens ?? 0,
+        totalTokens: result.usage?.totalTokens ?? 0,
+        providerCostUsd: result.usage?.providerCostUsd ?? null,
+        latencyMs: Date.now() - attemptStart,
+        context: input.usageContext,
+      });
+      return result;
     } catch (err) {
+      if (input.abortSignal?.aborted) {
+        const abortErr = new Error("LLM request aborted");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
       lastError = err instanceof Error ? err : new Error(String(err));
       const elapsed = Date.now() - attemptStart;
+      reportLlmUsage({
+        provider: cfg.llmProvider,
+        model,
+        baseUrl: resolveEffectiveBaseUrl(),
+        status: "error",
+        inputTokens: 0,
+        outputTokens: 0,
+        latencyMs: elapsed,
+        errorMessage: lastError.message,
+        context: input.usageContext,
+      });
       const isLastModel = i === modelsToTry.length - 1;
       // Do one quick retry on the same model only if it failed fast (< 2.5s) or has no fallback models left
-      if (isRetryableLlmError(err) && (isLastModel || elapsed < 2_500)) {
+      if (isRetryableLlmError(err) && !input.abortSignal?.aborted && (isLastModel || elapsed < 2_500)) {
         await sleep(250);
+        if (input.abortSignal?.aborted) {
+          const abortErr = new Error("LLM request aborted");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        const retryStart = Date.now();
         try {
-          return await invokeModel(model);
+          const retryResult = await invokeModel(model);
+          reportLlmUsage({
+            provider: retryResult.providerUsed,
+            model: retryResult.modelUsed,
+            baseUrl: resolveEffectiveBaseUrl(),
+            status: "ok",
+            inputTokens: retryResult.usage?.inputTokens ?? 0,
+            outputTokens: retryResult.usage?.outputTokens ?? 0,
+            cachedTokens: retryResult.usage?.cachedTokens ?? 0,
+            totalTokens: retryResult.usage?.totalTokens ?? 0,
+            providerCostUsd: retryResult.usage?.providerCostUsd ?? null,
+            latencyMs: Date.now() - retryStart,
+            context: input.usageContext,
+          });
+          return retryResult;
         } catch (retryErr) {
+          if (input.abortSignal?.aborted) {
+            const abortErr = new Error("LLM request aborted");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
           lastError = retryErr instanceof Error ? retryErr : new Error(String(retryErr));
+          reportLlmUsage({
+            provider: cfg.llmProvider,
+            model,
+            baseUrl: resolveEffectiveBaseUrl(),
+            status: "error",
+            inputTokens: 0,
+            outputTokens: 0,
+            latencyMs: Date.now() - retryStart,
+            errorMessage: lastError.message,
+            context: input.usageContext,
+          });
         }
       }
     }

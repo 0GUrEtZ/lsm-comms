@@ -2,6 +2,7 @@ import {
   computeTextSimilarity,
   sanitizeTextForSpeech,
   type AgentSpeechEventDTO,
+  type BargeInPlaybackState,
 } from "@lsm/shared";
 
 /**
@@ -20,6 +21,8 @@ export class AgentAudioPlayer {
   private watchdogTimer: number | null = null;
   private isPlaying = false;
   private playingViaLivekit = false;
+  private currentPriority: "direct" | "heartbeat" | null = null;
+  private startedAtMs = 0;
   private lastSpokenText = "";
   private lastEndedAt = 0;
   private onSpeakingChange?: (speaking: boolean, speechId: string | null) => void;
@@ -43,6 +46,14 @@ export class AgentAudioPlayer {
 
   public getIsPlaying(): boolean {
     return this.isPlaying;
+  }
+
+  public getPlaybackState(): BargeInPlaybackState {
+    return {
+      isPlaying: this.isPlaying,
+      priority: this.currentPriority,
+      startedAtMs: this.startedAtMs,
+    };
   }
 
   /**
@@ -100,13 +111,19 @@ export class AgentAudioPlayer {
     }
     if (this.isPlaying) {
       this.isPlaying = false;
+      this.currentPriority = null;
+      this.startedAtMs = 0;
       this.lastEndedAt = Date.now();
       this.onSpeakingChange?.(false, null);
+    } else {
+      this.currentPriority = null;
+      this.startedAtMs = 0;
     }
   }
 
   public play(event: AgentSpeechEventDTO): void {
     const cleanText = sanitizeTextForSpeech(event.text) || event.text.trim();
+    const priority = event.priority ?? "direct";
     if (event.deliveredViaLivekit) {
       this.stop();
       this.lastSpokenText = cleanText;
@@ -114,6 +131,8 @@ export class AgentAudioPlayer {
         const seq = this.playSeq;
         this.playingViaLivekit = true;
         this.isPlaying = true;
+        this.currentPriority = priority;
+        this.startedAtMs = Date.now();
         this.onSpeakingChange?.(true, event.speechId);
         if (typeof window !== "undefined") {
           const estMs = Math.min(25_000, Math.max(1_800, cleanText.length * 65));
@@ -121,6 +140,8 @@ export class AgentAudioPlayer {
             if (seq === this.playSeq && this.isPlaying) {
               this.playingViaLivekit = false;
               this.isPlaying = false;
+              this.currentPriority = null;
+              this.startedAtMs = 0;
               this.lastEndedAt = Date.now();
               this.onSpeakingChange?.(false, null);
             }
@@ -134,6 +155,8 @@ export class AgentAudioPlayer {
     this.stop();
     const seq = ++this.playSeq;
     this.lastSpokenText = cleanText;
+    this.currentPriority = priority;
+    this.startedAtMs = Date.now();
 
     // 1. Server-synthesized neural/local TTS (Edge Neural / Piper / OpenAI-compatible / OS TTS)
     if (event.audioBase64 && event.audioMimeType) {
@@ -172,6 +195,8 @@ export class AgentAudioPlayer {
           }
           if (seq === this.playSeq && this.isPlaying) {
             this.isPlaying = false;
+            this.currentPriority = null;
+            this.startedAtMs = 0;
             this.lastEndedAt = Date.now();
             this.onSpeakingChange?.(false, null);
           }
@@ -217,6 +242,8 @@ export class AgentAudioPlayer {
       if (seq !== this.playSeq) return;
       if (this.isPlaying) {
         this.isPlaying = false;
+        this.currentPriority = null;
+        this.startedAtMs = 0;
         this.lastEndedAt = Date.now();
         this.onSpeakingChange?.(false, null);
       }

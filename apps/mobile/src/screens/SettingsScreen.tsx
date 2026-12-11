@@ -17,6 +17,8 @@ import {
   getDefaultMobileVoiceForEngine,
   MOBILE_TTS_VOICES,
   type AgentPoolStatusDTO,
+  type AiAgentUsageStatsDTO,
+  type AiUsageRange,
   type PublicUser,
   type TtsEngine,
 } from "../types";
@@ -53,6 +55,9 @@ export function SettingsScreen({
   const [busy, setBusy] = useState(false);
   const [aiPool, setAiPool] = useState<AgentPoolStatusDTO | null>(null);
   const [poolBusy, setPoolBusy] = useState(false);
+  const [aiUsage, setAiUsage] = useState<AiAgentUsageStatsDTO | null>(null);
+  const [aiUsageRange, setAiUsageRange] = useState<AiUsageRange>("7d");
+  const [aiUsageLoading, setAiUsageLoading] = useState(false);
   const [ttsEngine, setTtsEngine] = useState<TtsEngine>("auto");
   const [ttsVoice, setTtsVoice] = useState<string>("ru_m5");
   const [ttsBusy, setTtsBusy] = useState(false);
@@ -90,6 +95,16 @@ export function SettingsScreen({
       })
       .catch(() => {});
   }, [serverUrl, token, user.role]);
+
+  useEffect(() => {
+    if (user.role !== "admin") return;
+    setAiUsageLoading(true);
+    void mobileApi
+      .getAdminAiUsageStats(serverUrl, token, aiUsageRange)
+      .then((res) => setAiUsage(res.stats))
+      .catch(() => {})
+      .finally(() => setAiUsageLoading(false));
+  }, [aiUsageRange, serverUrl, token, user.role]);
 
   const handleSaveTtsVoice = async () => {
     setTtsBusy(true);
@@ -650,6 +665,101 @@ export function SettingsScreen({
                 <Text style={styles.primaryBtnText}>+1 Плюшкин</Text>
               </Pressable>
             </View>
+          )}
+        </View>
+      )}
+
+      {user.role === "admin" && (
+        <View style={styles.section} testID="settings-ai-usage-section">
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={styles.sectionTitle}>Затраты «Плюшкина»</Text>
+            <Pressable
+              style={({ pressed }) => [
+                styles.secondaryBtn,
+                { paddingVertical: 5, paddingHorizontal: 10 },
+                aiUsageLoading && { opacity: 0.5 },
+                pressed && { opacity: 0.72 },
+              ]}
+              disabled={aiUsageLoading}
+              onPress={() => {
+                setAiUsageLoading(true);
+                void mobileApi
+                  .getAdminAiUsageStats(serverUrl, token, aiUsageRange)
+                  .then((res) => setAiUsage(res.stats))
+                  .catch(() => {})
+                  .finally(() => setAiUsageLoading(false));
+              }}
+            >
+              <Ionicons name="refresh-outline" size={14} color={colors.text} />
+              <Text style={[styles.secondaryBtnText, { fontSize: 11 }]}>Обновить</Text>
+            </Pressable>
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {(
+              [
+                { id: "24h", label: "24ч" },
+                { id: "7d", label: "7д" },
+                { id: "30d", label: "30д" },
+                { id: "all", label: "Всё" },
+              ] as const
+            ).map((opt) => {
+              const active = aiUsageRange === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  testID={`settings-ai-usage-range-${opt.id}`}
+                  style={({ pressed }) => [
+                    styles.secondaryBtn,
+                    {
+                      paddingVertical: 6,
+                      paddingHorizontal: 10,
+                      backgroundColor: active ? colors.violetSurface : colors.bg,
+                      borderWidth: 1,
+                      borderColor: active ? colors.violet : colors.surfaceBorder,
+                    },
+                    pressed && { opacity: 0.72 },
+                  ]}
+                  onPress={() => setAiUsageRange(opt.id)}
+                >
+                  <Text
+                    style={[
+                      styles.secondaryBtnText,
+                      { fontSize: 11.5, color: active ? colors.violetText : colors.text },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {aiUsage ? (
+            <>
+              <Text style={styles.metaText}>
+                {`Итого: $${aiUsage.totals.totalCostUsd < 0.01 && aiUsage.totals.totalCostUsd > 0 ? aiUsage.totals.totalCostUsd.toFixed(4) : aiUsage.totals.totalCostUsd.toFixed(2)} • Запросов: ${aiUsage.totals.totalRequests}${aiUsage.totals.errorRequests > 0 ? ` (ош. ${aiUsage.totals.errorRequests})` : ""}`}
+              </Text>
+              <Text style={styles.metaText}>
+                {`Токены LLM: ${aiUsage.totals.totalTokens.toLocaleString("ru-RU")} (вх. ${aiUsage.totals.inputTokens.toLocaleString("ru-RU")} / исх. ${aiUsage.totals.outputTokens.toLocaleString("ru-RU")})`}
+              </Text>
+              <Text style={styles.metaText}>
+                {`Речь: STT ${aiUsage.totals.totalAudioSec} с • TTS ${aiUsage.totals.totalTtsChars.toLocaleString("ru-RU")} симв. • Ср. ${aiUsage.totals.avgLatencyMs} мс`}
+              </Text>
+              {aiUsage.byModel.slice(0, 3).map((m) => (
+                <Text
+                  key={`${m.serviceType}-${m.provider}-${m.model}`}
+                  style={styles.metaText}
+                  numberOfLines={1}
+                >
+                  {`• [${m.serviceType.toUpperCase()}] ${m.model} (${m.requests} запр.) — $${m.costUsd < 0.01 && m.costUsd > 0 ? m.costUsd.toFixed(4) : m.costUsd.toFixed(2)}`}
+                </Text>
+              ))}
+            </>
+          ) : (
+            <Text style={styles.metaText}>
+              {aiUsageLoading ? "Загрузка статистики затрат..." : "Нет данных по затратам."}
+            </Text>
           )}
         </View>
       )}
