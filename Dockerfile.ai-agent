@@ -43,6 +43,7 @@ RUN python3 -m venv /opt/tts-venv \
       --index-url https://download.pytorch.org/whl/cpu torch
 
 ARG PRELOAD_TTS_MODELS=true
+ARG PRELOAD_STT_MODELS=true
 
 RUN mkdir -p /opt/piper-models /opt/stt-models /opt/tts-models/silero /opt/tts-models/teratts-v2 \
   && cd /opt/piper-models \
@@ -51,15 +52,19 @@ RUN mkdir -p /opt/piper-models /opt/stt-models /opt/tts-models/silero /opt/tts-m
   && if [ "$PRELOAD_TTS_MODELS" = "true" ]; then \
        wget -qO /opt/tts-models/silero/v5_ru.pt https://models.silero.ai/models/tts/ru/v5_ru.pt \
        && HF_HUB_DISABLE_XET=1 /opt/tts-venv/bin/python -c 'from huggingface_hub import snapshot_download; snapshot_download("TeraSpace/TeraTTSv2", local_dir="/opt/tts-models/teratts-v2", ignore_patterns=["models/sampler_teacher*", "examples/*", "*.mp3", "*.wav"])'; \
+     fi \
+  && if [ "$PRELOAD_STT_MODELS" = "true" ]; then \
+       HF_HOME=/opt/stt-models HF_HUB_DISABLE_XET=1 /opt/tts-venv/bin/python -c 'import onnx_asr; onnx_asr.load_model("gigaam-v3-e2e-ctc", quantization="int8")'; \
      fi
 
 ENV PLUSHKIN_PYTHON_BIN=/opt/tts-venv/bin/python
 ENV PLUSHKIN_STT_PYTHON_BIN=/opt/tts-venv/bin/python
 ENV PLUSHKIN_STT_CACHE_DIR=/opt/stt-models
 ENV PLUSHKIN_GIGAAM_MODEL=gigaam-v3-e2e-ctc
-ENV PLUSHKIN_STT_IDLE_UNLOAD_SEC=600
+ENV PLUSHKIN_STT_IDLE_UNLOAD_SEC=1800
 ENV PLUSHKIN_TTS_MODELS_DIR=/opt/tts-models
 ENV PLUSHKIN_TERATTS_DIR=/opt/tts-models/teratts-v2
+ENV PLUSHKIN_TERATTS_RUACCENT_MODE=dictionary
 ENV PLUSHKIN_SILERO_MODEL=/opt/tts-models/silero/v5_ru.pt
 ENV PLUSHKIN_TTS_IDLE_UNLOAD_SEC=900
 ENV HF_HUB_DISABLE_XET=1

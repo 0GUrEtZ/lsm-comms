@@ -18,10 +18,13 @@ import { runLlmCompletion, type LlmMessage } from "./llm/router.js";
 import { processCallEndedSummaryIfApplicable } from "./stt/postprocess.js";
 import type { CommsSessionContext } from "./tools/comms.js";
 import { executeAgentTool, getEnabledToolDefinitions } from "./tools/registry.js";
-import { synthesizeLocalSpeech } from "./tts/synthesizer.js";
+import { synthesizeLocalSpeech, type SynthesizedSpeech } from "./tts/synthesizer.js";
 
 const BARE_WAKE_HOLD_MS = 750;
 const FOLLOW_UP_TTL_MS = 10_000;
+const STALE_FLOOR_TTL_MS = 3_000;
+const DIRECT_FLOOR_MAX_WAIT_MS = 2_500;
+const TTS_HARD_TIMEOUT_MS = 34_000;
 
 export interface PlushkinSession {
   sessionId: string;
@@ -44,6 +47,7 @@ export interface PlushkinSession {
   // Floor control & turn-taking (never interrupt colleagues!)
   activeSpeakers: Set<string>;
   lastSpeakerSilenceAt: number;
+  lastFloorUpdateAt: number;
   bargeInCounter: number;
   isProcessingDirect: boolean;
   directQueue: Array<{ utterance: TranscriptUtteranceDTO; commandText: string }>;
@@ -66,6 +70,13 @@ const rehydrateInFlight = new Map<string, Promise<PlushkinSession | null>>();
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pruneStaleActiveSpeakers(session: PlushkinSession, now = Date.now()): void {
+  if (session.activeSpeakers.size > 0 && now - session.lastFloorUpdateAt >= STALE_FLOOR_TTL_MS) {
+    session.activeSpeakers.clear();
+    session.lastSpeakerSilenceAt = now;
+  }
 }
 
 function getSpeakerKey(u: Pick<TranscriptUtteranceDTO, "speakerIdentity" | "speakerName">): string {
@@ -140,6 +151,7 @@ async function rehydrateSession(sessionId: string): Promise<PlushkinSession | nu
         toolCallsCount: 0,
         activeSpeakers: new Set<string>(),
         lastSpeakerSilenceAt: Date.now() - 2_000,
+        lastFloorUpdateAt: Date.now(),
         bargeInCounter: 0,
         isProcessingDirect: false,
         directQueue: [],
@@ -256,15 +268,37 @@ async function deliverPoliteSpeech(input: {
   const shouldPostToChat = input.alsoPostToChat !== false;
 
   // Start TTS synthesis IMMEDIATELY in parallel with floor silence waiting
-  const synthPromise = cleanForSpeech
+  let synthSettled = false;
+  const rawSynthPromise: Promise<SynthesizedSpeech> = cleanForSpeech
     ? synthesizeLocalSpeech(cfg, cleanForSpeech)
-    : Promise.resolve({
-        ttsEngine: "client_browser" as const,
+    : Promise.resolve<SynthesizedSpeech>({
+        ttsEngine: "client_browser",
         audioBase64: null,
         audioMimeType: null,
         spokenText: "",
         latencyMs: 0,
       });
+
+  const synthPromise = Promise.race([
+    rawSynthPromise,
+    new Promise<Awaited<typeof rawSynthPromise>>((resolve) => {
+      const t = setTimeout(() => {
+        console.warn(
+          `[plushkin] TTS hard timeout (${TTS_HARD_TIMEOUT_MS}ms) for session ${session.sessionId} — falling back to client_browser`,
+        );
+        resolve({
+          ttsEngine: "client_browser",
+          audioBase64: null,
+          audioMimeType: null,
+          spokenText: cleanForSpeech,
+          latencyMs: TTS_HARD_TIMEOUT_MS,
+        });
+      }, TTS_HARD_TIMEOUT_MS);
+      t.unref?.();
+    }),
+  ]).finally(() => {
+    synthSettled = true;
+  });
 
   const floorStart = Date.now();
   let canSpeakAloud = true;
@@ -272,11 +306,18 @@ async function deliverPoliteSpeech(input: {
   if (!input.skipFloorWait) {
     const silenceTargetMs =
       priority === "direct" ? Math.min(cfg.silenceWaitMs, 420) : Math.min(cfg.silenceWaitMs, 1600);
+    const maxWaitMs =
+      priority === "direct"
+        ? Math.min(cfg.maxSilenceWaitMs, DIRECT_FLOOR_MAX_WAIT_MS)
+        : cfg.maxSilenceWaitMs;
     const pollStepMs = priority === "direct" ? 100 : 200;
 
     while (sessions.has(session.sessionId)) {
+      const now = Date.now();
+      pruneStaleActiveSpeakers(session, now);
+
       const humanSpeaking = session.activeSpeakers.size > 0;
-      const silentFor = Date.now() - session.lastSpeakerSilenceAt;
+      const silentFor = now - session.lastSpeakerSilenceAt;
 
       if (!humanSpeaking && silentFor >= silenceTargetMs) {
         break;
@@ -287,7 +328,11 @@ async function deliverPoliteSpeech(input: {
         break;
       }
 
-      if (Date.now() - floorStart >= cfg.maxSilenceWaitMs) {
+      if (now - floorStart >= maxWaitMs) {
+        if (priority === "direct") {
+          // User explicitly addressed Plushkin — speak aloud after polite wait cap
+          break;
+        }
         canSpeakAloud = false;
         break;
       }
@@ -308,6 +353,11 @@ async function deliverPoliteSpeech(input: {
     }
     void postStatus(session, "listening", "Ответ отправлен в чат, чтобы не перебивать");
     return;
+  }
+
+  // Never leave UI stuck on "Жду паузу в речи коллег..." while TTS is still synthesizing
+  if (!synthSettled && session.status === "waiting_for_silence") {
+    void postStatus(session, "thinking", "Готовлю голосовой ответ...");
   }
 
   const synth = await synthPromise;
@@ -361,7 +411,7 @@ async function deliverPoliteSpeech(input: {
   if (input.timingStartMs) {
     const totalMs = Date.now() - input.timingStartMs;
     console.info(
-      `[plushkin:timing] session=${session.sessionId.slice(0, 8)} llm=${input.llmMs ?? 0}ms floor=${floorMs}ms tts=${synth.latencyMs}ms engine=${synth.ttsEngine} total=${totalMs}ms`,
+      `[plushkin:timing] session=${session.sessionId.slice(0, 8)} llm=${input.llmMs ?? 0}ms floor=${floorMs}ms tts=${synth.latencyMs}ms engine=${synth.ttsEngine} voice=${synth.voiceUsed || cfg.ttsVoice || "default"} total=${totalMs}ms`,
     );
   }
 
@@ -749,6 +799,7 @@ export async function handleSessionRequested(
     toolCallsCount: 0,
     activeSpeakers: new Set<string>(),
     lastSpeakerSilenceAt: Date.now() - 2_000,
+    lastFloorUpdateAt: Date.now(),
     bargeInCounter: 0,
     isProcessingDirect: false,
     directQueue: [],
@@ -808,6 +859,19 @@ export async function handleTranscriptUtterance(
     const trimmed = session.transcriptBuffer.length - 500;
     session.transcriptBuffer.splice(0, trimmed);
     session.lastHeartbeatProcessedIndex = Math.max(0, session.lastHeartbeatProcessedIndex - trimmed);
+  }
+
+  // A finalized VAD utterance means this speaker just paused; clear them from activeSpeakers
+  // so stale LiveKit floor events don't delay Plushkin's direct reply.
+  if (
+    enrichedUtterance.isFinal !== false &&
+    enrichedUtterance.speakerIdentity &&
+    session.activeSpeakers.has(enrichedUtterance.speakerIdentity)
+  ) {
+    session.activeSpeakers.delete(enrichedUtterance.speakerIdentity);
+    if (session.activeSpeakers.size === 0) {
+      session.lastSpeakerSilenceAt = Date.now();
+    }
   }
 
   if (session.mode !== "active_voice") {
@@ -886,6 +950,7 @@ export async function handleFloorUpdated(payload: AgentFloorUpdateWebhook): Prom
 
   const prevSize = session.activeSpeakers.size;
   session.activeSpeakers = new Set(payload.speakingIdentities);
+  session.lastFloorUpdateAt = Date.now();
 
   if (session.activeSpeakers.size === 0 && prevSize > 0) {
     session.lastSpeakerSilenceAt = Date.now();

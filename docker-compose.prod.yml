@@ -172,8 +172,10 @@ services:
       PLUSHKIN_PORT: 4150
       API_PUBLIC_URL: http://api:4000
       PLUSHKIN_STT_CACHE_DIR: /opt/stt-models
+      PLUSHKIN_STT_IDLE_UNLOAD_SEC: 1800
       PLUSHKIN_TTS_MODELS_DIR: /opt/tts-models
       PLUSHKIN_TERATTS_DIR: /opt/tts-models/teratts-v2
+      PLUSHKIN_TERATTS_RUACCENT_MODE: dictionary
       PLUSHKIN_SILERO_MODEL: /opt/tts-models/silero/v5_ru.pt
     volumes:
       - lsm_stt_models:/opt/stt-models
@@ -183,7 +185,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-    mem_limit: 2560m
+    mem_limit: 3584m
 
   # Опциональный внешний OpenAI-compatible контейнер faster-whisper (активация: --profile stt-whisper)
   stt-whisper:

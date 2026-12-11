@@ -12,8 +12,8 @@ import {
 import { LSM_SIGNATURE_HEADER, verifyWebhookSignature } from "@lsm/shared/crypto";
 import { getAgentSecret, getPlushkinConfig, invalidatePlushkinConfigCache } from "./config-client.js";
 import { PlushkinPoolSupervisor } from "./pool-supervisor.js";
-import { testServerStt, transcribeAudioChunk } from "./stt/transcriber.js";
-import { synthesizeLocalSpeech } from "./tts/synthesizer.js";
+import { testServerStt, transcribeAudioChunk, warmupServerStt } from "./stt/transcriber.js";
+import { synthesizeLocalSpeech, warmupLocalTts } from "./tts/synthesizer.js";
 
 config({ path: path.resolve(import.meta.dirname, "../../../.env") });
 
@@ -97,6 +97,7 @@ async function main() {
       ttsModel?: string;
       piperModelPath?: string;
       text?: string;
+      internalProxy?: boolean;
     } = {};
     try {
       bodyObj = typeof request.body === "string" && request.body ? JSON.parse(request.body) : {};
@@ -104,7 +105,7 @@ async function main() {
       return reply.code(400).send({ ok: false, error: "Invalid JSON body" });
     }
 
-    const baseCfg = await getPlushkinConfig(true);
+    const baseCfg = await getPlushkinConfig(!bodyObj.internalProxy);
     const parsedEngine = bodyObj.ttsEngine ? ttsEngineSchema.safeParse(bodyObj.ttsEngine) : null;
     const effectiveCfg = {
       ...baseCfg,
@@ -263,6 +264,15 @@ async function main() {
     }
 
     const assigned = await supervisor.dispatchSessionRequested(payload);
+    if (payload.mode === "active_voice") {
+      // Pre-warm local GigaAM STT and heavy TTS workers sequentially so CPU doesn't contend
+      void getPlushkinConfig()
+        .then(async (cfg) => {
+          await warmupServerStt(cfg);
+          await warmupLocalTts(cfg);
+        })
+        .catch(() => {});
+    }
     app.log.info(
       {
         sessionId: assigned.sessionId,

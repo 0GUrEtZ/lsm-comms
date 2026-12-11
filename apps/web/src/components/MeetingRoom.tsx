@@ -4237,11 +4237,18 @@ export function MeetingRoom({
   // Floor Control + Barge-in: сообщаем Плюшкину, когда люди говорят, и мгновенно уступаем слово
   useEffect(() => {
     let lastSentKey = "";
-    const handleActiveSpeakers = (speakers: Participant[]) => {
-      const humanIdentities = speakers
-        .map((p) => p.identity)
-        .filter((id) => !id.startsWith("agent:"));
+    let lastSentIdentities: string[] = [];
 
+    const readCurrentHumanSpeakers = (speakers?: Participant[]): string[] => {
+      const list = speakers ?? room.activeSpeakers ?? [];
+      const localId = room.localParticipant.identity;
+      const localMicEnabled = room.localParticipant.isMicrophoneEnabled;
+      return list
+        .map((p) => p.identity)
+        .filter((id) => !id.startsWith("agent:") && (localMicEnabled || id !== localId));
+    };
+
+    const sendFloor = (humanIdentities: string[], force = false) => {
       const isPlaying = audioPlayerRef.current?.getIsPlaying() ?? false;
       const bargeIn = isPlaying && humanIdentities.length > 0;
 
@@ -4250,24 +4257,66 @@ export function MeetingRoom({
       }
 
       if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") {
+        lastSentIdentities = [];
+        lastSentKey = "";
         return;
       }
 
-      const key = `${humanIdentities.slice().sort().join(",")}|${bargeIn ? "1" : "0"}`;
-      if (key === lastSentKey && !bargeIn) return;
+      const sorted = humanIdentities.slice().sort();
+      const key = `${sorted.join(",")}|${bargeIn ? "1" : "0"}`;
+      if (!force && key === lastSentKey && !bargeIn) return;
       lastSentKey = key;
+      lastSentIdentities = sorted;
 
       void api
         .updateAgentFloor(session.chatToken, session.meeting.id, {
-          speakingIdentities: humanIdentities,
+          speakingIdentities: sorted,
           bargeIn,
         })
         .catch(() => {});
     };
 
+    const handleActiveSpeakers = (speakers: Participant[]) => {
+      sendFloor(readCurrentHumanSpeakers(speakers));
+    };
+
+    const handleLocalMicMuted = () => {
+      const localId = room.localParticipant.identity;
+      if (lastSentIdentities.includes(localId)) {
+        sendFloor(readCurrentHumanSpeakers());
+      }
+    };
+
+    // Периодическая ре-синхронизация пока есть активные спикеры:
+    // продлевает свежий TTL на сервере при долгой речи и сбрасывает зависшее состояние при пропущенном событии
+    const floorHeartbeat = window.setInterval(() => {
+      if (!activeAgentRef.current || activeAgentRef.current.mode !== "active_voice") return;
+      const current = readCurrentHumanSpeakers();
+      if (current.length > 0 || lastSentIdentities.length > 0) {
+        sendFloor(current, current.length > 0);
+      }
+    }, 1800);
+
     room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
+    room.on(RoomEvent.TrackMuted, handleLocalMicMuted);
+    room.on(RoomEvent.LocalTrackUnpublished, handleLocalMicMuted);
     return () => {
+      window.clearInterval(floorHeartbeat);
       room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
+      room.off(RoomEvent.TrackMuted, handleLocalMicMuted);
+      room.off(RoomEvent.LocalTrackUnpublished, handleLocalMicMuted);
+      if (
+        lastSentIdentities.length > 0 &&
+        activeAgentRef.current &&
+        activeAgentRef.current.mode === "active_voice"
+      ) {
+        void api
+          .updateAgentFloor(session.chatToken, session.meeting.id, {
+            speakingIdentities: [],
+            bargeIn: false,
+          })
+          .catch(() => {});
+      }
     };
   }, [room, session.chatToken, session.meeting.id]);
 

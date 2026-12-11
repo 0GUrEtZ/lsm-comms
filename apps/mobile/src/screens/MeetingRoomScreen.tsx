@@ -217,17 +217,50 @@ function RoomContent({
     room.on(RoomEvent.Reconnecting, handleReconnecting);
     room.on(RoomEvent.Reconnected, handleReconnected);
     room.on(RoomEvent.Connected, handleConnected);
+    let lastSentSpeakers: string[] = [];
+    const readHumanSpeakers = (speakers?: Array<{ identity: string }>) => {
+      const list = speakers ?? room.activeSpeakers ?? [];
+      const localId = room.localParticipant.identity;
+      const localMicOn = room.localParticipant.isMicrophoneEnabled;
+      return list
+        .map((s) => s.identity)
+        .filter((id) => !id.startsWith("agent:") && (localMicOn || id !== localId));
+    };
     const handleActiveSpeakers = (speakers: Array<{ identity: string }>) => {
-      const humans = speakers.map((s) => s.identity).filter((id) => !id.startsWith("agent:"));
+      const humans = readHumanSpeakers(speakers);
+      lastSentSpeakers = humans;
       onFloorUpdate(humans);
     };
+    const handleLocalTrackMuted = () => {
+      const localId = room.localParticipant.identity;
+      if (lastSentSpeakers.includes(localId)) {
+        const humans = readHumanSpeakers();
+        lastSentSpeakers = humans;
+        onFloorUpdate(humans);
+      }
+    };
+    const floorHeartbeat = setInterval(() => {
+      const current = readHumanSpeakers();
+      if (current.length > 0 || lastSentSpeakers.length > 0) {
+        lastSentSpeakers = current;
+        onFloorUpdate(current);
+      }
+    }, 1800);
     room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
+    room.on(RoomEvent.TrackMuted, handleLocalTrackMuted);
+    room.on(RoomEvent.LocalTrackUnpublished, handleLocalTrackMuted);
     return () => {
+      clearInterval(floorHeartbeat);
       if (reconnectedTimer) clearTimeout(reconnectedTimer);
       room.off(RoomEvent.Reconnecting, handleReconnecting);
       room.off(RoomEvent.Reconnected, handleReconnected);
       room.off(RoomEvent.Connected, handleConnected);
       room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
+      room.off(RoomEvent.TrackMuted, handleLocalTrackMuted);
+      room.off(RoomEvent.LocalTrackUnpublished, handleLocalTrackMuted);
+      if (lastSentSpeakers.length > 0) {
+        onFloorUpdate([]);
+      }
     };
   }, [room, resyncLocalMedia, onSyncInvites, onFloorUpdate]);
 

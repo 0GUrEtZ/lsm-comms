@@ -20,6 +20,8 @@ import wave
 
 import numpy as np
 
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 DEFAULT_MODEL = os.environ.get("PLUSHKIN_GIGAAM_MODEL", "gigaam-v3-e2e-ctc")
 FALLBACK_MODEL = "gigaam-v2-ctc"
 CACHE_DIR = os.environ.get("PLUSHKIN_STT_CACHE_DIR", "")
@@ -93,34 +95,62 @@ def _load_onnx_asr_model(requested_model: str | None):
     if model_name != FALLBACK_MODEL:
         candidates.append(FALLBACK_MODEL)
 
-    last_err: Exception | None = None
-    for cand in candidates:
-        for quant in ("int8", None):
+    # Prefer local offline cache first if hub/ directory already has cached models,
+    # avoiding multi-second HuggingFace Hub ETag network checks on every cold load.
+    has_local_hub = False
+    if CACHE_DIR:
+        hub_dir = os.path.join(CACHE_DIR, "hub")
+        if os.path.isdir(hub_dir):
             try:
-                kwargs: dict[str, object] = {
-                    "providers": ["CPUExecutionProvider"],
-                    "sess_options": so,
-                }
-                if quant is not None:
-                    kwargs["quantization"] = quant
-                model = onnx_asr.load_model(cand, **kwargs)
-                _MODEL_CACHE[model_name] = (model, cand)
-                _LAST_USED_AT = time.monotonic()
-                return model, cand
-            except TypeError:
-                # Older onnx-asr versions may not accept sess_options or quantization
-                try:
-                    if quant is not None:
-                        model = onnx_asr.load_model(cand, quantization=quant)
-                    else:
-                        model = onnx_asr.load_model(cand)
-                    _MODEL_CACHE[model_name] = (model, cand)
-                    _LAST_USED_AT = time.monotonic()
-                    return model, cand
-                except Exception as exc:
-                    last_err = exc
-            except Exception as exc:
-                last_err = exc
+                has_local_hub = any(name.startswith("models--") for name in os.listdir(hub_dir))
+            except Exception:
+                has_local_hub = False
+
+    offline_passes = (True, False) if has_local_hub else (False,)
+    prev_offline = os.environ.get("HF_HUB_OFFLINE")
+    last_err: Exception | None = None
+
+    try:
+        for offline_mode in offline_passes:
+            if offline_mode:
+                os.environ["HF_HUB_OFFLINE"] = "1"
+            elif prev_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev_offline
+
+            for cand in candidates:
+                for quant in ("int8", None):
+                    try:
+                        kwargs: dict[str, object] = {
+                            "providers": ["CPUExecutionProvider"],
+                            "sess_options": so,
+                        }
+                        if quant is not None:
+                            kwargs["quantization"] = quant
+                        model = onnx_asr.load_model(cand, **kwargs)
+                        _MODEL_CACHE[model_name] = (model, cand)
+                        _LAST_USED_AT = time.monotonic()
+                        return model, cand
+                    except TypeError:
+                        # Older onnx-asr versions may not accept sess_options or quantization
+                        try:
+                            if quant is not None:
+                                model = onnx_asr.load_model(cand, quantization=quant)
+                            else:
+                                model = onnx_asr.load_model(cand)
+                            _MODEL_CACHE[model_name] = (model, cand)
+                            _LAST_USED_AT = time.monotonic()
+                            return model, cand
+                        except Exception as exc:
+                            last_err = exc
+                    except Exception as exc:
+                        last_err = exc
+    finally:
+        if prev_offline is None:
+            os.environ.pop("HF_HUB_OFFLINE", None)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = prev_offline
 
     raise RuntimeError(f"Failed to load onnx-asr model ({model_name}): {last_err}")
 

@@ -206,6 +206,49 @@ class PythonSttWorkerClient {
 }
 
 const gigaAmWorker = new PythonSttWorkerClient();
+let warmupInFlight: Promise<void> | null = null;
+
+/**
+ * Non-blocking background pre-warm for local GigaAM ONNX STT worker so the very first
+ * spoken utterance in a meeting transcribes in ~150-300ms instead of paying model load time.
+ */
+export function warmupServerStt(cfg: AiAgentRuntimeConfigDTO): Promise<void> {
+  if (
+    cfg.serverSttEngine === "none" ||
+    cfg.serverSttEngine === "whisper_cpp" ||
+    cfg.serverSttEngine === "openai_compatible" ||
+    (cfg.serverSttEngine === "auto" && Boolean(cfg.serverSttUrl))
+  ) {
+    return Promise.resolve();
+  }
+  if (warmupInFlight) return warmupInFlight;
+
+  warmupInFlight = gigaAmWorker
+    .request(
+      {
+        action: "health",
+        model: cfg.serverSttModel || "gigaam-v3-e2e-ctc",
+      },
+      60_000,
+    )
+    .then((res) => {
+      if (res.ok) {
+        console.info(
+          `[plushkin:stt-warmup] GigaAM ONNX (${res.model || "gigaam-v3-e2e-ctc"}) ready in ${res.latencyMs ?? 0}ms`,
+        );
+      }
+    })
+    .catch((err) => {
+      console.warn(
+        `[plushkin:stt-warmup] skipped: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    })
+    .finally(() => {
+      warmupInFlight = null;
+    });
+
+  return warmupInFlight;
+}
 
 function extensionForMime(mimeType: string): string {
   const lower = mimeType.toLowerCase();

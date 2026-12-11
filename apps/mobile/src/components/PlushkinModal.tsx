@@ -104,7 +104,7 @@ const STATUS_LABEL: Record<string, string> = {
   error: "Ошибка",
 };
 
-const MAX_MOBILE_VOICE_MS = 12_000;
+const MAX_MOBILE_VOICE_MS = 10_000;
 
 export function PlushkinModal({
   visible,
@@ -242,7 +242,7 @@ export function PlushkinModal({
       recordingStartedAtRef.current = new Date().toISOString();
       recorder.record();
       setRecordingVoice(true);
-      setSttStatusText("Запись фразы (нажмите стоп или пауза до 12 с)...");
+      setSttStatusText("Запись фразы (нажмите стоп, автостоп 10 с)...");
 
       if (autoStopTimerRef.current) clearTimeout(autoStopTimerRef.current);
       autoStopTimerRef.current = setTimeout(() => {
@@ -305,9 +305,9 @@ export function PlushkinModal({
               <Text style={styles.title} numberOfLines={1}>
                 {activeAgent?.displayName || "Плюшкин (ИИ-агент)"}
               </Text>
-              <Text style={styles.subtitle}>
+              <Text style={styles.subtitle} numberOfLines={2}>
                 {activeAgent
-                  ? `${STATUS_LABEL[activeAgent.status] ?? activeAgent.status} • ${
+                  ? `${activeAgent.detail || STATUS_LABEL[activeAgent.status] || activeAgent.status} • ${
                       activeAgent.mode === "active_voice" ? "Активный" : "Постобработка"
                     }`
                   : "Постобработка и активный ассистент"}

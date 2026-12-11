@@ -37,6 +37,7 @@ TTS_THREADS = int(
 )
 TTS_MODELS_DIR = Path(os.environ.get("PLUSHKIN_TTS_MODELS_DIR", "/opt/tts-models"))
 TERATTS_DIR_ENV = os.environ.get("PLUSHKIN_TERATTS_DIR", "").strip()
+TERATTS_RUACCENT_MODE = os.environ.get("PLUSHKIN_TERATTS_RUACCENT_MODE", "dictionary").strip() or "dictionary"
 SILERO_MODEL_ENV = os.environ.get("PLUSHKIN_SILERO_MODEL", "").strip()
 IDLE_UNLOAD_SEC = max(60, int(os.environ.get("PLUSHKIN_TTS_IDLE_UNLOAD_SEC", "900")))
 
@@ -210,11 +211,17 @@ def _synth_teratts(text: str, voice: str | None, speed: float) -> tuple[str, str
             import teratts as teratts_mod  # type: ignore
 
             _TERATTS_MODULE = teratts_mod
-        _TERATTS_LOADED = _TERATTS_MODULE.load_model(
-            release,
-            provider="CPUExecutionProvider",
-            threads=max(1, TTS_THREADS),
-        )
+        load_kwargs: dict[str, object] = {
+            "provider": "CPUExecutionProvider",
+            "threads": max(1, TTS_THREADS),
+        }
+        try:
+            sig = inspect.signature(_TERATTS_MODULE.load_model)
+            if "ruaccent_mode" in sig.parameters:
+                load_kwargs["ruaccent_mode"] = TERATTS_RUACCENT_MODE
+        except Exception:
+            pass
+        _TERATTS_LOADED = _TERATTS_MODULE.load_model(release, **load_kwargs)
 
     used_voice = _normalize_teratts_voice(voice)
     try:

@@ -117,8 +117,10 @@ class PythonTtsWorkerClient {
         handleClose(err.message);
       });
 
-      child.on("exit", (code) => {
-        handleClose(`tts_worker exited with code ${code ?? "null"}`);
+      child.on("exit", (code, signal) => {
+        const reason = `tts_worker exited with code=${code ?? "null"} signal=${signal ?? "none"}`;
+        console.warn(`[plushkin:tts-worker] ${reason}`);
+        handleClose(reason);
       });
 
       return true;
@@ -146,6 +148,16 @@ class PythonTtsWorkerClient {
       (resolve) => {
         const timer = setTimeout(() => {
           this.pending.delete(id);
+          console.warn(
+            `[plushkin:tts-worker] ${payload.engine} timed out after ${timeoutMs}ms — restarting worker to unblock fallback`,
+          );
+          if (payload.engine === "teratts_v2" || payload.engine === "silero_v5") {
+            try {
+              this.child?.kill("SIGKILL");
+            } catch {
+              // ignore kill errors
+            }
+          }
           resolve(null);
         }, timeoutMs);
 
@@ -471,7 +483,7 @@ async function synthesizeWithTeraTts(
       voice,
       speed: cfg.ttsSpeed || 1.0,
     },
-    45_000,
+    24_000,
   );
   if (!res) return null;
   return {
@@ -493,7 +505,7 @@ async function synthesizeWithSilero(
       voice,
       speed: cfg.ttsSpeed || 1.0,
     },
-    45_000,
+    16_000,
   );
   if (!res) return null;
   return {
@@ -524,10 +536,14 @@ async function synthesizeViaSupervisorProxy(
         ttsModel: cfg.ttsModel,
         piperModelPath: cfg.piperModelPath,
         text: cleanText,
+        internalProxy: true,
       }),
-      signal: AbortSignal.timeout(45_000),
+      signal: AbortSignal.timeout(30_000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.warn(`[plushkin:tts-proxy] supervisor returned HTTP ${res.status}`);
+      return null;
+    }
     const data = (await res.json().catch(() => null)) as {
       ok?: boolean;
       ttsEngine?: string;
@@ -548,7 +564,10 @@ async function synthesizeViaSupervisorProxy(
       latencyMs: Date.now() - startedAt,
       voiceUsed: data.voiceUsed ?? data.voice,
     };
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[plushkin:tts-proxy] supervisor proxy failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return null;
   }
 }
@@ -569,11 +588,34 @@ export async function synthesizeLocalSpeech(
     };
   }
 
-  // Forked pool workers delegate synthesis to the supervisor process so only one
-  // Python tts_worker stays resident in RAM (critical for 11 GiB VDS).
+  // Forked pool workers MUST ONLY delegate heavy Python synthesis to the supervisor process
+  // so at most ONE Python tts_worker stays resident in RAM (never spawn duplicate ~800 MiB workers!).
   if (process.env.PLUSHKIN_WORKER_ID && process.env.PLUSHKIN_TTS_PROXY_SUPERVISOR !== "false") {
     const proxied = await synthesizeViaSupervisorProxy(cfg, cleanText, startedAt);
     if (proxied) return proxied;
+
+    // Lightweight HTTP fallback only (zero local Python/PyTorch RAM)
+    if (cfg.ttsApiUrl) {
+      const api = await synthesizeWithOpenAiTts(cfg, cleanText);
+      if (api) {
+        return {
+          ttsEngine: "openai_compatible",
+          audioBase64: api.audioBase64,
+          audioMimeType: api.audioMimeType,
+          spokenText: cleanText,
+          latencyMs: Date.now() - startedAt,
+          voiceUsed: api.voiceUsed,
+        };
+      }
+    }
+
+    return {
+      ttsEngine: "client_browser",
+      audioBase64: null,
+      audioMimeType: null,
+      spokenText: cleanText,
+      latencyMs: Date.now() - startedAt,
+    };
   }
 
   const tryTeraTts = async (): Promise<SynthesizedSpeech | null> => {
@@ -642,10 +684,20 @@ export async function synthesizeLocalSpeech(
   };
 
   if (cfg.ttsEngine === "teratts_v2") {
-    const res = (await tryTeraTts()) ?? (await trySilero()) ?? (await tryPiper());
+    const primary = await tryTeraTts();
+    if (primary) return primary;
+    console.warn(
+      `[plushkin:tts] Requested engine=teratts_v2 (voice=${cfg.ttsVoice}) failed; falling back to silero_v5/piper`,
+    );
+    const res = (await trySilero()) ?? (await tryPiper());
     if (res) return res;
   } else if (cfg.ttsEngine === "silero_v5") {
-    const res = (await trySilero()) ?? (await tryTeraTts()) ?? (await tryPiper());
+    const primary = await trySilero();
+    if (primary) return primary;
+    console.warn(
+      `[plushkin:tts] Requested engine=silero_v5 (voice=${cfg.ttsVoice}) failed; falling back to teratts_v2/piper`,
+    );
+    const res = (await tryTeraTts()) ?? (await tryPiper());
     if (res) return res;
   } else if (cfg.ttsEngine === "openai_compatible") {
     const res =
@@ -701,4 +753,70 @@ export async function synthesizeLocalSpeech(
     spokenText: cleanText,
     latencyMs: Date.now() - startedAt,
   };
+}
+
+let ttsWarmupInFlight: Promise<void> | null = null;
+let lastWarmedEngine: "teratts_v2" | "silero_v5" | null = null;
+let lastWarmedAt = 0;
+
+/**
+ * Pre-warm the active local neural TTS engine in the supervisor process so the
+ * first spoken reply in an active_voice meeting avoids cold model load latency.
+ */
+export function warmupLocalTts(cfg: AiAgentRuntimeConfigDTO): Promise<void> {
+  if (process.env.PLUSHKIN_WORKER_ID) {
+    return Promise.resolve();
+  }
+
+  let targetEngine: "teratts_v2" | "silero_v5" | null = null;
+  if (cfg.ttsEngine === "teratts_v2") {
+    targetEngine = "teratts_v2";
+  } else if (cfg.ttsEngine === "silero_v5") {
+    targetEngine = "silero_v5";
+  } else if (cfg.ttsEngine === "auto" && !cfg.ttsApiUrl) {
+    const inferred = inferTtsEngineFromVoice(cfg.ttsVoice);
+    if (inferred === "silero_v5") {
+      targetEngine = "silero_v5";
+    } else if (inferred === "teratts_v2" || inferred === null) {
+      targetEngine = "teratts_v2";
+    }
+  }
+
+  if (!targetEngine) {
+    return Promise.resolve();
+  }
+  if (ttsWarmupInFlight) {
+    return ttsWarmupInFlight;
+  }
+  if (lastWarmedEngine === targetEngine && Date.now() - lastWarmedAt < 60_000) {
+    return Promise.resolve();
+  }
+
+  const startedAt = Date.now();
+  ttsWarmupInFlight = (async () => {
+    try {
+      const res =
+        targetEngine === "teratts_v2"
+          ? await synthesizeWithTeraTts(cfg, "Привет.")
+          : await synthesizeWithSilero(cfg, "Привет.");
+      if (res) {
+        lastWarmedEngine = targetEngine;
+        lastWarmedAt = Date.now();
+        console.info(
+          `[plushkin:tts-warmup] ${targetEngine} (${res.voiceUsed}) ready in ${Date.now() - startedAt}ms`,
+        );
+      } else {
+        console.warn(`[plushkin:tts-warmup] ${targetEngine} warmup returned empty result`);
+      }
+    } catch (err) {
+      console.warn(
+        `[plushkin:tts-warmup] ${targetEngine} warmup failed:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      ttsWarmupInFlight = null;
+    }
+  })();
+
+  return ttsWarmupInFlight;
 }
