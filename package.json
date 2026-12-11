@@ -23,6 +23,7 @@
     "build:mobile:android": "npm --prefix apps/mobile run build:android",
     "release:bump": "node scripts/bump-version.mjs",
     "release:publish": "node scripts/publish-release.mjs",
+    "test:unit": "node scripts/run-unit-tests.mjs",
     "test:e2e:desktop": "node scripts/e2e-desktop-verify.mjs",
     "test:e2e:updates": "node scripts/e2e-updates.mjs",
     "test:audit": "node scripts/api-security-audit.mjs",
@@ -41,7 +42,14 @@
     "test:e2e:minimized-call": "node scripts/e2e-minimized-call-pip.mjs",
     "test:e2e:admin": "node scripts/e2e-admin-webhooks.mjs",
     "test:e2e:ai-agent": "node scripts/e2e-plushkin-agent.mjs",
-    "test:e2e:noise-suppression": "node scripts/e2e-noise-suppression.mjs"
+    "test:e2e:noise-suppression": "node scripts/e2e-noise-suppression.mjs",
+    "test:e2e:chat-v2": "node scripts/e2e-chat-v2.mjs",
+    "test:e2e:plushkin-v2": "node scripts/e2e-plushkin-v2.mjs",
+    "test:e2e:ux-perf": "node scripts/e2e-ux-perf-visual.mjs",
+    "test:e2e:mail": "node scripts/e2e-mail-client.mjs",
+    "test:e2e:voice-scheduled": "node scripts/e2e-voice-scheduled.mjs",
+    "test:e2e:plushkin-ux": "node scripts/e2e-plushkin-ux.mjs",
+    "test:e2e:server-stt": "node scripts/e2e-server-stt.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.65.2",

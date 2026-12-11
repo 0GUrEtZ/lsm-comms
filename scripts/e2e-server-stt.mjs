@@ -19,9 +19,9 @@ import { chromium } from "playwright-core";
 const require = createRequire(import.meta.url);
 const { io } = require("../apps/web/node_modules/socket.io-client");
 
-const API_URL = process.env.API_URL || "http://localhost:4011";
-const WEB_URL = process.env.WEB_URL || "";
-const PLUSHKIN_URL = process.env.PLUSHKIN_URL || "http://localhost:4161";
+const API_URL = process.env.API_URL || "http://localhost:4000";
+const WEB_URL = process.env.WEB_URL || "http://localhost:5173";
+const PLUSHKIN_URL = process.env.PLUSHKIN_URL || "http://localhost:4150";
 const TEST_GIGAAM = process.env.TEST_GIGAAM === "1";
 const CHROME_PATH =
   process.env.CHROME_PATH || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";

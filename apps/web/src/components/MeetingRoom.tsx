@@ -4302,18 +4302,31 @@ export function MeetingRoom({
     }
   }, [pushToast, recordingBusy, session.meeting.id, userToken]);
 
+  const mergeInsightsIfNewer = useCallback((next: MeetingAiInsightsDTO | null) => {
+    setMeetingInsights((prev) => {
+      if (!next) return prev ?? null;
+      if (!prev) return next;
+      const prevMs = Date.parse(prev.updatedAt);
+      const nextMs = Date.parse(next.updatedAt);
+      if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
   const refreshInsights = useCallback(async () => {
     if (!isEmployee) return;
     try {
       const res = await api.getMeetingInsights(session.chatToken, session.meeting.id);
       if (!unmountedRef.current) {
-        setMeetingInsights(res?.insights ?? null);
+        mergeInsightsIfNewer(res?.insights ?? null);
         setSpeakerTalkTime(Array.isArray(res?.talkTime) ? res.talkTime : []);
       }
     } catch {
       // Ignore transient insights fetch errors
     }
-  }, [isEmployee, session.chatToken, session.meeting.id]);
+  }, [isEmployee, mergeInsightsIfNewer, session.chatToken, session.meeting.id]);
 
   // Phase 4: инициализация AudioPlayer, загрузка настроек STT и транскрипта, Socket.IO события Плюшкина
   useEffect(() => {
@@ -4351,7 +4364,7 @@ export function MeetingRoom({
           .getMeetingInsights(session.chatToken, session.meeting.id)
           .then((res) => {
             if (!active) return;
-            setMeetingInsights(res?.insights ?? null);
+            mergeInsightsIfNewer(res?.insights ?? null);
             setSpeakerTalkTime(Array.isArray(res?.talkTime) ? res.talkTime : []);
           })
           .catch(() => {});
@@ -4465,7 +4478,7 @@ export function MeetingRoom({
 
     const onAgentInsights: ServerToClientEvents["meeting:agent_insights"] = (ev) => {
       if (ev.meetingId !== session.meeting.id) return;
-      setMeetingInsights(ev.insights);
+      mergeInsightsIfNewer(ev.insights);
     };
 
     const onMeetingRecording: ServerToClientEvents["meeting:recording"] = (ev) => {
@@ -4979,7 +4992,7 @@ export function MeetingRoom({
           toolProgress={toolProgress}
           meetingInsights={meetingInsights}
           speakerTalkTime={speakerTalkTime}
-          onInsightsChange={setMeetingInsights}
+          onInsightsChange={mergeInsightsIfNewer}
           onRefreshInsights={refreshInsights}
           onSendManualUtterance={sendManualUtterance}
           plushkinTtsEngine={plushkinTtsEngine}

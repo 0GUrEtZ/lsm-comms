@@ -259,20 +259,61 @@ export async function buildReactionsSummary(
   return aggregateReactions(rows, currentUserId);
 }
 
-function parseCompositeCursor(raw: string | undefined): { ts: Date; id: string | null } | null {
+const ISO_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function exactIsoSql(col: typeof messages.createdAt) {
+  return sql<string>`to_char(${col} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
+
+interface ParsedCompositeCursor {
+  ts: Date;
+  tsIso: string;
+  id: string | null;
+}
+
+function parseCompositeCursor(raw: string | undefined): ParsedCompositeCursor | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
   const pipeIdx = trimmed.indexOf("|");
-  if (pipeIdx > 0) {
-    const tsPart = trimmed.slice(0, pipeIdx);
-    const idPart = trimmed.slice(pipeIdx + 1);
-    const ts = new Date(tsPart);
-    if (Number.isNaN(ts.getTime())) return null;
-    return { ts, id: uuidSchema.safeParse(idPart).success ? idPart : null };
-  }
-  const ts = new Date(trimmed);
+  const tsPart = pipeIdx > 0 ? trimmed.slice(0, pipeIdx) : trimmed;
+  const idPart = pipeIdx > 0 ? trimmed.slice(pipeIdx + 1) : "";
+  const ts = new Date(tsPart);
   if (Number.isNaN(ts.getTime())) return null;
-  return { ts, id: null };
+  const tsIso = ISO_TIMESTAMP_RE.test(tsPart) ? tsPart : ts.toISOString();
+  return {
+    ts,
+    tsIso,
+    id: idPart && uuidSchema.safeParse(idPart).success ? idPart : null,
+  };
+}
+
+function buildMessageCursorFilter(params: {
+  conversationId: string;
+  cursor: ParsedCompositeCursor;
+  direction: "before" | "after";
+  resolveIdTimestamp?: boolean;
+}) {
+  const { conversationId, cursor, direction, resolveIdTimestamp = true } = params;
+  // PostgreSQL timestamptz has microsecond precision while JS Date truncates to ms.
+  // Resolving via cursor.id (or exact microsecond ISO) prevents duplicate/skipped boundary rows.
+  const cursorTsExpr =
+    cursor.id && resolveIdTimestamp
+      ? sql`COALESCE((SELECT m_ref.created_at FROM messages m_ref WHERE m_ref.id = ${cursor.id} AND m_ref.conversation_id = ${conversationId}), ${cursor.tsIso}::timestamptz)`
+      : sql`${cursor.tsIso}::timestamptz`;
+  const cmpTs =
+    direction === "before"
+      ? lt(messages.createdAt, cursorTsExpr)
+      : gt(messages.createdAt, cursorTsExpr);
+  if (!cursor.id) {
+    return cmpTs;
+  }
+  const cmpId =
+    direction === "before" ? lt(messages.id, cursor.id) : gt(messages.id, cursor.id);
+  return and(
+    ne(messages.id, cursor.id),
+    or(cmpTs, and(eq(messages.createdAt, cursorTsExpr), cmpId))!,
+  )!;
 }
 
 async function buildPollsMap(
@@ -592,27 +633,21 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       const afterCursor = !beforeCursor ? parseCompositeCursor(request.query.after) : null;
 
       if (beforeCursor) {
-        if (beforeCursor.id) {
-          conditions.push(
-            or(
-              lt(messages.createdAt, beforeCursor.ts),
-              and(eq(messages.createdAt, beforeCursor.ts), lt(messages.id, beforeCursor.id)),
-            )!,
-          );
-        } else {
-          conditions.push(lt(messages.createdAt, beforeCursor.ts));
-        }
+        conditions.push(
+          buildMessageCursorFilter({
+            conversationId: request.params.id,
+            cursor: beforeCursor,
+            direction: "before",
+          }),
+        );
       } else if (afterCursor) {
-        if (afterCursor.id) {
-          conditions.push(
-            or(
-              gt(messages.createdAt, afterCursor.ts),
-              and(eq(messages.createdAt, afterCursor.ts), gt(messages.id, afterCursor.id)),
-            )!,
-          );
-        } else {
-          conditions.push(gt(messages.createdAt, afterCursor.ts));
-        }
+        conditions.push(
+          buildMessageCursorFilter({
+            conversationId: request.params.id,
+            cursor: afterCursor,
+            direction: "after",
+          }),
+        );
       }
 
       const requestedLimit = Number(request.query.limit);
@@ -622,7 +657,10 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
           : 200;
 
       const rawRows = await db
-        .select()
+        .select({
+          message: messages,
+          exactCreatedAt: exactIsoSql(messages.createdAt),
+        })
         .from(messages)
         .where(and(...conditions))
         .orderBy(
@@ -632,16 +670,20 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
         .limit(pageLimit + 1);
 
       const hasMore = rawRows.length > pageLimit;
-      const rows = afterCursor
+      const sliced = afterCursor
         ? hasMore
           ? rawRows.slice(0, pageLimit)
           : rawRows
         : (hasMore ? rawRows.slice(0, pageLimit) : rawRows).reverse();
 
-      const hydrated = await hydrateMessages(rows, currentUserId, { hideAiSummary });
-      const edgeRow = afterCursor ? rows[rows.length - 1] : rows[0];
+      const hydrated = await hydrateMessages(
+        sliced.map((row) => row.message),
+        currentUserId,
+        { hideAiSummary },
+      );
+      const edgeRow = afterCursor ? sliced[sliced.length - 1] : sliced[0];
       const nextCursor =
-        hasMore && edgeRow ? `${edgeRow.createdAt.toISOString()}|${edgeRow.id}` : null;
+        hasMore && edgeRow ? `${edgeRow.exactCreatedAt}|${edgeRow.message.id}` : null;
 
       return reply.send({ messages: hydrated, hasMore, nextCursor });
     },
@@ -1146,8 +1188,11 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
         hideAiSummary = !canReadTranscript;
       }
 
-      const [anchor] = await db
-        .select()
+      const [anchorRow] = await db
+        .select({
+          message: messages,
+          exactCreatedAt: exactIsoSql(messages.createdAt),
+        })
         .from(messages)
         .where(
           and(
@@ -1158,10 +1203,15 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
         )
         .limit(1);
 
-      if (!anchor) {
+      if (!anchorRow) {
         return reply.code(404).send({ error: "Сообщение не найдено" });
       }
 
+      const anchorCursor: ParsedCompositeCursor = {
+        ts: anchorRow.message.createdAt,
+        tsIso: anchorRow.exactCreatedAt,
+        id: anchorRow.message.id,
+      };
       const baseConditions = [
         eq(messages.conversationId, request.params.id),
         ...(hideAiSummary ? [ne(messages.type, "ai_summary")] : []),
@@ -1170,29 +1220,39 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       const halfWindow = 20;
       const [olderRaw, newerRaw] = await Promise.all([
         db
-          .select()
+          .select({
+            message: messages,
+            exactCreatedAt: exactIsoSql(messages.createdAt),
+          })
           .from(messages)
           .where(
             and(
               ...baseConditions,
-              or(
-                lt(messages.createdAt, anchor.createdAt),
-                and(eq(messages.createdAt, anchor.createdAt), lt(messages.id, anchor.id)),
-              )!,
+              buildMessageCursorFilter({
+                conversationId: request.params.id,
+                cursor: anchorCursor,
+                direction: "before",
+                resolveIdTimestamp: false,
+              }),
             ),
           )
           .orderBy(desc(messages.createdAt), desc(messages.id))
           .limit(halfWindow + 1),
         db
-          .select()
+          .select({
+            message: messages,
+            exactCreatedAt: exactIsoSql(messages.createdAt),
+          })
           .from(messages)
           .where(
             and(
               ...baseConditions,
-              or(
-                gt(messages.createdAt, anchor.createdAt),
-                and(eq(messages.createdAt, anchor.createdAt), gt(messages.id, anchor.id)),
-              )!,
+              buildMessageCursorFilter({
+                conversationId: request.params.id,
+                cursor: anchorCursor,
+                direction: "after",
+                resolveIdTimestamp: false,
+              }),
             ),
           )
           .orderBy(asc(messages.createdAt), asc(messages.id))
@@ -1203,21 +1263,25 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       const hasMoreNewer = newerRaw.length > halfWindow;
       const olderRows = (hasMoreOlder ? olderRaw.slice(0, halfWindow) : olderRaw).reverse();
       const newerRows = hasMoreNewer ? newerRaw.slice(0, halfWindow) : newerRaw;
-      const windowRows = [...olderRows, anchor, ...newerRows];
+      const windowRows = [...olderRows, anchorRow, ...newerRows];
 
       const currentUserId = auth.kind === "user" ? auth.sub : null;
-      const hydrated = await hydrateMessages(windowRows, currentUserId, { hideAiSummary });
+      const hydrated = await hydrateMessages(
+        windowRows.map((row) => row.message),
+        currentUserId,
+        { hideAiSummary },
+      );
 
       const firstRow = windowRows[0];
       const lastRow = windowRows[windowRows.length - 1];
       const olderCursor =
-        hasMoreOlder && firstRow ? `${firstRow.createdAt.toISOString()}|${firstRow.id}` : null;
+        hasMoreOlder && firstRow ? `${firstRow.exactCreatedAt}|${firstRow.message.id}` : null;
       const newerCursor =
-        hasMoreNewer && lastRow ? `${lastRow.createdAt.toISOString()}|${lastRow.id}` : null;
+        hasMoreNewer && lastRow ? `${lastRow.exactCreatedAt}|${lastRow.message.id}` : null;
 
       return reply.send({
         messages: hydrated,
-        anchorMessageId: anchor.id,
+        anchorMessageId: anchorRow.message.id,
         hasMoreOlder,
         hasMoreNewer,
         olderCursor,
@@ -1402,16 +1466,13 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
         sql`${messages.content} ~* 'https?://'`,
       ];
       if (beforeCursor) {
-        if (beforeCursor.id) {
-          conditions.push(
-            or(
-              lt(messages.createdAt, beforeCursor.ts),
-              and(eq(messages.createdAt, beforeCursor.ts), lt(messages.id, beforeCursor.id)),
-            )!,
-          );
-        } else {
-          conditions.push(lt(messages.createdAt, beforeCursor.ts));
-        }
+        conditions.push(
+          buildMessageCursorFilter({
+            conversationId: request.params.id,
+            cursor: beforeCursor,
+            direction: "before",
+          }),
+        );
       }
 
       const linkRows = await db
@@ -1445,15 +1506,21 @@ export async function registerConversationRoutes(app: FastifyInstance): Promise<
       inArray(attachments.kind, [...targetKinds]),
     ];
     if (beforeCursor) {
+      const cursorTsExpr = beforeCursor.id
+        ? sql`COALESCE((SELECT m_ref.created_at FROM attachments a_ref INNER JOIN messages m_ref ON m_ref.id = a_ref.message_id WHERE a_ref.id = ${beforeCursor.id} AND a_ref.conversation_id = ${request.params.id}), ${beforeCursor.tsIso}::timestamptz)`
+        : sql`${beforeCursor.tsIso}::timestamptz`;
       if (beforeCursor.id) {
         conditions.push(
-          or(
-            lt(messages.createdAt, beforeCursor.ts),
-            and(eq(messages.createdAt, beforeCursor.ts), lt(attachments.id, beforeCursor.id)),
+          and(
+            ne(attachments.id, beforeCursor.id),
+            or(
+              lt(messages.createdAt, cursorTsExpr),
+              and(eq(messages.createdAt, cursorTsExpr), lt(attachments.id, beforeCursor.id)),
+            )!,
           )!,
         );
       } else {
-        conditions.push(lt(messages.createdAt, beforeCursor.ts));
+        conditions.push(lt(messages.createdAt, cursorTsExpr));
       }
     }
 

@@ -1228,20 +1228,33 @@ export function MeetingRoomScreen({
       .catch(() => {});
   }, [callSessionId, serverUrl, token]);
 
+  const mergeInsightsIfNewer = useCallback((next: MeetingAiInsightsDTO | null) => {
+    setInsights((prev) => {
+      if (!next) return prev ?? null;
+      if (!prev) return next;
+      const prevMs = Date.parse(prev.updatedAt);
+      const nextMs = Date.parse(next.updatedAt);
+      if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
   const refreshInsights = useCallback(() => {
     if (currentUserRole === "guest") return;
     setInsightsLoading(true);
     void mobileApi
       .getMeetingInsights(serverUrl, token, callSessionId)
       .then((res) => {
-        setInsights(res.insights);
+        mergeInsightsIfNewer(res.insights ?? null);
         setTalkTime(res.talkTime);
       })
       .catch(() => {})
       .finally(() => {
         setInsightsLoading(false);
       });
-  }, [callSessionId, currentUserRole, serverUrl, token]);
+  }, [callSessionId, currentUserRole, mergeInsightsIfNewer, serverUrl, token]);
 
   useEffect(() => {
     void mobileApi
@@ -1335,7 +1348,7 @@ export function MeetingRoomScreen({
     };
     const onAgentInsights = (ev: MeetingAgentInsightsEventDTO) => {
       if (ev.meetingId !== callSessionId) return;
-      setInsights(ev.insights);
+      mergeInsightsIfNewer(ev.insights);
     };
     const onAgentToolProgress = (ev: AgentToolProgressEventDTO) => {
       if (ev.callSessionId !== callSessionId) return;
@@ -1583,7 +1596,7 @@ export function MeetingRoomScreen({
           item.id,
           nextStatus,
         );
-        setInsights(res.insights);
+        mergeInsightsIfNewer(res.insights);
       } catch (err) {
         setInsightsActionError(
           err instanceof Error ? err.message : "Не удалось обновить статус задачи",
@@ -1592,7 +1605,7 @@ export function MeetingRoomScreen({
         setTogglingActionItemId(null);
       }
     },
-    [callSessionId, serverUrl, togglingActionItemId, token],
+    [callSessionId, mergeInsightsIfNewer, serverUrl, togglingActionItemId, token],
   );
 
   const handleCreateJiraFromActionItem = useCallback(
@@ -1607,7 +1620,7 @@ export function MeetingRoomScreen({
           callSessionId,
           item.id,
         );
-        setInsights(res.insights);
+        mergeInsightsIfNewer(res.insights);
       } catch (err) {
         setInsightsActionError(
           err instanceof Error ? err.message : "Не удалось создать задачу в Jira",
@@ -1616,7 +1629,7 @@ export function MeetingRoomScreen({
         setCreatingJiraItemId(null);
       }
     },
-    [callSessionId, creatingJiraItemId, serverUrl, token],
+    [callSessionId, creatingJiraItemId, mergeInsightsIfNewer, serverUrl, token],
   );
 
   const handleSendMobileAudioChunk = useCallback(
